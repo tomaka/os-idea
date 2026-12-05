@@ -39,6 +39,9 @@ impl Mmap {
     /// Returns an allocator whose allocations are readable, writable, and executable.
     // TODO: memory that is both writable and executable is a security weakness; add a way to
     // switch allocations from writable to executable once their content has been written
+    // TODO: this only works on Linux; macOS on Apple Silicon refuses memory that is both
+    // writable and executable unless it is mapped with `MAP_JIT`, and requires toggling
+    // between writable and executable with `pthread_jit_write_protect_np`
     #[inline]
     pub fn read_write_exec() -> Self {
         Mmap {
