@@ -1,0 +1,9 @@
+message =
+    [ wake-up-in-request, wake-up-in-response ]
+
+wake-up-in-request = [
+    uint        ; Nanoseconds
+]
+
+wake-up-in-response = {
+}
