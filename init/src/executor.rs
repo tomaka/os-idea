@@ -244,10 +244,8 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         .unwrap_or_else(|| unreachable!());
                     // All the imports have the signature `(i32, i32)`, which has been checked
                     // when building the module.
-                    let [
-                        low_level_vm::Value::I32(buffer_ptr),
-                        low_level_vm::Value::I32(buffer_len),
-                    ] = args[..]
+                    let [low_level_vm::Value::I32(buffer_ptr), low_level_vm::Value::I32(buffer_len)] =
+                        args[..]
                     else {
                         unreachable!()
                     };
