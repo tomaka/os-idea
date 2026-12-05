@@ -34,7 +34,8 @@ use quote::quote;
 /// - One `emit_foo(request: &Foo)` function per message of the interface, where `foo` is the
 ///   name of the request or notification. If the message expects a response, the function
 ///   returns that response. The function CBOR-encodes its parameter and passes a pointer to and
-///   the length of the encoding to the function named `request` or `notification` imported from
+///   the length of the encoding (preceded with an identifier of the request in the case of
+///   `request`) to the function named `request` or `notification` imported from
 ///   the Wasm module named `interface_<hex>`, where `<hex>` is the lowercase hexadecimal
 ///   representation of `HASH`. Calling these functions panics on targets other than Wasm.
 /// - A `decode(data)` function on every generated type, that decodes a value of that type from
@@ -311,7 +312,8 @@ fn generate(
                 quote! {
                     // SAFETY: the pointer and length designate a valid buffer, alive for the
                     // entire duration of the call.
-                    unsafe { __ffi::request(encoded.as_ptr(), encoded.len()) };
+                    // TODO: pick a meaningful identifier once responses are handled
+                    unsafe { __ffi::request(0, encoded.as_ptr(), encoded.len()) };
                     // TODO: decode the response
                     unimplemented!()
                 }
@@ -677,7 +679,9 @@ fn generate(
             #[link(wasm_import_module = #import_module)]
             unsafe extern "C" {
                 /// Sends a request whose CBOR encoding is the `len` bytes starting at `ptr`.
-                pub(super) fn request(ptr: *const u8, len: usize);
+                /// `id` is an identifier of the request, opaque to everyone but the caller,
+                /// that is passed back alongside the response.
+                pub(super) fn request(id: u32, ptr: *const u8, len: usize);
                 /// Sends a notification whose CBOR encoding is the `len` bytes starting at `ptr`.
                 pub(super) fn notification(ptr: *const u8, len: usize);
             }
