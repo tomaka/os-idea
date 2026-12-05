@@ -227,7 +227,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
 
                 // The message is delivered as a CBOR sequence of the public key of the sender
                 // as a `bstr`, a boolean indicating whether a response is expected, and the
-                // message as a `tstr`.
+                // message as a `bstr`.
                 // The range is within the bounds of the memory of the sender, as it has been
                 // checked when the sender sent the message and the memory can only grow.
                 let message = usize::try_from(delivery.buffer_ptr)
@@ -248,14 +248,14 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 });
                 match delivery.buffer_len {
                     len @ 0..24 => {
-                        prefix.push(0x60 | u8::try_from(len).unwrap_or_else(|_| unreachable!()))
+                        prefix.push(0x40 | u8::try_from(len).unwrap_or_else(|_| unreachable!()))
                     }
                     len @ 24..=0xff => {
-                        prefix.push(0x78);
+                        prefix.push(0x58);
                         prefix.push(u8::try_from(len).unwrap_or_else(|_| unreachable!()));
                     }
                     len @ 0x100..=0xffff => {
-                        prefix.push(0x79);
+                        prefix.push(0x59);
                         prefix
                             .try_extend_from_slice(
                                 &u16::try_from(len)
@@ -265,7 +265,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                             .unwrap_or_else(|_| unreachable!());
                     }
                     len => {
-                        prefix.push(0x7a);
+                        prefix.push(0x5a);
                         prefix
                             .try_extend_from_slice(&len.to_be_bytes())
                             .unwrap_or_else(|_| unreachable!());
@@ -440,7 +440,7 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     /// The parameters of `wait_for_message` are a pointer and a length of a buffer. When a
     /// message is received, it is written to this buffer as a CBOR sequence of the public key
     /// of the sender as a `bstr`, then a boolean indicating whether the message is a request
-    /// that expects a response, then the message itself as a `tstr`. The function returns the
+    /// that expects a response, then the message itself as a `bstr`. The function returns the
     /// length in bytes of this CBOR sequence, interpreted as a `u32`. If this length is
     /// greater than the size of the buffer, nothing is written, and the same message will be
     /// returned at the next call.
