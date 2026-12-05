@@ -2,6 +2,7 @@
 resolver = "3"
 default-members = ["xtask"]
 members = [
+    "executor",
     "interface-bindings",
     "interface-parser",
     "wasi-to-redshirt",
