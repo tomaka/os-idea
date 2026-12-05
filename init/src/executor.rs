@@ -5,7 +5,7 @@
 //! and runs it until it parks itself.
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::{alloc::Allocator, fmt};
+use core::{alloc::Allocator, fmt, num::NonZero};
 
 use crate::low_level_vm;
 
@@ -84,8 +84,8 @@ enum ReadyStatus {
     /// The instance has never been executed. Its `main` function must be called.
     NotStarted,
     /// The instance is suspended in a call to an imported function of type
-    /// [`ModuleImport::Request`] or [`ModuleImport::Notification`], and the message has been
-    /// delivered. The call must return.
+    /// [`ModuleImport::Request`], [`ModuleImport::Notification`], or [`ModuleImport::Respond`],
+    /// and the message has been delivered. The call must return.
     MessageDelivered,
     /// The instance is suspended in a call to an imported function of type
     /// [`ModuleImport::Request`] on an interface implemented natively, and the request must be
@@ -95,6 +95,10 @@ enum ReadyStatus {
         // TODO: not used yet, as native interfaces aren't implemented
         #[expect(dead_code)]
         interface: [u8; 32],
+        /// Identifier of the request passed by the instance.
+        // TODO: not used yet, as native interfaces aren't implemented
+        #[expect(dead_code)]
+        id: u32,
         /// Offset in the linear memory of the instance of the buffer containing the request.
         // TODO: not used yet, as native interfaces aren't implemented
         #[expect(dead_code)]
@@ -142,10 +146,10 @@ enum ReadyStatus {
 /// Entry in [`Instance::pending_delivery`].
 struct PendingDelivery<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
     /// Instance that has sent the message. Suspended in a call to an imported function of type
-    /// [`ModuleImport::Request`] or [`ModuleImport::Notification`].
+    /// [`ModuleImport::Request`], [`ModuleImport::Notification`], or [`ModuleImport::Respond`].
     instance: Instance<TCodeAlloc, TStackAlloc, TMemAlloc>,
-    /// `true` if the message is a request, `false` if it is a notification.
-    expects_response: bool,
+    /// Kind of message.
+    kind: DeliveryKind,
     /// Offset in the linear memory of [`PendingDelivery::instance`] of the buffer containing
     /// the message.
     buffer_ptr: u32,
@@ -153,6 +157,23 @@ struct PendingDelivery<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc:
     /// `buffer_ptr..buffer_ptr + buffer_len` is always within the bounds of the linear memory
     /// of [`PendingDelivery::instance`], as the linear memory can only grow.
     buffer_len: u32,
+}
+
+/// See [`PendingDelivery::kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryKind {
+    /// Message sent with [`ModuleImport::Notification`].
+    Notification,
+    /// Message sent with [`ModuleImport::Request`].
+    Request {
+        /// Identifier passed by the sender. Opaque to the executor.
+        id: u32,
+    },
+    /// Message sent with [`ModuleImport::Respond`].
+    Response {
+        /// Identifier of the request being answered.
+        id: u32,
+    },
 }
 
 /// Instantiated [`Module`].
@@ -181,6 +202,10 @@ struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Alloca
     /// Message that didn't fit in the buffer passed to `wait_for_message`. Delivered before
     /// the ones in [`Instance::pending_delivery`], in order to preserve the ordering.
     oversized_delivery: Option<Box<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+    /// Requests delivered to this instance and not answered yet, indexed by public key of the
+    /// sender and request identifier. The value is the number of such requests, as a sender
+    /// can use the same identifier multiple times.
+    pending_responses: hashbrown::HashMap<([u8; 32], u32), NonZero<u64>, fnv::FnvBuildHasher>,
 }
 
 impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
@@ -226,8 +251,8 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 };
 
                 // The message is delivered as a CBOR sequence of the public key of the sender
-                // as a `bstr`, a boolean indicating whether a response is expected, and the
-                // message as a `bstr`.
+                // as a `bstr`, the kind of message as a `uint`, the identifier of the request
+                // as a `uint` or `nil` for notifications, and the message as a `bstr`.
                 // The range is within the bounds of the memory of the sender, as it has been
                 // checked when the sender sent the message and the memory can only grow.
                 let message = usize::try_from(delivery.buffer_ptr)
@@ -235,42 +260,26 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     .zip(usize::try_from(delivery.buffer_len).ok())
                     .and_then(|(ptr, len)| delivery.instance.vm.memory().get(ptr..)?.get(..len))
                     .unwrap_or_else(|| unreachable!());
-                let mut prefix = arrayvec::ArrayVec::<u8, 40>::new();
-                prefix.push(0x58); // `bstr` whose length is in the next byte
-                prefix.push(32);
+                let mut prefix = arrayvec::ArrayVec::<u8, 45>::new();
+                push_cbor_head(&mut prefix, 2, 32);
                 prefix
                     .try_extend_from_slice(&delivery.instance.public_key)
                     .unwrap_or_else(|_| unreachable!());
-                prefix.push(if delivery.expects_response {
-                    0xf5
-                } else {
-                    0xf4
-                });
-                match delivery.buffer_len {
-                    len @ 0..24 => {
-                        prefix.push(0x40 | u8::try_from(len).unwrap_or_else(|_| unreachable!()))
+                match delivery.kind {
+                    DeliveryKind::Notification => {
+                        prefix.push(0x00);
+                        prefix.push(0xf6);
                     }
-                    len @ 24..=0xff => {
-                        prefix.push(0x58);
-                        prefix.push(u8::try_from(len).unwrap_or_else(|_| unreachable!()));
+                    DeliveryKind::Request { id } => {
+                        prefix.push(0x01);
+                        push_cbor_head(&mut prefix, 0, id);
                     }
-                    len @ 0x100..=0xffff => {
-                        prefix.push(0x59);
-                        prefix
-                            .try_extend_from_slice(
-                                &u16::try_from(len)
-                                    .unwrap_or_else(|_| unreachable!())
-                                    .to_be_bytes(),
-                            )
-                            .unwrap_or_else(|_| unreachable!());
-                    }
-                    len => {
-                        prefix.push(0x5a);
-                        prefix
-                            .try_extend_from_slice(&len.to_be_bytes())
-                            .unwrap_or_else(|_| unreachable!());
+                    DeliveryKind::Response { id } => {
+                        prefix.push(0x02);
+                        push_cbor_head(&mut prefix, 0, id);
                     }
                 }
+                push_cbor_head(&mut prefix, 2, delivery.buffer_len);
 
                 // If the encoded message doesn't fit in a `u32`, it doesn't fit in the buffer
                 // either, and returning `u32::MAX` conveys that.
@@ -292,6 +301,13 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         destination.split_at_mut(prefix.len());
                     destination_prefix.copy_from_slice(&prefix);
                     destination_message.copy_from_slice(message);
+                    if let DeliveryKind::Request { id } = delivery.kind {
+                        instance
+                            .pending_responses
+                            .entry((delivery.instance.public_key, id))
+                            .and_modify(|count| *count = count.saturating_add(1))
+                            .or_insert(NonZero::<u64>::MIN);
+                    }
                     self.ready.push(ReadyInstance {
                         instance: delivery.instance,
                         status: ReadyStatus::MessageDelivered,
@@ -322,9 +338,9 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         .and_then(|import| instance.imports.get(import))
                         .copied()
                         .unwrap_or_else(|| unreachable!());
-                    // All the imports have the signature `(i32, i32)`, which has been checked
-                    // when building the module.
-                    let [low_level_vm::Value::I32(buffer_ptr), low_level_vm::Value::I32(buffer_len)] =
+                    // The parameters of all the imports are only `i32`s and end with a pointer
+                    // and a length, which has been checked when building the module.
+                    let [ref extra_args @ .., low_level_vm::Value::I32(buffer_ptr), low_level_vm::Value::I32(buffer_len)] =
                         args[..]
                     else {
                         unreachable!()
@@ -344,10 +360,14 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         ModuleImport::Request { interface }
                             if self.native_interfaces.contains(&interface) =>
                         {
+                            let [low_level_vm::Value::I32(id)] = *extra_args else {
+                                unreachable!()
+                            };
                             self.ready.push(ReadyInstance {
                                 instance,
                                 status: ReadyStatus::SendingNativeInterfaceRequest {
                                     interface,
+                                    id: id.cast_unsigned(),
                                     buffer_ptr,
                                     buffer_len,
                                 },
@@ -375,12 +395,68 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                                     .get(&interface)
                                     .unwrap_or_else(|| unreachable!()),
                             );
+                            let kind = match *extra_args {
+                                [low_level_vm::Value::I32(id)] => DeliveryKind::Request {
+                                    id: id.cast_unsigned(),
+                                },
+                                [] => DeliveryKind::Notification,
+                                _ => unreachable!(),
+                            };
                             queue.push(PendingDelivery {
                                 instance,
-                                expects_response: matches!(import, ModuleImport::Request { .. }),
+                                kind,
                                 buffer_ptr,
                                 buffer_len,
                             });
+                        }
+                        ModuleImport::Respond => {
+                            let [low_level_vm::Value::I32(requester_ptr), low_level_vm::Value::I32(id)] =
+                                *extra_args
+                            else {
+                                unreachable!()
+                            };
+                            let id = id.cast_unsigned();
+                            let Some(requester) = usize::try_from(requester_ptr.cast_unsigned())
+                                .ok()
+                                .and_then(|ptr| instance.vm.memory().get(ptr..)?.get(..32))
+                            else {
+                                // Sending program died. Silently discard the response.
+                                return;
+                            };
+                            let requester =
+                                <[u8; 32]>::try_from(requester).unwrap_or_else(|_| unreachable!());
+
+                            // Only requests that have been delivered and not answered yet can be
+                            // answered.
+                            let Some(count) = instance.pending_responses.get_mut(&(requester, id))
+                            else {
+                                // Program answered a non-existing request. Crashing it would be
+                                // excessive, so we just silently discard the response.
+                                return;
+                            };
+                            match NonZero::new(count.get() - 1) {
+                                Some(new_count) => *count = new_count,
+                                None => {
+                                    instance.pending_responses.remove(&(requester, id));
+                                }
+                            }
+
+                            let queue = self.delivery_queues.lock().get(&requester).map(Arc::clone);
+                            match queue {
+                                Some(queue) => queue.push(PendingDelivery {
+                                    instance,
+                                    kind: DeliveryKind::Response { id },
+                                    buffer_ptr,
+                                    buffer_len,
+                                }),
+                                // The requester is always registered at the moment, but this
+                                // might change in the future. Discard the response.
+                                // TODO: ?!
+                                None => self.ready.push(ReadyInstance {
+                                    instance,
+                                    status: ReadyStatus::MessageDelivered,
+                                }),
+                            }
                         }
                         ModuleImport::WaitForMessage => {
                             self.ready.push(ReadyInstance {
@@ -432,18 +508,30 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     /// Each imported function of the module must be in a Wasm module named `interface-<hex>`,
     /// where `<hex>` is the lowercase hexadecimal representation of the 32 bytes identifier of
     /// the interface, and must be named either `request` or `notification`, or must be in a Wasm
-    /// module named `interface` and be named `wait_for_message`.
+    /// module named `interface` and be named `wait_for_message` or `respond`.
     ///
-    /// The `wait_for_message` function must have the signature `(i32, i32) -> i32`, and the
-    /// `request` and `notification` functions must have the signature `(i32, i32) -> ()`.
+    /// The `wait_for_message` function must have the signature `(i32, i32) -> i32`, the
+    /// `request` function `(i32, i32, i32) -> ()`, the `notification` function
+    /// `(i32, i32) -> ()`, and the `respond` function `(i32, i32, i32, i32) -> ()`.
+    ///
+    /// The parameters of `notification` are a pointer and a length of a buffer containing the
+    /// message. The parameters of `request` are the same, preceded with an identifier of the
+    /// request, whose meaning is decided by the caller and is opaque to everyone else.
+    ///
+    /// The parameters of `respond` are a pointer to the 32 bytes public key of the sender of a
+    /// request, the identifier of that request, and a pointer and a length of a buffer
+    /// containing the response. Only requests that have been received with `wait_for_message`
+    /// and that haven't been answered yet can be answered, otherwise the instance is destroyed.
     ///
     /// The parameters of `wait_for_message` are a pointer and a length of a buffer. When a
     /// message is received, it is written to this buffer as a CBOR sequence of the public key
-    /// of the sender as a `bstr`, then a boolean indicating whether the message is a request
-    /// that expects a response, then the message itself as a `bstr`. The function returns the
-    /// length in bytes of this CBOR sequence, interpreted as a `u32`. If this length is
-    /// greater than the size of the buffer, nothing is written, and the same message will be
-    /// returned at the next call.
+    /// of the sender as a `bstr`, then the kind of message as a `uint` (`0` for a
+    /// notification, `1` for a request, `2` for a response), then the identifier of the request
+    /// as a `uint` (with the same bits as the `i32` passed by the requester), or `nil` for a
+    /// notification, then the message itself as a `bstr`. The function returns the length in
+    /// bytes of this CBOR sequence, interpreted as a `u32`. If this length is greater than the
+    /// size of the buffer, nothing is written, and the same message will be returned at the
+    /// next call.
     pub fn build(self) -> Result<Module<TCodeAlloc>, ModuleBuilderError> {
         let inner = self.inner.build().map_err(ModuleBuilderError::Vm)?;
 
@@ -469,6 +557,7 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
 
             let import = match (module_name, interface, name) {
                 ("interface", _, "wait_for_message") => ModuleImport::WaitForMessage,
+                ("interface", _, "respond") => ModuleImport::Respond,
                 (_, Some(interface), "request") => ModuleImport::Request { interface },
                 (_, Some(interface), "notification") => ModuleImport::Notification { interface },
                 _ => {
@@ -484,8 +573,25 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
                     &[low_level_vm::ValueType::I32, low_level_vm::ValueType::I32],
                     &[low_level_vm::ValueType::I32],
                 ),
-                ModuleImport::Request { .. } | ModuleImport::Notification { .. } => (
+                ModuleImport::Request { .. } => (
+                    &[
+                        low_level_vm::ValueType::I32,
+                        low_level_vm::ValueType::I32,
+                        low_level_vm::ValueType::I32,
+                    ],
+                    &[],
+                ),
+                ModuleImport::Notification { .. } => (
                     &[low_level_vm::ValueType::I32, low_level_vm::ValueType::I32],
+                    &[],
+                ),
+                ModuleImport::Respond => (
+                    &[
+                        low_level_vm::ValueType::I32,
+                        low_level_vm::ValueType::I32,
+                        low_level_vm::ValueType::I32,
+                        low_level_vm::ValueType::I32,
+                    ],
                     &[],
                 ),
             };
@@ -520,8 +626,8 @@ pub enum ModuleBuilderError {
     Vm(low_level_vm::Error),
     /// An imported function isn't in a Wasm module named `interface-<hex>`, where `<hex>` is
     /// the lowercase hexadecimal representation of 32 bytes, or its name is neither `request`
-    /// nor `notification`. Imported functions named `wait_for_message` in the Wasm module named
-    /// `interface` are an exception and are allowed.
+    /// nor `notification`. Imported functions named `wait_for_message` or `respond` in the Wasm
+    /// module named `interface` are an exception and are allowed.
     InvalidImport {
         /// Wasm module name of the offending imported function.
         module: String,
@@ -555,7 +661,7 @@ impl fmt::Display for ModuleBuilderError {
 }
 
 /// A compiled Wasm module whose imported functions are all interface requests or
-/// notifications, or waiting for a message. See [`ModuleBuilder`].
+/// notifications, waiting for a message, or responding to a request. See [`ModuleBuilder`].
 ///
 /// Cloning a `Module` is cheap, as the compiled code is shared between the clones.
 pub struct Module<TCodeAlloc: Allocator> {
@@ -592,6 +698,8 @@ pub enum ModuleImport {
     },
     /// Function named `wait_for_message` in the Wasm module `interface`.
     WaitForMessage,
+    /// Function named `respond` in the Wasm module `interface`.
+    Respond,
 }
 
 /// Prototype for an instance of a [`Module`].
@@ -734,6 +842,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 interface_handlers,
                 pending_delivery,
                 oversized_delivery: None,
+                pending_responses: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
             },
             status: ReadyStatus::NotStarted,
         });
@@ -816,5 +925,36 @@ impl fmt::Display for InstanceBuilderError {
             write!(f, "{byte:02x}")?;
         }
         Ok(())
+    }
+}
+
+/// Appends to `out` the head of a CBOR data item of the given major type and argument, using
+/// the shortest possible encoding.
+///
+/// # Panic
+///
+/// Panics if `major_type` isn't between 0 and 7, or if `out` doesn't have enough capacity left.
+fn push_cbor_head<const N: usize>(
+    out: &mut arrayvec::ArrayVec<u8, N>,
+    major_type: u8,
+    argument: u32,
+) {
+    assert!(major_type < 8);
+    let major_type = major_type << 5;
+    if let Ok(argument @ 0..24) = u8::try_from(argument) {
+        out.push(major_type | argument);
+    } else if let Ok(argument) = u8::try_from(argument) {
+        out.push(major_type | 24);
+        out.push(argument);
+    } else if let Ok(argument) = u16::try_from(argument) {
+        out.push(major_type | 25);
+        let Ok(()) = out.try_extend_from_slice(&argument.to_be_bytes()) else {
+            panic!()
+        };
+    } else {
+        out.push(major_type | 26);
+        let Ok(()) = out.try_extend_from_slice(&argument.to_be_bytes()) else {
+            panic!()
+        };
     }
 }
