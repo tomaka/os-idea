@@ -1,7 +1,8 @@
 //! Minimal WebAssembly virtual machine.
 //!
 //! Parses a Wasm module with `wasmparser`, translates every function to Cranelift IR by hand
-//! (using `cranelift-frontend`), compiles it to x86-64 machine code with `cranelift-codegen`,
+//! (using `cranelift-frontend`), compiles it to machine code for the architecture the VM is
+//! compiled for with `cranelift-codegen`,
 //! and executes it directly.
 //!
 //! Supported subset:
@@ -15,6 +16,13 @@
 //! - Any number of non-imported `funcref` tables, initialized by active element segments and
 //!   only accessible through `call_indirect`. As no instruction can modify them, their content
 //!   is shared between all the instances of a module.
+//!
+//! # Supported platforms
+//!
+//! The VM doesn't depend on the operating system, but only supports little-endian 64-bit
+//! architectures for which Cranelift supports tail calls and whose relocations are handled
+//! by [`Builder::build`]: x86-64, AArch64 and RISC-V 64. [`Builder::build`] returns
+//! [`Error::Unsupported`] on other architectures.
 //!
 //! # Execution model
 //!
@@ -153,6 +161,8 @@ pub enum Error {
     Compile,
     /// Failed to allocate memory.
     Allocation,
+    /// Failed to make the compiled code visible to the instruction cache of the processor.
+    InstructionCacheFlush,
     /// The requested export doesn't exist or isn't a function.
     NoSuchExport,
     /// The parameters passed to [`Instance::call`] or [`Instance::resume`] don't match the
@@ -219,6 +229,7 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "unsupported Wasm feature: {what}"),
             Error::Compile => write!(f, "compilation failed"),
             Error::Allocation => write!(f, "failed to allocate memory"),
+            Error::InstructionCacheFlush => write!(f, "failed to flush the instruction cache"),
             Error::NoSuchExport => write!(f, "no such exported function"),
             Error::BadArgs => write!(f, "arguments don't match the function signature"),
             Error::NotSuspended => write!(f, "no execution is suspended"),
@@ -243,6 +254,9 @@ struct VmCtx {
     values: *mut u64,
     /// Each table of the module. Points to the `table_infos` field of the [`Module`].
     tables: *const TableInfo,
+    /// Address of each compiled function, indexed by function index. Points to the
+    /// `func_addrs` field of the [`Module`].
+    func_addrs: *const u64,
     /// Wasm stack. Points to the `stack` field of the [`Instance`]. Can change whenever the
     /// execution goes back to the host.
     stack_base: *mut u64,
@@ -370,6 +384,10 @@ pub struct Module<TCodeAlloc: Allocator> {
     /// Location of each element of `tables`. Pointed to by the `tables` field of the
     /// [`VmCtx`]s.
     table_infos: Vec<TableInfo>,
+    /// Address of each function in the compiled code, indexed by function index, or 0 for
+    /// imported functions that haven't been compiled. Pointed to by the `func_addrs` field of
+    /// the [`VmCtx`]s.
+    func_addrs: Vec<u64>,
     /// Active data segments: (offset in memory, bytes).
     data: Vec<(u32, Vec<u8>)>,
     /// Number of `u64` slots of the buffer used to pass parameters and results.
@@ -753,21 +771,79 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             ptr::copy_nonoverlapping(code.as_ptr(), code_mem.as_ptr(), code.len());
         }
 
+        // The compiled code only references other compiled functions, and only through calls,
+        // as the address of the function being executed is loaded from the `VmCtx`.
         for (offset, kind, target, addend) in relocs {
             // Every function referenced by the compiled code has been compiled, as calls to
             // imports never reference the import itself.
             let target_addr = (code_base + offsets[&target]) as i64 + addend;
             let at = unsafe { code_mem.as_ptr().add(offset) };
+            let pc_rel = target_addr - (code_base + offset) as i64;
             match kind {
                 Reloc::X86CallPCRel4 | Reloc::X86PCRel4 => {
-                    let delta = target_addr - (code_base + offset) as i64;
-                    let delta = i32::try_from(delta).map_err(|_| Error::Compile)?;
+                    let delta = i32::try_from(pc_rel).map_err(|_| Error::Compile)?;
                     unsafe { ptr::write_unaligned(at as *mut i32, delta) };
+                }
+                Reloc::Arm64Call => {
+                    // `bl` or `b` instruction, whose 26 lowest bits are the offset divided by 4.
+                    if pc_rel % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&pc_rel) {
+                        return Err(Error::Compile);
+                    }
+                    let imm26 = u32::try_from((pc_rel >> 2) & 0x03ff_ffff)
+                        .unwrap_or_else(|_| unreachable!());
+                    unsafe {
+                        let inst = ptr::read_unaligned(at as *const u32);
+                        ptr::write_unaligned(at as *mut u32, (inst & !0x03ff_ffff) | imm26);
+                    }
+                }
+                Reloc::RiscvCallPlt => {
+                    // `auipc` followed with `jalr`. The offset is split between the 20 bits
+                    // immediate of `auipc` and the 12 bits signed immediate of `jalr`.
+                    let hi20 = pc_rel.wrapping_add(0x800) >> 12;
+                    let lo12 = pc_rel - (hi20 << 12);
+                    if !(-(1 << 19)..(1 << 19)).contains(&hi20) {
+                        return Err(Error::Compile);
+                    }
+                    let hi20 = u32::try_from(hi20 & 0xfffff).unwrap_or_else(|_| unreachable!());
+                    let lo12 = u32::try_from(lo12 & 0xfff).unwrap_or_else(|_| unreachable!());
+                    unsafe {
+                        let auipc = ptr::read_unaligned(at as *const u32);
+                        ptr::write_unaligned(at as *mut u32, (auipc & 0xfff) | (hi20 << 12));
+                        let jalr_at = at.add(4);
+                        let jalr = ptr::read_unaligned(jalr_at as *const u32);
+                        ptr::write_unaligned(
+                            jalr_at as *mut u32,
+                            (jalr & 0x000f_ffff) | (lo12 << 20),
+                        );
+                    }
                 }
                 Reloc::Abs8 => unsafe { ptr::write_unaligned(at as *mut i64, target_addr) },
                 _ => return Err(Error::Unsupported("relocation kind")),
             }
         }
+
+        // On some architectures, such as AArch64 and RISC-V, the instruction cache isn't
+        // coherent with the data cache, and must be explicitly flushed. The code might be
+        // executed by any thread, hence the pipeline flush.
+        // SAFETY: `code_mem` is valid for `code.len()` bytes.
+        unsafe {
+            wasmtime_internal_jit_icache_coherence::clear_cache(
+                code_mem.as_ptr().cast(),
+                code.len(),
+            )
+        }
+        .map_err(|_| Error::InstructionCacheFlush)?;
+        wasmtime_internal_jit_icache_coherence::pipeline_flush_mt()
+            .map_err(|_| Error::InstructionCacheFlush)?;
+
+        let func_addrs = (0..funcs.len())
+            .map(|func_idx| {
+                let func_idx = u32::try_from(func_idx).unwrap_or_else(|_| unreachable!());
+                offsets
+                    .get(&(NAMESPACE_WASM_FUNC, func_idx))
+                    .map_or(0, |offset| (code_base + offset) as u64)
+            })
+            .collect::<Vec<u64>>();
 
         // Initialize the tables, now that the addresses of the functions are known.
         for (table_idx, offset, items) in elements {
@@ -821,6 +897,7 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             globals,
             _tables: tables,
             table_infos,
+            func_addrs,
             data,
             values_len,
         })
@@ -889,7 +966,7 @@ fn build_isa() -> Result<OwnedTargetIsa, Error> {
         .set("opt_level", "speed")
         .map_err(|_| Error::Compile)?;
     flags.set("is_pic", "false").map_err(|_| Error::Compile)?;
-    // Required by Cranelift for tail calls on x86-64.
+    // Required by Cranelift for tail calls on some architectures, such as x86-64.
     flags
         .set("preserve_frame_pointers", "true")
         .map_err(|_| Error::Compile)?;
@@ -901,13 +978,20 @@ fn build_isa() -> Result<OwnedTargetIsa, Error> {
     flags
         .set("probestack_strategy", "inline")
         .map_err(|_| Error::Compile)?;
-    cranelift_codegen::isa::lookup(target_lexicon::triple!("x86_64"))
-        .map_err(|_| Error::Compile)?
+    // `HOST` is the platform the VM is being compiled for.
+    let triple = target_lexicon::HOST;
+    if triple.pointer_width() != Ok(target_lexicon::PointerWidth::U64)
+        || triple.endianness() != Ok(target_lexicon::Endianness::Little)
+    {
+        return Err(Error::Unsupported("host architecture"));
+    }
+    cranelift_codegen::isa::lookup(triple)
+        .map_err(|_| Error::Unsupported("host architecture"))?
         .finish(settings::Flags::new(flags))
         .map_err(|_| Error::Compile)
 }
 
-/// Builds the function `extern "sysv64" fn(vmctx: *mut VmCtx, func: u64, resume_idx: u32)`
+/// Builds the function `extern "C" fn(vmctx: *mut VmCtx, func: u64, resume_idx: u32)`
 /// through which the host executes Wasm code. It calls `func`, which must be a compiled Wasm
 /// function or the exit function, with `vmctx` and `resume_idx`, and returns when the compiled
 /// code returns to the host.
@@ -916,7 +1000,7 @@ fn build_entry_trampoline(
     builder_ctx: &mut FunctionBuilderContext,
     frontend_config: cranelift_codegen::isa::TargetFrontendConfig,
 ) {
-    let mut tramp_sig = Signature::new(CallConv::SystemV);
+    let mut tramp_sig = Signature::new(CallConv::triple_default(&target_lexicon::HOST));
     tramp_sig.params.push(AbiParam::new(types::I64));
     tramp_sig.params.push(AbiParam::new(types::I64));
     tramp_sig.params.push(AbiParam::new(types::I32));
@@ -1078,6 +1162,7 @@ impl<
             globals: globals.as_mut_ptr(),
             values: values.as_mut_ptr(),
             tables: module_ref.table_infos.as_ptr(),
+            func_addrs: module_ref.func_addrs.as_ptr(),
             stack_base: stack.as_mut_ptr(),
             stack_len: 0,
             fp: 0,
@@ -1238,7 +1323,7 @@ impl<
         // SAFETY: the entry trampoline is a function with this signature, and doesn't unwind.
         let entry = unsafe {
             let module = self.module.as_ref();
-            mem::transmute::<*const u8, unsafe extern "sysv64" fn(*mut VmCtx, u64, u32)>(
+            mem::transmute::<*const u8, unsafe extern "C" fn(*mut VmCtx, u64, u32)>(
                 module.code.add(module.entry_offset).as_ptr(),
             )
         };
@@ -1465,8 +1550,6 @@ struct Translator<'a> {
     /// Block that writes the given `STATUS_TRAP_*` constant to the `VmCtx` and returns to the
     /// host. Filled by [`Translator::finish`].
     trap_blocks: Vec<(u32, ir::Block)>,
-    /// Reference to the function being compiled.
-    self_ref: ir::FuncRef,
     /// Signature returned by [`wasm_func_signature`].
     wasm_sig: ir::SigRef,
     /// Each local and its type, parameters first.
@@ -1494,13 +1577,9 @@ impl<'a> Translator<'a> {
         builder.func.layout.append_block(entry);
         let vmctx = builder.block_params(entry)[0];
 
-        let self_ref = import_wasm_func(&mut builder, func_idx as u32);
         let wasm_sig = builder.import_signature(wasm_func_signature());
         let fp_var = builder.declare_var(types::I64);
         let frame_var = builder.declare_var(types::I64);
-
-        let mut func_refs = BTreeMap::new();
-        func_refs.insert(func_idx as u32, self_ref);
 
         Translator {
             builder,
@@ -1518,13 +1597,12 @@ impl<'a> Translator<'a> {
             frame_size_insts: Vec::new(),
             max_saved_stack: 0,
             trap_blocks: Vec::new(),
-            self_ref,
             wasm_sig,
             locals: Vec::new(),
             stack: Vec::new(),
             frames: Vec::new(),
             reachable: true,
-            func_refs,
+            func_refs: BTreeMap::new(),
         }
     }
 
@@ -1736,7 +1814,7 @@ impl<'a> Translator<'a> {
     /// Writes `status` to the `VmCtx`, alongside with the function being compiled and
     /// `resume_idx` as the location where to continue the execution, then returns to the host.
     fn yield_to_host(&mut self, status: u32, resume_idx: u32) {
-        let self_addr = self.builder.ins().func_addr(types::I64, self.self_ref);
+        let self_addr = self.self_addr();
         self.builder.ins().store(
             MemFlagsData::trusted(),
             self_addr,
@@ -1794,7 +1872,7 @@ impl<'a> Translator<'a> {
             .push(self.builder.func.dfg.value_def(frame_size).unwrap_inst());
         let callee_fp = self.builder.ins().iadd(fp, frame_size);
         let callee_frame = self.builder.ins().iadd(frame, frame_size);
-        let self_addr = self.builder.ins().func_addr(types::I64, self.self_ref);
+        let self_addr = self.self_addr();
         let resume_idx = self.builder.ins().iconst(types::I64, i64::from(resume_idx));
         for (i, value) in [self_addr, resume_idx, fp].into_iter().enumerate() {
             self.builder
@@ -1841,6 +1919,19 @@ impl<'a> Translator<'a> {
             return_fn,
             &[self.vmctx, return_idx],
         );
+    }
+
+    /// Loads the address of the function being compiled from the `VmCtx`.
+    fn self_addr(&mut self) -> ir::Value {
+        // Done through the `VmCtx` rather than with `func_addr` in order to not have to
+        // support the relocations that `func_addr` produces on each architecture.
+        let func_addrs = self.vmctx_load(offset_of!(VmCtx, func_addrs));
+        self.builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            func_addrs,
+            (self.func_idx * 8) as i32,
+        )
     }
 
     /// Returns the block that writes the given `STATUS_TRAP_*` constant and returns to the
