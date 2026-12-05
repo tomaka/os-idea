@@ -13,8 +13,6 @@ use crate::low_level_vm;
 pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
     /// Instances that are ready to unpark, alongside with what to do when unparking them.
     ready: crossbeam_queue::SegQueue<ReadyInstance<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-    /// Proof that the trap handlers are installed, necessary in order to create instances.
-    trap_handlers: low_level_vm::TrapHandlers,
     /// Interfaces implemented natively by the host. See
     /// [`ExecutorBuilder::register_native_interface`].
     native_interfaces: hashbrown::HashSet<[u8; 32], fnv::FnvBuildHasher>,
@@ -32,8 +30,6 @@ pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
 
 /// Prototype for an [`Executor`].
 pub struct ExecutorBuilder {
-    /// See [`Executor::trap_handlers`].
-    trap_handlers: low_level_vm::TrapHandlers,
     /// See [`Executor::native_interfaces`].
     native_interfaces: hashbrown::HashSet<[u8; 32], fnv::FnvBuildHasher>,
 }
@@ -41,9 +37,8 @@ pub struct ExecutorBuilder {
 impl ExecutorBuilder {
     /// Initializes a new builder. Initially, no interface is implemented natively.
     #[inline]
-    pub fn new(trap_handlers: low_level_vm::TrapHandlers) -> Self {
+    pub fn new() -> Self {
         ExecutorBuilder {
-            trap_handlers,
             native_interfaces: hashbrown::HashSet::with_hasher(fnv::FnvBuildHasher::default()),
         }
     }
@@ -62,7 +57,6 @@ impl ExecutorBuilder {
     ) -> Executor<TCodeAlloc, TStackAlloc, TMemAlloc> {
         Executor {
             ready: crossbeam_queue::SegQueue::new(),
-            trap_handlers: self.trap_handlers,
             native_interfaces: self.native_interfaces,
             delivery_queues: spin::Mutex::new(hashbrown::HashMap::with_hasher(
                 fnv::FnvBuildHasher::default(),
@@ -712,7 +706,7 @@ pub struct InstanceBuilder<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAl
     /// [`InstanceBuilder::register_interface_handler`], in order of registration. Might contain
     /// duplicate interfaces, which are reported by [`InstanceBuilder::build`].
     interface_handlers: Vec<([u8; 32], [u8; 32])>,
-    /// Allocator of the native stack of the instance.
+    /// Allocator of the Wasm stack of the instance.
     stack_allocator: TStackAlloc,
     /// Allocator of the linear memory of the instance.
     memory_allocator: TMemAlloc,
@@ -724,7 +718,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// Initializes a new builder for an instance of the given module, whose public key is
     /// `public_key`.
     ///
-    /// The native stack of the instance is allocated with `stack_allocator`, and its linear
+    /// The Wasm stack of the instance is allocated with `stack_allocator`, and its linear
     /// memory with `memory_allocator`. See [`low_level_vm::Instance::new`] for the constraints
     /// on these allocators.
     ///
@@ -825,7 +819,6 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
 
         let vm = low_level_vm::Instance::new(
             self.module.inner,
-            &executor.trap_handlers,
             self.stack_allocator,
             self.memory_allocator,
         )

@@ -1,7 +1,6 @@
 extern crate alloc;
 
 mod alloc_mmap;
-mod alloc_stack_guard;
 mod executor;
 mod low_level_vm;
 
@@ -95,19 +94,7 @@ pub fn run(config: Config) -> ! {
 
     println!("Hello world");
 
-    // SAFETY: nothing else in this program installs signal handlers.
-    let trap_handlers = match unsafe { low_level_vm::install_trap_handlers() } {
-        Ok(trap_handlers) => trap_handlers,
-        Err(err) => {
-            println!("Failed to install the trap handlers: {err}");
-            // As PID 1, exiting would make the kernel panic. Pause forever instead.
-            loop {
-                std::thread::park();
-            }
-        }
-    };
-
-    let executor = executor::ExecutorBuilder::new(trap_handlers).build();
+    let executor = executor::ExecutorBuilder::new().build();
 
     // Instantiate each available program.
     let mut num_instances = 0usize;

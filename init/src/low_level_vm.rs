@@ -18,95 +18,115 @@
 //!
 //! # Execution model
 //!
-//! Every [`Instance`] owns a native stack, separate from the stack of the host, on which the
-//! Wasm code runs.
+//! The Wasm code never stores anything on the native stack across calls between Wasm
+//! functions. Instead, each instance owns a *Wasm stack*, which is a buffer allocated with the
+//! allocator passed by the user, and in which each active Wasm function has a frame.
 //!
-//! Execution of the Wasm code switches back to the host stack when:
+//! Each compiled Wasm function has the signature `fn(vmctx, resume_idx)` and uses the `tail`
+//! calling convention. A `resume_idx` of 0 starts the function from the beginning, and a
+//! `resume_idx` of `k` (with `k >= 1`) continues the execution of the function right after its
+//! `k`-th call site, after reloading its locals and operand stack from its frame.
 //!
-//! - The called function returns.
+//! - Calling a Wasm function consists in writing the parameters to the values buffer, saving
+//!   the locals and operand stack of the caller in its frame, writing the header of the frame
+//!   of the callee (see [`FRAME_HEADER_SLOTS`]), then tail-calling the callee.
+//! - Returning from a Wasm function consists in writing the results to the values buffer, then
+//!   tail-calling the caller with the resume index found in the header of the frame.
+//!
+//! Since every transfer of control between Wasm functions is a tail call, the native stack never
+//! grows. Whenever the compiled code executes a plain `return`, the execution goes back to the
+//! host, which reads the `status` field of the [`VmCtx`] in order to determine what happened:
+//!
+//! - The called function has returned.
 //! - The Wasm code calls an imported function. The host gets a [`RunOutcome::ImportCall`] and
 //!   can later continue the execution with [`Instance::resume`].
 //! - The Wasm code executes `memory.grow`. The host gets a [`RunOutcome::MemoryGrow`], can
 //!   grow the memory with [`Instance::grow_memory`], and can later continue the execution with
 //!   [`Instance::resume`].
-//! - The Wasm code traps. Cranelift compiles traps into `ud2` instructions or relies on the
-//!   CPU raising an exception. The resulting `SIGILL`, `SIGFPE` or `SIGSEGV` is caught by a
-//!   signal handler (see [`install_trap_handlers`]) that redirects the execution to a routine
-//!   that abandons the Wasm stack and jumps back to the host stack.
+//! - The frame of a Wasm function doesn't fit in the Wasm stack. The host grows the Wasm stack,
+//!   or reports a [`Trap::StackOverflow`] if it has reached its maximum size, then continues the
+//!   execution.
+//! - The Wasm code traps. All traps are explicit checks in the compiled code, and no signal
+//!   handler is involved.
 //!
-//! The memory of the compiled code, of the native stacks, and of the linear memories is
+//! In each case, the code to call in order to continue the execution and its resume index are
+//! written to the `resume_fn` and `resume_idx` fields of the [`VmCtx`].
+//!
+//! The memory of the compiled code, of the Wasm stacks, and of the linear memories is
 //! obtained from implementations of [`Allocator`] passed by the user. [`Instance::grow_memory`]
 //! calls [`Allocator::grow_zeroed`] on the allocator of the linear memory of the instance.
-//!
-//! The allocator of the native stacks is wrapped in a [`WithStackGuard`], so that a stack
-//! overflow faults in the guard region below the stack instead of overwriting the memory located
-//! there. Such a fault is reported as [`Trap::StackOverflow`] if it happens in the Wasm code.
 
 use core::{
     alloc::{Allocator, Layout},
-    arch::global_asm,
-    cell::Cell,
     fmt,
     marker::PhantomData,
-    mem::{self, offset_of, MaybeUninit},
-    pin::Pin,
+    mem::{self, offset_of},
     ptr::{self, NonNull},
     slice,
 };
 use std::collections::BTreeMap;
 
-use crate::alloc_stack_guard::{self, WithStackGuard};
-
-mod stack_switch;
-
 use arrayvec::ArrayVec;
 use cranelift_codegen::{
+    Context, FinalizedRelocTarget,
     binemit::Reloc,
     control::ControlPlane,
     ir::{
-        self, condcodes::IntCC, types, AbiParam, BlockArg, BlockCall, ExtFuncData, ExternalName,
-        InstBuilder, JumpTableData, MemFlagsData, Signature, TrapCode, UserExternalName,
-        UserFuncName,
+        self, AbiParam, BlockArg, BlockCall, ExtFuncData, ExternalName, InstBuilder, JumpTableData,
+        MemFlagsData, Signature, UserExternalName, UserFuncName, condcodes::IntCC,
+        immediates::Imm64, types,
     },
     isa::{CallConv, OwnedTargetIsa},
     settings::{self, Configurable as _},
-    Context, FinalizedRelocTarget,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use wasmparser::{BlockType, FuncType, Operator, Payload, ValType};
+
+mod tests;
 
 /// Size of a Wasm memory page in bytes.
 const WASM_PAGE_SIZE: u64 = 65536;
 
 /// Namespace of the [`UserExternalName`]s that designate Wasm functions.
 const NAMESPACE_WASM_FUNC: u32 = 0;
-/// Namespace of the [`UserExternalName`]s that designate trampolines.
-const NAMESPACE_TRAMPOLINE: u32 = 1;
-/// Namespace of the [`UserExternalName`]s that designate routines of the host:
-/// [`stack_switch::stack_switch_yield`] at index 0.
-const NAMESPACE_HOST: u32 = 2;
+/// Namespace of the [`UserExternalName`]s that designate the functions that aren't Wasm
+/// functions: the entry trampoline at index 0, and the exit function at index 1. See
+/// [`build_entry_trampoline`] and [`build_exit_function`].
+const NAMESPACE_HOST: u32 = 1;
 
-/// Layout of the native stack of each instance.
-const STACK_LAYOUT: Layout = match Layout::from_size_align(1024 * 1024, 16) {
-    Ok(layout) => layout,
-    Err(_) => panic!(),
-};
+/// Maximum size in bytes of the Wasm stack of each instance.
+const MAX_STACK_SIZE: u64 = 1024 * 1024;
+/// Size in bytes of the Wasm stack of each instance when it is first allocated.
+const INITIAL_STACK_SIZE: u64 = 4096;
 /// Alignment of the allocations of the linear memory of each instance.
 const MEMORY_ALIGN: usize = 16;
-/// Size in bytes of the alternate signal stack, if one has to be allocated.
-const SIGNAL_STACK_SIZE: usize = 64 * 1024;
+
+/// Number of `u64` slots at the start of each frame of the Wasm stack. They contain, in order:
+/// the address of the code to tail-call when the function returns, the resume index to pass to
+/// it, and the offset in bytes of the frame of the caller within the Wasm stack.
+/// The rest of the frame contains the locals then the operand stack, saved at each call site.
+const FRAME_HEADER_SLOTS: u64 = 3;
 
 /// Value written by the compiled code to the `import_idx` field of the [`VmCtx`] before
 /// yielding, in order to indicate that it executes `memory.grow` rather than calling an import.
 /// Can never be a valid function index, as the validator limits the number of functions.
 const IMPORT_IDX_MEMORY_GROW: u32 = u32::MAX;
 
-thread_local! {
-    /// Context of the instance currently executing Wasm code on this thread, or null if none.
-    ///
-    /// Read by the signal handler in order to determine whether a fault comes from Wasm code.
-    static CURRENT_VMCTX: Cell<*mut VmCtx> = const { Cell::new(ptr::null_mut()) };
-}
+// Values written by the compiled code to the `status` field of the [`VmCtx`] before returning
+// to the host.
+/// The function called by the host has returned. Its results are in the values buffer.
+const STATUS_FINISHED: u32 = 0;
+/// The Wasm code calls an import or executes `memory.grow`, depending on `import_idx`.
+const STATUS_YIELDED: u32 = 1;
+/// The Wasm stack must be grown to at least `stack_needed` bytes.
+const STATUS_NEED_STACK: u32 = 2;
+const STATUS_TRAP_UNREACHABLE: u32 = 3;
+const STATUS_TRAP_OUT_OF_BOUNDS: u32 = 4;
+const STATUS_TRAP_DIVISION_BY_ZERO: u32 = 5;
+const STATUS_TRAP_INTEGER_OVERFLOW: u32 = 6;
+const STATUS_TRAP_TABLE_OUT_OF_BOUNDS: u32 = 7;
+const STATUS_TRAP_INDIRECT_CALL_TO_NULL: u32 = 8;
+const STATUS_TRAP_BAD_SIGNATURE: u32 = 9;
 
 /// A Wasm value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,8 +160,6 @@ pub enum Error {
     BadArgs,
     /// [`Instance::resume`] was called while no execution is suspended.
     NotSuspended,
-    /// Failed to install the signal handlers.
-    SignalHandlers,
     /// The Wasm code has trapped.
     Trap(Trap),
 }
@@ -157,7 +175,7 @@ pub enum Trap {
     DivisionByZero,
     /// The result of a signed integer division doesn't fit in its type.
     IntegerOverflow,
-    /// The native stack of the instance is exhausted.
+    /// The Wasm stack of the instance has reached its maximum size.
     StackOverflow,
     /// The index passed to `call_indirect` is out of the bounds of the table.
     TableOutOfBounds,
@@ -165,8 +183,6 @@ pub enum Trap {
     IndirectCallToNull,
     /// The function designated by `call_indirect` doesn't have the expected signature.
     BadSignature,
-    /// The Wasm code has faulted for an unknown reason. Indicates a bug in the VM.
-    Unknown,
 }
 
 /// What happened to the execution of Wasm code after [`Instance::call`] or
@@ -206,13 +222,12 @@ impl fmt::Display for Error {
             Error::NoSuchExport => write!(f, "no such exported function"),
             Error::BadArgs => write!(f, "arguments don't match the function signature"),
             Error::NotSuspended => write!(f, "no execution is suspended"),
-            Error::SignalHandlers => write!(f, "failed to install the signal handlers"),
             Error::Trap(trap) => write!(f, "Wasm trap: {trap:?}"),
         }
     }
 }
 
-/// Context passed as hidden first parameter to every compiled function.
+/// Context passed as first parameter to every compiled function.
 #[repr(C)]
 struct VmCtx {
     /// Linear memory, allocated with the `memory_allocator` of the [`Instance`],
@@ -223,27 +238,31 @@ struct VmCtx {
     /// Maximum number of pages of the linear memory. At most 65536.
     mem_max_pages: u64,
     globals: *mut u64,
-    /// Buffer used to pass parameters and results between the host and the Wasm code.
+    /// Buffer used to pass parameters and results between functions, and between the host and
+    /// the Wasm code.
     values: *mut u64,
+    /// Each table of the module. Points to the `table_infos` field of the [`Module`].
+    tables: *const TableInfo,
+    /// Wasm stack. Points to the `stack` field of the [`Instance`]. Can change whenever the
+    /// execution goes back to the host.
+    stack_base: *mut u64,
+    /// Size in bytes of the Wasm stack.
+    stack_len: u64,
+    /// Offset in bytes within the Wasm stack of the frame of the function being executed.
+    fp: u64,
+    /// Size in bytes that the Wasm stack must have, written by the compiled code before
+    /// returning [`STATUS_NEED_STACK`].
+    stack_needed: u64,
+    /// Address of the code to call in order to continue the execution, written by the compiled
+    /// code before returning to the host, except when it returns [`STATUS_FINISHED`] or a trap.
+    resume_fn: u64,
+    /// Resume index to pass to `resume_fn`.
+    resume_idx: u32,
+    /// Why the compiled code has returned to the host. One of the `STATUS_*` constants.
+    status: u32,
     /// Index of the import called by the Wasm code, or [`IMPORT_IDX_MEMORY_GROW`], written by
     /// the compiled code before it yields.
     import_idx: u32,
-    /// Signature of each function of the module, imported functions first.
-    funcs: *const FuncSig,
-    /// Each table of the module. Points to the `table_infos` field of the [`Module`].
-    tables: *const TableInfo,
-    /// Signal number of the latest trap, written by the signal handler.
-    trap_signal: u32,
-    /// Instruction pointer of the latest trap, written by the signal handler.
-    trap_pc: u64,
-    /// Faulting address of the latest trap, written by the signal handler.
-    trap_addr: u64,
-    /// Pointer to the [`stack_switch::Context`] of the [`Instance`], in which the Wasm code runs
-    /// as the fiber. Cast to `*mut ()`, as its type depends on the stack allocator.
-    stack_ctx: *mut (),
-    /// Range of addresses of the compiled code of the module.
-    code_start: u64,
-    code_end: u64,
 }
 
 /// Location and size of a table, accessed by the compiled code.
@@ -288,17 +307,16 @@ impl FuncSig {
                 .collect::<Result<_, _>>()?,
         })
     }
+}
 
-    /// Cranelift signature of the compiled function: `vmctx` followed by the Wasm params.
-    fn to_clif(&self) -> Signature {
-        let mut sig = Signature::new(CallConv::SystemV);
-        sig.params.push(AbiParam::new(types::I64));
-        sig.params
-            .extend(self.params.iter().map(|t| AbiParam::new(*t)));
-        sig.returns
-            .extend(self.results.iter().map(|t| AbiParam::new(*t)));
-        sig
-    }
+/// Cranelift signature shared by all the compiled Wasm functions, regardless of their Wasm
+/// signature: `fn(vmctx: i64, resume_idx: i32)`, with the `tail` calling convention. See the
+/// module-level documentation.
+fn wasm_func_signature() -> Signature {
+    let mut sig = Signature::new(CallConv::Tail);
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I32));
+    sig
 }
 
 fn val_type(ty: ValType) -> Result<ir::Type, Error> {
@@ -335,8 +353,12 @@ pub struct Module<TCodeAlloc: Allocator> {
     funcs: Vec<FuncSig>,
     /// Imported functions: (module name, field name).
     imports: Vec<(String, String)>,
-    /// Exported functions: name => (function index, offset of the trampoline in `code`).
+    /// Exported functions: name => (function index, offset of the compiled function in `code`).
     exports: BTreeMap<String, (u32, usize)>,
+    /// Offset in `code` of the entry trampoline. See [`build_entry_trampoline`].
+    entry_offset: usize,
+    /// Offset in `code` of the exit function. See [`build_exit_function`].
+    exit_offset: usize,
     /// Minimum number of pages of the memory, if any.
     memory_pages: Option<u64>,
     /// Maximum number of pages of the memory. 0 if there is no memory.
@@ -350,8 +372,6 @@ pub struct Module<TCodeAlloc: Allocator> {
     table_infos: Vec<TableInfo>,
     /// Active data segments: (offset in memory, bytes).
     data: Vec<(u32, Vec<u8>)>,
-    /// Offset in `code` of each trapping instruction => trap code.
-    traps: BTreeMap<usize, TrapCode>,
     /// Number of `u64` slots of the buffer used to pass parameters and results.
     values_len: usize,
 }
@@ -575,7 +595,9 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             .iter()
             .map(|idx| types[*idx as usize].clone())
             .collect::<Vec<FuncSig>>();
-        let values_len = funcs
+        // Includes the types that aren't the type of any function, as `call_indirect` writes the
+        // parameters to the values buffer.
+        let values_len = types
             .iter()
             .map(|sig| sig.params.len().max(sig.results.len()))
             .max()
@@ -617,17 +639,15 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
         let mut offsets = BTreeMap::<(u32, u32), usize>::new();
         // (offset in `code`, kind, target, addend)
         let mut relocs = Vec::<(usize, Reloc, (u32, u32), i64)>::new();
-        // Offset in `code` of each trapping instruction => trap code.
-        let mut traps = BTreeMap::<usize, TrapCode>::new();
 
         // Compile all the Wasm functions, followed with the wrappers of the imports referenced
-        // by a table, followed with one trampoline per exported function.
+        // by a table, followed with the entry trampoline and the exit function.
         // Bodies are those of the non-imported functions.
-        for item_idx in 0..(bodies.len() + wrapped_imports.len() + exports.len()) {
+        for item_idx in 0..(bodies.len() + wrapped_imports.len() + 2) {
             ctx.clear();
             let (namespace, index) = if let Some(body) = bodies.get(item_idx) {
                 let func_idx = imports.len() + item_idx;
-                ctx.func.signature = funcs[func_idx].to_clif();
+                ctx.func.signature = wasm_func_signature();
                 let builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
                 let mut translator = Translator::new(
                     builder,
@@ -638,14 +658,27 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                     &globals,
                     func_idx,
                 );
-                translator.translate(body)?;
+                let mut local_types = Vec::new();
+                for local in body.get_locals_reader()? {
+                    let (count, ty) = local?;
+                    let ty = val_type(ty)?;
+                    for _ in 0..count {
+                        local_types.push(ty);
+                    }
+                }
+                translator.translate_start(&local_types);
+                let mut reader = body.get_operators_reader()?;
+                while !reader.eof() {
+                    translator.translate_op(reader.read()?)?;
+                }
+                translator.finish();
                 translator.builder.finalize(isa.frontend_config());
                 (NAMESPACE_WASM_FUNC, func_idx as u32)
             } else if let Some(&import_idx) = wrapped_imports.get(item_idx - bodies.len()) {
                 // The wrapper simply passes its parameters to the import and returns its
                 // result, if any.
                 let func_idx = import_idx as usize;
-                ctx.func.signature = funcs[func_idx].to_clif();
+                ctx.func.signature = wasm_func_signature();
                 let builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
                 let mut translator = Translator::new(
                     builder,
@@ -656,34 +689,25 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                     &globals,
                     func_idx,
                 );
-                let entry = translator
-                    .builder
-                    .current_block()
-                    .unwrap_or_else(|| unreachable!());
-                let params = translator.builder.block_params(entry)[1..].to_vec();
-                translator.stack.extend(params);
+                translator.translate_start(&[]);
+                for local_index in 0..funcs[func_idx].params.len() {
+                    translator.translate_op(Operator::LocalGet {
+                        local_index: local_index as u32,
+                    })?;
+                }
                 translator.translate_op(Operator::Call {
                     function_index: import_idx,
                 })?;
-                let results = translator.stack.clone();
-                translator.builder.ins().return_(&results);
-                translator.builder.seal_all_blocks();
+                translator.translate_op(Operator::End)?;
+                translator.finish();
                 translator.builder.finalize(isa.frontend_config());
                 (NAMESPACE_WASM_FUNC, import_idx)
+            } else if item_idx == bodies.len() + wrapped_imports.len() {
+                build_entry_trampoline(&mut ctx.func, &mut builder_ctx, isa.frontend_config());
+                (NAMESPACE_HOST, 0)
             } else {
-                let export_idx = item_idx - bodies.len() - wrapped_imports.len();
-                let func_idx = exports[export_idx].1;
-                if (func_idx as usize) < imports.len() {
-                    return Err(Error::Unsupported("re-exported import"));
-                }
-                build_trampoline(
-                    &mut ctx.func,
-                    &mut builder_ctx,
-                    &funcs[func_idx as usize],
-                    func_idx,
-                    isa.frontend_config(),
-                );
-                (NAMESPACE_TRAMPOLINE, export_idx as u32)
+                build_exit_function(&mut ctx.func, &mut builder_ctx, isa.frontend_config());
+                (NAMESPACE_HOST, 1)
             };
             ctx.func.name = UserFuncName::user(namespace, index);
 
@@ -698,9 +722,6 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             code.extend_from_slice(compiled.code_buffer());
             offsets.insert((namespace, index), base);
             let compiled_relocs = compiled.buffer.relocs().to_vec();
-            for trap in compiled.buffer.traps() {
-                traps.insert(base + trap.offset as usize, trap.code);
-            }
 
             for reloc in compiled_relocs {
                 let target = match &reloc.target {
@@ -733,11 +754,9 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
         }
 
         for (offset, kind, target, addend) in relocs {
-            let target_addr = if target == (NAMESPACE_HOST, 0) {
-                (stack_switch::stack_switch_yield as *const ()).addr() as i64 + addend
-            } else {
-                (code_base + offsets[&target]) as i64 + addend
-            };
+            // Every function referenced by the compiled code has been compiled, as calls to
+            // imports never reference the import itself.
+            let target_addr = (code_base + offsets[&target]) as i64 + addend;
             let at = unsafe { code_mem.as_ptr().add(offset) };
             match kind {
                 Reloc::X86CallPCRel4 | Reloc::X86PCRel4 => {
@@ -780,12 +799,13 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
 
         let exports = exports
             .into_iter()
-            .enumerate()
-            .map(|(export_idx, (name, func_idx))| {
-                let offset = offsets[&(NAMESPACE_TRAMPOLINE, export_idx as u32)];
-                (name, (func_idx, offset))
+            .map(|(name, func_idx)| {
+                let offset = *offsets
+                    .get(&(NAMESPACE_WASM_FUNC, func_idx))
+                    .ok_or(Error::Unsupported("re-exported import"))?;
+                Ok((name, (func_idx, offset)))
             })
-            .collect();
+            .collect::<Result<BTreeMap<_, _>, Error>>()?;
 
         Ok(Module {
             code: code_mem,
@@ -794,13 +814,14 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             funcs,
             imports,
             exports,
+            entry_offset: offsets[&(NAMESPACE_HOST, 0)],
+            exit_offset: offsets[&(NAMESPACE_HOST, 1)],
             memory_pages,
             memory_max_pages,
             globals,
             _tables: tables,
             table_infos,
             data,
-            traps,
             values_len,
         })
     }
@@ -868,15 +889,17 @@ fn build_isa() -> Result<OwnedTargetIsa, Error> {
         .set("opt_level", "speed")
         .map_err(|_| Error::Compile)?;
     flags.set("is_pic", "false").map_err(|_| Error::Compile)?;
-    // Makes sure that functions with a large stack frame can't skip over the guard region.
+    // Required by Cranelift for tail calls on x86-64.
+    flags
+        .set("preserve_frame_pointers", "true")
+        .map_err(|_| Error::Compile)?;
+    // The compiled code runs on the native stack of the host. Makes sure that a function with a
+    // large stack frame can't skip over the guard page of the host stack.
     flags
         .set("enable_probestack", "true")
         .map_err(|_| Error::Compile)?;
     flags
         .set("probestack_strategy", "inline")
-        .map_err(|_| Error::Compile)?;
-    flags
-        .set("enable_multi_ret_implicit_sret", "true")
         .map_err(|_| Error::Compile)?;
     cranelift_codegen::isa::lookup(target_lexicon::triple!("x86_64"))
         .map_err(|_| Error::Compile)?
@@ -884,52 +907,66 @@ fn build_isa() -> Result<OwnedTargetIsa, Error> {
         .map_err(|_| Error::Compile)
 }
 
-/// Builds a function `extern "sysv64" fn(vmctx: *mut VmCtx, values: *mut u64)` that reads the
-/// parameters from `values`, calls the given Wasm function, then writes back the results into
-/// `values`.
-fn build_trampoline(
+/// Builds the function `extern "sysv64" fn(vmctx: *mut VmCtx, func: u64, resume_idx: u32)`
+/// through which the host executes Wasm code. It calls `func`, which must be a compiled Wasm
+/// function or the exit function, with `vmctx` and `resume_idx`, and returns when the compiled
+/// code returns to the host.
+fn build_entry_trampoline(
     func: &mut ir::Function,
     builder_ctx: &mut FunctionBuilderContext,
-    sig: &FuncSig,
-    func_idx: u32,
     frontend_config: cranelift_codegen::isa::TargetFrontendConfig,
 ) {
     let mut tramp_sig = Signature::new(CallConv::SystemV);
     tramp_sig.params.push(AbiParam::new(types::I64));
     tramp_sig.params.push(AbiParam::new(types::I64));
+    tramp_sig.params.push(AbiParam::new(types::I32));
     func.signature = tramp_sig;
 
     let mut builder = FunctionBuilder::new(func, builder_ctx);
-    let callee = import_wasm_func(&mut builder, sig, func_idx);
+    let wasm_sig = builder.import_signature(wasm_func_signature());
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let [vmctx, callee, resume_idx] = *builder.block_params(entry) else {
+        unreachable!()
+    };
+    builder
+        .ins()
+        .call_indirect(wasm_sig, callee, &[vmctx, resume_idx]);
+    builder.ins().return_(&[]);
+    builder.seal_all_blocks();
+    builder.finalize(frontend_config);
+}
 
+/// Builds the function with the same signature as the compiled Wasm functions that the
+/// function called by the host returns to. It writes [`STATUS_FINISHED`] to the [`VmCtx`] and
+/// returns to the host.
+fn build_exit_function(
+    func: &mut ir::Function,
+    builder_ctx: &mut FunctionBuilderContext,
+    frontend_config: cranelift_codegen::isa::TargetFrontendConfig,
+) {
+    func.signature = wasm_func_signature();
+    let mut builder = FunctionBuilder::new(func, builder_ctx);
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     let vmctx = builder.block_params(entry)[0];
-    let values = builder.block_params(entry)[1];
-
-    let mut args = vec![vmctx];
-    for (i, ty) in sig.params.iter().enumerate() {
-        let v = builder
-            .ins()
-            .load(*ty, MemFlagsData::trusted(), values, (i * 8) as i32);
-        args.push(v);
-    }
-    let call = builder.ins().call(callee, &args);
-    let results = builder.inst_results(call).to_vec();
-    for (i, v) in results.into_iter().enumerate() {
-        builder
-            .ins()
-            .store(MemFlagsData::trusted(), v, values, (i * 8) as i32);
-    }
+    let status = builder.ins().iconst(types::I32, i64::from(STATUS_FINISHED));
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        status,
+        vmctx,
+        offset_of!(VmCtx, status) as i32,
+    );
     builder.ins().return_(&[]);
     builder.seal_all_blocks();
     builder.finalize(frontend_config);
 }
 
 /// Declares, in the function being built, a reference to the given Wasm function.
-fn import_wasm_func(builder: &mut FunctionBuilder, sig: &FuncSig, func_idx: u32) -> ir::FuncRef {
-    let signature = builder.import_signature(sig.to_clif());
+fn import_wasm_func(builder: &mut FunctionBuilder, func_idx: u32) -> ir::FuncRef {
+    let signature = builder.import_signature(wasm_func_signature());
     let name = builder
         .func
         .declare_imported_user_function(UserExternalName::new(NAMESPACE_WASM_FUNC, func_idx));
@@ -941,193 +978,9 @@ fn import_wasm_func(builder: &mut FunctionBuilder, sig: &FuncSig, func_idx: u32)
     })
 }
 
-/// Proof that the signal handlers that catch traps have been installed.
+/// An instantiated module, with its own memory, globals, and Wasm stack.
 ///
-/// See [`install_trap_handlers`].
-pub struct TrapHandlers {
-    _private: (),
-}
-
-/// Layout of `struct sigaction` as expected by the `rt_sigaction` system call on x86-64.
-#[repr(C)]
-struct KernelSigaction {
-    handler: usize,
-    flags: u64,
-    restorer: usize,
-    mask: u64,
-}
-
-/// Layout of `stack_t` as expected by the `sigaltstack` system call on x86-64.
-#[repr(C)]
-struct KernelStack {
-    sp: usize,
-    flags: i32,
-    size: usize,
-}
-
-impl KernelSigaction {
-    const SIG_DFL: usize = 0;
-    const SA_SIGINFO: u64 = 0x4;
-    const SA_ONSTACK: u64 = 0x0800_0000;
-    const SA_RESTORER: u64 = 0x0400_0000;
-    const SIGILL: u32 = 4;
-    const SIGFPE: u32 = 8;
-    const SIGSEGV: u32 = 11;
-}
-
-/// Installs process-wide handlers for `SIGILL`, `SIGFPE` and `SIGSEGV`, which are necessary in
-/// order to recover from traps in Wasm code.
-///
-/// Faults that don't originate from Wasm code restore the default action of the signal, which
-/// terminates the process. In particular, this replaces the handler that the Rust standard
-/// library installs to report stack overflows of the host.
-///
-/// Also makes sure that the current thread has an alternate signal stack, which is necessary
-/// in order to handle stack overflows of the Wasm code. The Rust standard library normally
-/// already installs one on every thread. Wasm code must only be executed on threads that have
-/// an alternate signal stack.
-///
-/// # Safety
-///
-/// No other code must install handlers for these signals afterwards.
-pub unsafe fn install_trap_handlers() -> Result<TrapHandlers, Error> {
-    let mut current_stack = KernelStack {
-        sp: 0,
-        flags: 0,
-        size: 0,
-    };
-    unsafe {
-        syscalls::syscall!(
-            syscalls::Sysno::sigaltstack,
-            0usize,
-            &raw mut current_stack as usize
-        )
-    }
-    .map_err(|_| Error::SignalHandlers)?;
-    // `SS_DISABLE` is 2.
-    if current_stack.flags & 2 != 0 {
-        // The alternate stack must remain valid for as long as the thread exists, hence why
-        // it is leaked.
-        let stack = Box::leak(vec![0u8; SIGNAL_STACK_SIZE].into_boxed_slice());
-        let new_stack = KernelStack {
-            sp: stack.as_mut_ptr() as usize,
-            flags: 0,
-            size: stack.len(),
-        };
-        unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::sigaltstack,
-                &raw const new_stack as usize,
-                0usize
-            )
-        }
-        .map_err(|_| Error::SignalHandlers)?;
-    }
-
-    let action = KernelSigaction {
-        handler: (trap_signal_handler as *const ()).addr(),
-        flags: KernelSigaction::SA_SIGINFO
-            | KernelSigaction::SA_ONSTACK
-            | KernelSigaction::SA_RESTORER,
-        restorer: (init_vm_sigreturn as *const ()).addr(),
-        mask: 0,
-    };
-    for signal in [
-        KernelSigaction::SIGILL,
-        KernelSigaction::SIGFPE,
-        KernelSigaction::SIGSEGV,
-    ] {
-        unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::rt_sigaction,
-                signal,
-                &raw const action as usize,
-                0usize,
-                8usize
-            )
-        }
-        .map_err(|_| Error::SignalHandlers)?;
-    }
-
-    Ok(TrapHandlers { _private: () })
-}
-
-global_asm!(
-    ".text",
-    ".p2align 4",
-    ".globl init_vm_sigreturn",
-    "init_vm_sigreturn:",
-    "mov eax, 15", // `rt_sigreturn`
-    "syscall",
-    "ud2",
-);
-
-unsafe extern "sysv64" {
-    /// Executes the `rt_sigreturn` Linux system call, and never returns.
-    ///
-    /// Linux on x86-64 requires the `SA_RESTORER` flag, and the address of a function such as
-    /// this one in the `sa_restorer` field, when a signal handler is installed with the
-    /// `rt_sigaction` system call. The signal handler returns to this function, which restores
-    /// the possibly modified interrupted context. This is how a signal handler can redirect
-    /// the execution to [`stack_switch::stack_switch_abandon`].
-    ///
-    /// The `extern` declaration only exists in order to obtain the address of this symbol.
-    /// Calling it as a Rust function is undefined behavior.
-    fn init_vm_sigreturn();
-}
-
-/// Handler of `SIGILL`, `SIGFPE` and `SIGSEGV`.
-///
-/// If the fault comes from Wasm code, records the details of the fault in the `VmCtx` and
-/// modifies the interrupted context so that the execution continues in
-/// [`stack_switch::stack_switch_abandon`].
-unsafe extern "C" fn trap_signal_handler(signal: u32, info: *mut u8, context: *mut u8) {
-    // Offsets in `siginfo_t` and `ucontext_t` on x86-64 Linux.
-    const SI_ADDR_OFFSET: usize = 16;
-    const GREGS_OFFSET: usize = 40;
-    const REG_RDI: usize = 8;
-    const REG_RIP: usize = 16;
-
-    unsafe {
-        let gregs = context.add(GREGS_OFFSET).cast::<u64>();
-        let pc = gregs.add(REG_RIP).read_unaligned();
-        let fault_addr = info.add(SI_ADDR_OFFSET).cast::<u64>().read_unaligned();
-
-        let vmctx = CURRENT_VMCTX.get();
-        if !vmctx.is_null() && pc >= (*vmctx).code_start && pc < (*vmctx).code_end {
-            (*vmctx).trap_signal = signal;
-            (*vmctx).trap_pc = pc;
-            (*vmctx).trap_addr = fault_addr;
-            gregs
-                .add(REG_RIP)
-                .write_unaligned((stack_switch::stack_switch_abandon as *const ()).addr() as u64);
-            gregs
-                .add(REG_RDI)
-                .write_unaligned((*vmctx).stack_ctx.addr() as u64);
-            return;
-        }
-
-        // Not a Wasm trap. Restore the default action. The faulting instruction is executed
-        // again when the handler returns, which then terminates the process.
-        let action = KernelSigaction {
-            handler: KernelSigaction::SIG_DFL,
-            flags: 0,
-            restorer: 0,
-            mask: 0,
-        };
-        let _ = syscalls::syscall!(
-            syscalls::Sysno::rt_sigaction,
-            signal,
-            &raw const action as usize,
-            0usize,
-            8usize
-        );
-    }
-}
-
-/// An instantiated module, with its own memory, globals, and native stack.
-///
-/// The native stack is allocated with `TStackAlloc`, and the linear memory with `TMemAlloc`.
+/// The Wasm stack is allocated with `TStackAlloc`, and the linear memory with `TMemAlloc`.
 pub struct Instance<
     TModule: AsRef<Module<TCodeAlloc>>,
     TCodeAlloc: Allocator,
@@ -1139,29 +992,16 @@ pub struct Instance<
     /// pointer.
     vmctx: *mut VmCtx,
     state: InstanceState,
-    /// Native stack on which the Wasm code runs, allocated with [`STACK_LAYOUT`]. Whether it
-    /// is initialized is indicated by `stack_ctx_state`. Its location never changes, as it is
-    /// pointed to by `vmctx`.
-    stack_ctx: Pin<Box<MaybeUninit<stack_switch::Context<WithStackGuard<TStackAlloc>>>>>,
-    stack_ctx_state: StackCtxState<WithStackGuard<TStackAlloc>>,
+    /// Wasm stack, pointed to by the `stack_base` field of `vmctx`. All its slots are
+    /// initialized, in other words its length is the size of the Wasm stack. Its size in bytes
+    /// is never larger than [`MAX_STACK_SIZE`].
+    stack: Vec<u64, TStackAlloc>,
     /// Allocator of the linear memory.
     memory_allocator: TMemAlloc,
     // These fields are accessed through raw pointers in `vmctx`.
     _globals: Vec<u64>,
     _values: Vec<u64>,
     _code_alloc: PhantomData<TCodeAlloc>,
-}
-
-/// State of [`Instance::stack_ctx`].
-enum StackCtxState<TAlloc> {
-    /// `stack_ctx` doesn't contain a [`stack_switch::Context`]. Contains the allocator to
-    /// create one with.
-    Uninit(TAlloc),
-    /// `stack_ctx` contains a [`stack_switch::Context`].
-    Init,
-    /// `stack_ctx` doesn't contain a [`stack_switch::Context`], and the allocator has been lost
-    /// because allocating a stack has failed.
-    AllocationFailed,
 }
 
 enum InstanceState {
@@ -1174,24 +1014,22 @@ enum InstanceState {
 }
 
 impl<
-        TModule: AsRef<Module<TCodeAlloc>>,
-        TCodeAlloc: Allocator,
-        TStackAlloc: Allocator,
-        TMemAlloc: Allocator,
-    > Instance<TModule, TCodeAlloc, TStackAlloc, TMemAlloc>
+    TModule: AsRef<Module<TCodeAlloc>>,
+    TCodeAlloc: Allocator,
+    TStackAlloc: Allocator,
+    TMemAlloc: Allocator,
+> Instance<TModule, TCodeAlloc, TStackAlloc, TMemAlloc>
 {
-    /// Instantiates the given module. Its native stack is allocated with `stack_allocator`, at
-    /// each call to [`Instance::call`], and its linear memory with `memory_allocator`.
+    /// Instantiates the given module. Its Wasm stack is allocated with `stack_allocator`, and
+    /// its linear memory with `memory_allocator`.
     ///
-    /// The stack is allocated through a [`WithStackGuard`] wrapping around `stack_allocator`,
-    /// meaning that the memory obtained from `stack_allocator` must be readable and writable,
-    /// and that `mprotect` must be usable on it.
+    /// The Wasm stack is allocated at the first call to [`Instance::call`], and grows as
+    /// needed, up to a fixed maximum size.
     ///
     /// The linear memory is allocated with [`Allocator::allocate_zeroed`], and
     /// [`Instance::grow_memory`] calls [`Allocator::grow_zeroed`].
     pub fn new(
         module: TModule,
-        _trap_handlers: &TrapHandlers,
         stack_allocator: TStackAlloc,
         memory_allocator: TMemAlloc,
     ) -> Result<Self, Error> {
@@ -1231,35 +1069,30 @@ impl<
             .collect::<Vec<u64>>();
 
         let mut values = vec![0u64; module_ref.values_len];
+        let mut stack = Vec::new_in(stack_allocator);
 
-        let mut stack_ctx = Box::into_pin(Box::new_uninit());
-
-        let code_start = module_ref.code.as_ptr() as u64;
         let vmctx = Box::into_raw(Box::new(VmCtx {
             mem_base: memory,
             mem_len,
             mem_max_pages: module_ref.memory_max_pages,
             globals: globals.as_mut_ptr(),
             values: values.as_mut_ptr(),
-            import_idx: 0,
-            funcs: module_ref.funcs.as_ptr(),
             tables: module_ref.table_infos.as_ptr(),
-            trap_signal: 0,
-            trap_pc: 0,
-            trap_addr: 0,
-            // SAFETY: nothing is moved out of `stack_ctx`.
-            stack_ctx: (&raw mut *unsafe { Pin::get_unchecked_mut(stack_ctx.as_mut()) })
-                .cast::<()>(),
-            code_start,
-            code_end: code_start + module_ref.code_layout.size() as u64,
+            stack_base: stack.as_mut_ptr(),
+            stack_len: 0,
+            fp: 0,
+            stack_needed: 0,
+            resume_fn: 0,
+            resume_idx: 0,
+            status: STATUS_FINISHED,
+            import_idx: 0,
         }));
 
         Ok(Instance {
             module,
             vmctx,
             state: InstanceState::Idle,
-            stack_ctx,
-            stack_ctx_state: StackCtxState::Uninit(WithStackGuard::new(stack_allocator)),
+            stack,
             memory_allocator,
             _globals: globals,
             _values: values,
@@ -1303,47 +1136,27 @@ impl<
     ///
     /// If the execution of a previous call is suspended, it is discarded.
     ///
-    /// A new native stack is allocated at each call, after the previous one has been freed.
-    /// Returns [`Error::Allocation`] if this allocation fails, in which case all the subsequent
-    /// calls to this function also return [`Error::Allocation`].
+    /// Returns [`Error::Allocation`] if allocating the Wasm stack fails.
     pub fn call(&mut self, export: &str, args: &[Value]) -> Result<RunOutcome, Error> {
         let module = self.module.as_ref();
         let (func_idx, offset) = *module.exports.get(export).ok_or(Error::NoSuchExport)?;
         self.write_values(&module.funcs[func_idx as usize].params, args)?;
         self.state = InstanceState::Idle;
+        let code_base = module.code.as_ptr().addr() as u64;
+        let exit_fn = code_base + module.exit_offset as u64;
 
-        let stack_allocator =
-            match mem::replace(&mut self.stack_ctx_state, StackCtxState::AllocationFailed) {
-                StackCtxState::Uninit(allocator) => allocator,
-                // SAFETY: `stack_ctx` contains a context, and isn't being resumed.
-                StackCtxState::Init => unsafe {
-                    stack_switch::Context::deinit(self.stack_ctx.as_mut())
-                },
-                StackCtxState::AllocationFailed => return Err(Error::Allocation),
-            };
-
-        // SAFETY: the stack context and the `VmCtx` are boxed and outlive the execution, and
-        // the stack isn't used by anything else.
-        // The trampoline is a function with the signature
-        // `extern "sysv64" fn(*mut VmCtx, *mut u64)`, and it doesn't unwind.
-        let result = unsafe {
-            let trampoline = mem::transmute::<
-                *const u8,
-                unsafe extern "sysv64" fn(*mut VmCtx, *mut u64),
-            >(module.code.add(offset).as_ptr());
-            stack_switch::Context::new(
-                self.stack_ctx.as_mut(),
-                stack_allocator,
-                STACK_LAYOUT,
-                trampoline,
-                self.vmctx,
-                (*self.vmctx).values,
-            )
-        };
-        if result.is_err() {
-            return Err(Error::Allocation);
+        // The frame of the called function starts at the beginning of the Wasm stack. Its
+        // header makes the function return to the exit function.
+        self.grow_stack(FRAME_HEADER_SLOTS * 8)?;
+        self.stack[0] = exit_fn;
+        self.stack[1] = 0;
+        self.stack[2] = 0;
+        // SAFETY: the Wasm code isn't running, as `self` is borrowed mutably.
+        unsafe {
+            (*self.vmctx).fp = 0;
+            (*self.vmctx).resume_fn = code_base + offset as u64;
+            (*self.vmctx).resume_idx = 0;
         }
-        self.stack_ctx_state = StackCtxState::Init;
 
         self.run(func_idx)
     }
@@ -1418,90 +1231,111 @@ impl<
         Some(old_pages_u32)
     }
 
-    /// Switches to the Wasm stack, and returns when the execution of `export_func` finishes,
-    /// gets suspended, or traps.
+    /// Executes the Wasm code starting at the `resume_fn` and `resume_idx` of the [`VmCtx`],
+    /// and returns when the execution of `export_func` finishes, gets suspended, or traps.
     fn run(&mut self, export_func: u32) -> Result<RunOutcome, Error> {
         let vmctx = self.vmctx;
-        let module = self.module.as_ref();
-
-        let previous = CURRENT_VMCTX.replace(vmctx);
-        // SAFETY: the stack context is created by `Instance::call` before this function is
-        // called, and `self.state` tracks whether the execution is suspended.
-        let outcome = unsafe {
-            stack_switch::resume(
-                self.stack_ctx
-                    .as_mut()
-                    .map_unchecked_mut(|ctx| ctx.assume_init_mut()),
+        // SAFETY: the entry trampoline is a function with this signature, and doesn't unwind.
+        let entry = unsafe {
+            let module = self.module.as_ref();
+            mem::transmute::<*const u8, unsafe extern "sysv64" fn(*mut VmCtx, u64, u32)>(
+                module.code.add(module.entry_offset).as_ptr(),
             )
         };
-        CURRENT_VMCTX.set(previous);
 
-        match outcome {
-            stack_switch::Outcome::Finished => {
-                self.state = InstanceState::Idle;
-                Ok(RunOutcome::Return(
-                    self.read_values(&module.funcs[export_func as usize].results),
-                ))
-            }
-            stack_switch::Outcome::Yielded
-                if unsafe { (*vmctx).import_idx } == IMPORT_IDX_MEMORY_GROW =>
-            {
-                self.state = InstanceState::SuspendedMemoryGrow { export_func };
-                // The compiled code has written the zero-extended delta to the first slot of
-                // the values buffer, which always has at least one slot.
-                let raw_delta = unsafe { (*vmctx).values.read() };
-                Ok(RunOutcome::MemoryGrow {
-                    delta: u32::try_from(raw_delta).unwrap_or_else(|_| unreachable!()),
-                })
-            }
-            stack_switch::Outcome::Yielded => {
-                let import = unsafe { (*vmctx).import_idx };
-                self.state = InstanceState::Suspended {
-                    export_func,
-                    import,
-                };
-                Ok(RunOutcome::ImportCall {
-                    import,
-                    // `Builder::build` checks that all imports have at most four parameters.
-                    args: self.read_values(&module.funcs[import as usize].params),
-                })
-            }
-            stack_switch::Outcome::Abandoned => {
-                self.state = InstanceState::Idle;
-                let pc = unsafe { (*vmctx).trap_pc };
+        loop {
+            // SAFETY: `resume_fn` and `resume_idx` designate a location where the execution
+            // can continue, as they have been written either by `Instance::call` or by the
+            // compiled code before it returned to the host with a status other than finished
+            // or a trap. `self.state` tracks whether this is the case.
+            // The Wasm stack and the `VmCtx` outlive the execution.
+            let status = unsafe {
+                entry(vmctx, (*vmctx).resume_fn, (*vmctx).resume_idx);
+                (*vmctx).status
+            };
 
-                let fault_addr = unsafe { (*vmctx).trap_addr };
-                // SAFETY: the stack context has been created in order to run the fiber.
-                let stack = unsafe { self.stack_ctx.assume_init_ref() }.stack();
-                let stack_start = u64::try_from(stack.cast::<u8>().as_ptr().addr())
-                    .unwrap_or_else(|_| unreachable!());
-                let guard_start = stack_start
-                    - u64::try_from(alloc_stack_guard::guard_size(STACK_LAYOUT))
-                        .unwrap_or_else(|_| unreachable!());
-                // Signal number of `SIGSEGV` on x86-64 Linux.
-                if unsafe { (*vmctx).trap_signal } == 11
-                    && fault_addr >= guard_start
-                    && fault_addr < stack_start
-                {
-                    return Err(Error::Trap(Trap::StackOverflow));
+            let trap = match status {
+                STATUS_FINISHED => {
+                    self.state = InstanceState::Idle;
+                    return Ok(RunOutcome::Return(self.read_values(
+                        &self.module.as_ref().funcs[export_func as usize].results,
+                    )));
                 }
-
-                let code_offset = usize::try_from(pc - module.code.as_ptr() as u64)
-                    .unwrap_or_else(|_| unreachable!());
-                let trap = match module.traps.get(&code_offset) {
-                    Some(&TrapCode::HEAP_OUT_OF_BOUNDS) => Trap::OutOfBounds,
-                    Some(&TrapCode::INTEGER_DIVISION_BY_ZERO) => Trap::DivisionByZero,
-                    Some(&TrapCode::INTEGER_OVERFLOW) => Trap::IntegerOverflow,
-                    Some(&TrapCode::STACK_OVERFLOW) => Trap::StackOverflow,
-                    Some(code) if Some(*code) == TrapCode::user(1) => Trap::Unreachable,
-                    Some(code) if Some(*code) == TrapCode::user(2) => Trap::TableOutOfBounds,
-                    Some(code) if Some(*code) == TrapCode::user(3) => Trap::IndirectCallToNull,
-                    Some(code) if Some(*code) == TrapCode::user(4) => Trap::BadSignature,
-                    _ => Trap::Unknown,
-                };
-                Err(Error::Trap(trap))
-            }
+                STATUS_YIELDED if unsafe { (*vmctx).import_idx } == IMPORT_IDX_MEMORY_GROW => {
+                    self.state = InstanceState::SuspendedMemoryGrow { export_func };
+                    // The compiled code has written the zero-extended delta to the first slot
+                    // of the values buffer, which always has at least one slot.
+                    let raw_delta = unsafe { (*vmctx).values.read() };
+                    return Ok(RunOutcome::MemoryGrow {
+                        delta: u32::try_from(raw_delta).unwrap_or_else(|_| unreachable!()),
+                    });
+                }
+                STATUS_YIELDED => {
+                    let import = unsafe { (*vmctx).import_idx };
+                    self.state = InstanceState::Suspended {
+                        export_func,
+                        import,
+                    };
+                    return Ok(RunOutcome::ImportCall {
+                        import,
+                        // `Builder::build` checks that all imports have at most four
+                        // parameters.
+                        args: self.read_values(&self.module.as_ref().funcs[import as usize].params),
+                    });
+                }
+                STATUS_NEED_STACK => match self.grow_stack(unsafe { (*vmctx).stack_needed }) {
+                    Ok(()) => continue,
+                    Err(err) => {
+                        self.state = InstanceState::Idle;
+                        return Err(err);
+                    }
+                },
+                STATUS_TRAP_UNREACHABLE => Trap::Unreachable,
+                STATUS_TRAP_OUT_OF_BOUNDS => Trap::OutOfBounds,
+                STATUS_TRAP_DIVISION_BY_ZERO => Trap::DivisionByZero,
+                STATUS_TRAP_INTEGER_OVERFLOW => Trap::IntegerOverflow,
+                STATUS_TRAP_TABLE_OUT_OF_BOUNDS => Trap::TableOutOfBounds,
+                STATUS_TRAP_INDIRECT_CALL_TO_NULL => Trap::IndirectCallToNull,
+                STATUS_TRAP_BAD_SIGNATURE => Trap::BadSignature,
+                // The compiled code only writes the values above.
+                _ => unreachable!(),
+            };
+            self.state = InstanceState::Idle;
+            return Err(Error::Trap(trap));
         }
+    }
+
+    /// Grows the Wasm stack so that its size is at least `needed` bytes, and updates the
+    /// [`VmCtx`] accordingly. Does nothing if it is already large enough.
+    ///
+    /// Returns [`Trap::StackOverflow`] if `needed` is larger than [`MAX_STACK_SIZE`], and
+    /// [`Error::Allocation`] if the allocation fails.
+    fn grow_stack(&mut self, needed: u64) -> Result<(), Error> {
+        if needed > MAX_STACK_SIZE {
+            return Err(Error::Trap(Trap::StackOverflow));
+        }
+        // Both values fit in a `usize`, as they are at most `MAX_STACK_SIZE`.
+        let needed_slots = usize::try_from(needed.div_ceil(8)).unwrap_or_else(|_| unreachable!());
+        if needed_slots <= self.stack.len() {
+            return Ok(());
+        }
+        let max_slots = usize::try_from(MAX_STACK_SIZE / 8).unwrap_or_else(|_| unreachable!());
+        let initial_slots =
+            usize::try_from(INITIAL_STACK_SIZE / 8).unwrap_or_else(|_| unreachable!());
+        let new_len = needed_slots
+            .max(self.stack.len().saturating_mul(2))
+            .max(initial_slots)
+            .min(max_slots);
+        self.stack
+            .try_reserve_exact(new_len - self.stack.len())
+            .map_err(|_| Error::Allocation)?;
+        self.stack.resize(new_len, 0);
+        // SAFETY: the Wasm code isn't running, as `self` is borrowed mutably.
+        unsafe {
+            (*self.vmctx).stack_base = self.stack.as_mut_ptr();
+            (*self.vmctx).stack_len = u64::try_from(new_len * 8).unwrap_or_else(|_| unreachable!());
+        }
+        Ok(())
     }
 
     /// Writes the given values to the buffer shared with the Wasm code, after checking that
@@ -1546,19 +1380,15 @@ impl<
 }
 
 impl<
-        TModule: AsRef<Module<TCodeAlloc>>,
-        TCodeAlloc: Allocator,
-        TStackAlloc: Allocator,
-        TMemAlloc: Allocator,
-    > Drop for Instance<TModule, TCodeAlloc, TStackAlloc, TMemAlloc>
+    TModule: AsRef<Module<TCodeAlloc>>,
+    TCodeAlloc: Allocator,
+    TStackAlloc: Allocator,
+    TMemAlloc: Allocator,
+> Drop for Instance<TModule, TCodeAlloc, TStackAlloc, TMemAlloc>
 {
     fn drop(&mut self) {
-        // The Wasm stack contains no Rust frames, so a suspended execution can simply be
+        // The Wasm stack only contains integers, so a suspended execution can simply be
         // discarded.
-        if let StackCtxState::Init = self.stack_ctx_state {
-            // SAFETY: `stack_ctx` contains a context, and isn't being resumed.
-            drop(unsafe { stack_switch::Context::deinit(self.stack_ctx.as_mut()) });
-        }
         let vmctx = unsafe { Box::from_raw(self.vmctx) };
         // The memory was successfully allocated or grown with this layout.
         let mem_layout = Layout::from_size_align(
@@ -1600,6 +1430,11 @@ enum FrameKind {
 }
 
 /// Translates the body of a single Wasm function into Cranelift IR.
+///
+/// See the module-level documentation for an explanation of the generated code.
+///
+/// [`Translator::translate_start`] must be called first, then [`Translator::translate_op`]
+/// with every operator of the function, then [`Translator::finish`].
 struct Translator<'a> {
     builder: FunctionBuilder<'a>,
     types: &'a [FuncSig],
@@ -1610,14 +1445,36 @@ struct Translator<'a> {
     num_imports: usize,
     globals: &'a [Value],
     func_idx: usize,
+    /// Entry block of the function. Filled by [`Translator::finish`] with a `br_table` that
+    /// jumps to the entry of `resume_blocks` designated by the resume index.
+    entry: ir::Block,
+    /// First parameter of the function.
     vmctx: ir::Value,
-    locals: Vec<Variable>,
+    /// Blocks where the execution starts, indexed by resume index.
+    resume_blocks: Vec<ir::Block>,
+    /// Offset in bytes of the frame of the function within the Wasm stack.
+    fp_var: Variable,
+    /// Address of the frame of the function. Must be computed again after every call, as the
+    /// Wasm stack might move.
+    frame_var: Variable,
+    /// Instructions that are `iconst`s whose value must be replaced with the size in bytes of
+    /// the frame of the function, which is only known at the end of the translation.
+    frame_size_insts: Vec<ir::Inst>,
+    /// Maximum height of the operand stack saved in the frame at a call site.
+    max_saved_stack: usize,
+    /// Block that writes the given `STATUS_TRAP_*` constant to the `VmCtx` and returns to the
+    /// host. Filled by [`Translator::finish`].
+    trap_blocks: Vec<(u32, ir::Block)>,
+    /// Reference to the function being compiled.
+    self_ref: ir::FuncRef,
+    /// Signature returned by [`wasm_func_signature`].
+    wasm_sig: ir::SigRef,
+    /// Each local and its type, parameters first.
+    locals: Vec<(Variable, ir::Type)>,
     stack: Vec<ir::Value>,
     frames: Vec<Frame>,
     reachable: bool,
     func_refs: BTreeMap<u32, ir::FuncRef>,
-    /// Reference to [`stack_switch::stack_switch_yield`].
-    yield_ref: ir::FuncRef,
 }
 
 impl<'a> Translator<'a> {
@@ -1630,24 +1487,20 @@ impl<'a> Translator<'a> {
         globals: &'a [Value],
         func_idx: usize,
     ) -> Self {
+        // The entry block is only filled at the end, but must be the first block of the
+        // layout.
         let entry = builder.create_block();
         builder.append_block_params_for_function_params(entry);
-        builder.switch_to_block(entry);
+        builder.func.layout.append_block(entry);
         let vmctx = builder.block_params(entry)[0];
 
-        let mut yield_sig = Signature::new(CallConv::SystemV);
-        yield_sig.params.push(AbiParam::new(types::I64));
+        let self_ref = import_wasm_func(&mut builder, func_idx as u32);
+        let wasm_sig = builder.import_signature(wasm_func_signature());
+        let fp_var = builder.declare_var(types::I64);
+        let frame_var = builder.declare_var(types::I64);
 
-        let signature = builder.import_signature(yield_sig);
-        let name = builder
-            .func
-            .declare_imported_user_function(UserExternalName::new(NAMESPACE_HOST, 0));
-        let yield_ref = builder.import_function(ExtFuncData {
-            name: ExternalName::user(name),
-            signature,
-            colocated: false,
-            patchable: false,
-        });
+        let mut func_refs = BTreeMap::new();
+        func_refs.insert(func_idx as u32, self_ref);
 
         Translator {
             builder,
@@ -1657,39 +1510,92 @@ impl<'a> Translator<'a> {
             num_imports,
             globals,
             func_idx,
+            entry,
             vmctx,
+            resume_blocks: Vec::new(),
+            fp_var,
+            frame_var,
+            frame_size_insts: Vec::new(),
+            max_saved_stack: 0,
+            trap_blocks: Vec::new(),
+            self_ref,
+            wasm_sig,
             locals: Vec::new(),
             stack: Vec::new(),
             frames: Vec::new(),
             reachable: true,
-            func_refs: BTreeMap::new(),
-            yield_ref,
+            func_refs,
         }
     }
 
-    fn translate(&mut self, body: &wasmparser::FunctionBody) -> Result<(), Error> {
+    /// Generates the code executed when the function starts, which checks that the frame fits
+    /// in the Wasm stack, and initializes the locals. `local_types` contains the type of each
+    /// declared local, not including the parameters.
+    fn translate_start(&mut self, local_types: &[ir::Type]) {
+        let start = self.builder.create_block();
+        self.resume_blocks.push(start);
+        self.builder.switch_to_block(start);
+        self.load_frame();
+
+        // Check that the frame of the function, plus the header of the frame of a callee, fit
+        // in the Wasm stack. If not, ask the host to grow it, then start again.
+        // TODO: functions that don't call any Wasm function (leaf functions) don't need this
+        // check, as their header has been written by the caller, which has already checked
+        // that it fits, and they don't save anything in their frame
+        let fp = self.builder.use_var(self.fp_var);
+        let frame_size = self.builder.ins().iconst(types::I64, 0);
+        self.frame_size_insts
+            .push(self.builder.func.dfg.value_def(frame_size).unwrap_inst());
+        let frame_end = self.builder.ins().iadd(fp, frame_size);
+        let needed = self
+            .builder
+            .ins()
+            .iadd_imm_u(frame_end, (FRAME_HEADER_SLOTS * 8) as i64);
+        let stack_len = self.vmctx_load(offset_of!(VmCtx, stack_len));
+        let too_small = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, needed, stack_len);
+        let need_stack = self.builder.create_block();
+        let body = self.builder.create_block();
+        self.builder.set_cold_block(need_stack);
+        self.builder
+            .ins()
+            .brif(too_small, need_stack, &[], body, &[]);
+        self.builder.switch_to_block(need_stack);
+        self.builder.ins().store(
+            MemFlagsData::trusted(),
+            needed,
+            self.vmctx,
+            offset_of!(VmCtx, stack_needed) as i32,
+        );
+        self.yield_to_host(STATUS_NEED_STACK, 0);
+        self.builder.switch_to_block(body);
+
+        // Parameters, passed through the values buffer.
         let funcs = self.funcs;
         let sig = &funcs[self.func_idx];
-        let entry = self.builder.current_block().unwrap();
-
-        // Parameters.
-        for (i, ty) in sig.params.iter().enumerate() {
-            let var = self.builder.declare_var(*ty);
-            let val = self.builder.block_params(entry)[i + 1];
-            self.builder.def_var(var, val);
-            self.locals.push(var);
+        if !sig.params.is_empty() {
+            let values = self.vmctx_load(offset_of!(VmCtx, values));
+            for (i, ty) in sig.params.iter().enumerate() {
+                let var = self.builder.declare_var(*ty);
+                // `values_len` is at least the number of parameters and results of every
+                // function.
+                let val =
+                    self.builder
+                        .ins()
+                        .load(*ty, MemFlagsData::trusted(), values, (i * 8) as i32);
+                self.builder.def_var(var, val);
+                self.locals.push((var, *ty));
+            }
         }
 
         // Declared locals, initialized to zero.
-        for local in body.get_locals_reader()? {
-            let (count, ty) = local?;
-            let ty = val_type(ty)?;
-            for _ in 0..count {
-                let var = self.builder.declare_var(ty);
-                let zero = self.builder.ins().iconst(ty, 0);
-                self.builder.def_var(var, zero);
-                self.locals.push(var);
-            }
+        for ty in local_types {
+            let var = self.builder.declare_var(*ty);
+            let zero = self.builder.ins().iconst(*ty, 0);
+            self.builder.def_var(var, zero);
+            self.locals.push((var, *ty));
         }
 
         // Frame of the function body itself. Its destination is the return block.
@@ -1703,21 +1609,276 @@ impl<'a> Translator<'a> {
             num_results: results.len(),
             height: 0,
         });
+    }
 
-        let mut reader = body.get_operators_reader()?;
-        while !reader.eof() {
-            let op = reader.read()?;
-            self.translate_op(op)?;
-        }
-
+    /// Finishes the translation, after the final `end` of the function has been translated.
+    fn finish(&mut self) {
         // The final `end` has switched to the return block.
         if self.reachable {
-            let rets = self.stack.split_off(self.stack.len() - results.len());
-            self.builder.ins().return_(&rets);
+            let n = self.funcs[self.func_idx].results.len();
+            let results = self.stack.split_off(self.stack.len() - n);
+            self.emit_return(&results);
         }
 
+        for (status, block) in mem::take(&mut self.trap_blocks) {
+            self.builder.switch_to_block(block);
+            let status = self.builder.ins().iconst(types::I32, i64::from(status));
+            self.builder.ins().store(
+                MemFlagsData::trusted(),
+                status,
+                self.vmctx,
+                offset_of!(VmCtx, status) as i32,
+            );
+            self.builder.ins().return_(&[]);
+        }
+
+        // Dispatch on the resume index. Resume indices are always valid, hence why the
+        // default target doesn't matter.
+        self.builder.switch_to_block(self.entry);
+        let resume_idx = self.builder.block_params(self.entry)[1];
+        let pool = &mut self.builder.func.dfg.value_lists;
+        let targets = self
+            .resume_blocks
+            .iter()
+            .map(|block| BlockCall::new(*block, [], pool))
+            .collect::<Vec<_>>();
+        let jt = self
+            .builder
+            .create_jump_table(JumpTableData::new(targets[0], &targets));
+        self.builder.ins().br_table(resume_idx, jt);
+
         self.builder.seal_all_blocks();
-        Ok(())
+
+        let frame_size = 8
+            * (FRAME_HEADER_SLOTS
+                + u64::try_from(self.locals.len() + self.max_saved_stack)
+                    .unwrap_or_else(|_| unreachable!()));
+        for inst in mem::take(&mut self.frame_size_insts) {
+            self.builder.func.dfg.insts[inst] = ir::InstructionData::UnaryImm {
+                opcode: ir::Opcode::Iconst,
+                imm: Imm64::new(frame_size.cast_signed()),
+            };
+        }
+    }
+
+    /// Loads the offset and address of the frame of the function, and assigns them to
+    /// `fp_var` and `frame_var`.
+    fn load_frame(&mut self) {
+        let fp = self.vmctx_load(offset_of!(VmCtx, fp));
+        let base = self.vmctx_load(offset_of!(VmCtx, stack_base));
+        let frame = self.builder.ins().iadd(base, fp);
+        self.builder.def_var(self.fp_var, fp);
+        self.builder.def_var(self.frame_var, frame);
+    }
+
+    /// Saves the locals and the operand stack in the frame of the function, and allocates a
+    /// new resume index whose block is returned. The execution must then leave the function,
+    /// and [`Translator::restore_state`] must be called with the returned block.
+    fn save_state(&mut self) -> (ir::Block, u32) {
+        // TODO: all the locals are saved and restored at every call site, including the ones
+        // that are never read after the call; perform a liveness analysis of the locals in
+        // order to only save the ones that are live
+        let frame = self.builder.use_var(self.frame_var);
+        let header_size = usize::try_from(FRAME_HEADER_SLOTS).unwrap_or_else(|_| unreachable!());
+        for i in 0..self.locals.len() {
+            let value = self.builder.use_var(self.locals[i].0);
+            self.builder.ins().store(
+                MemFlagsData::trusted(),
+                value,
+                frame,
+                ((header_size + i) * 8) as i32,
+            );
+        }
+        for (i, value) in self.stack.iter().enumerate() {
+            self.builder.ins().store(
+                MemFlagsData::trusted(),
+                *value,
+                frame,
+                ((header_size + self.locals.len() + i) * 8) as i32,
+            );
+        }
+        self.max_saved_stack = self.max_saved_stack.max(self.stack.len());
+
+        let block = self.builder.create_block();
+        let resume_idx = u32::try_from(self.resume_blocks.len()).unwrap_or_else(|_| unreachable!());
+        self.resume_blocks.push(block);
+        (block, resume_idx)
+    }
+
+    /// Switches to the given block, returned by [`Translator::save_state`], and reloads the
+    /// frame, the locals and the operand stack.
+    fn restore_state(&mut self, block: ir::Block) {
+        self.builder.switch_to_block(block);
+        self.load_frame();
+        let frame = self.builder.use_var(self.frame_var);
+        let header_size = usize::try_from(FRAME_HEADER_SLOTS).unwrap_or_else(|_| unreachable!());
+        for i in 0..self.locals.len() {
+            let (var, ty) = self.locals[i];
+            let value = self.builder.ins().load(
+                ty,
+                MemFlagsData::trusted(),
+                frame,
+                ((header_size + i) * 8) as i32,
+            );
+            self.builder.def_var(var, value);
+        }
+        for i in 0..self.stack.len() {
+            let ty = self.builder.func.dfg.value_type(self.stack[i]);
+            self.stack[i] = self.builder.ins().load(
+                ty,
+                MemFlagsData::trusted(),
+                frame,
+                ((header_size + self.locals.len() + i) * 8) as i32,
+            );
+        }
+    }
+
+    /// Writes `status` to the `VmCtx`, alongside with the function being compiled and
+    /// `resume_idx` as the location where to continue the execution, then returns to the host.
+    fn yield_to_host(&mut self, status: u32, resume_idx: u32) {
+        let self_addr = self.builder.ins().func_addr(types::I64, self.self_ref);
+        self.builder.ins().store(
+            MemFlagsData::trusted(),
+            self_addr,
+            self.vmctx,
+            offset_of!(VmCtx, resume_fn) as i32,
+        );
+        let resume_idx = self.builder.ins().iconst(types::I32, i64::from(resume_idx));
+        self.builder.ins().store(
+            MemFlagsData::trusted(),
+            resume_idx,
+            self.vmctx,
+            offset_of!(VmCtx, resume_idx) as i32,
+        );
+        let status = self.builder.ins().iconst(types::I32, i64::from(status));
+        self.builder.ins().store(
+            MemFlagsData::trusted(),
+            status,
+            self.vmctx,
+            offset_of!(VmCtx, status) as i32,
+        );
+        self.builder.ins().return_(&[]);
+    }
+
+    /// Writes the Wasm parameters of a call to a Wasm function to the values buffer, saves the
+    /// state of the function, and writes the header of the frame of the callee. Must be
+    /// followed with a tail call to the callee with a resume index of 0, then with
+    /// [`Translator::restore_state`] with the returned block.
+    fn prepare_wasm_call(&mut self, num_params: usize) -> ir::Block {
+        // TODO: the parameters (and similarly the results in `emit_return`) are passed through
+        // memory; consider adding a few `i64` parameters to `wasm_func_signature` in order to
+        // pass the first parameters and results in registers
+        let params = self
+            .stack
+            .drain(self.stack.len() - num_params..)
+            .collect::<Vec<_>>();
+        if !params.is_empty() {
+            let values = self.vmctx_load(offset_of!(VmCtx, values));
+            for (i, param) in params.into_iter().enumerate() {
+                // `values_len` is at least the number of parameters and results of every
+                // function type.
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), param, values, (i * 8) as i32);
+            }
+        }
+
+        let (block, resume_idx) = self.save_state();
+
+        // The function checks when it starts that the header of the frame of a callee fits in
+        // the Wasm stack.
+        let fp = self.builder.use_var(self.fp_var);
+        let frame = self.builder.use_var(self.frame_var);
+        let frame_size = self.builder.ins().iconst(types::I64, 0);
+        self.frame_size_insts
+            .push(self.builder.func.dfg.value_def(frame_size).unwrap_inst());
+        let callee_fp = self.builder.ins().iadd(fp, frame_size);
+        let callee_frame = self.builder.ins().iadd(frame, frame_size);
+        let self_addr = self.builder.ins().func_addr(types::I64, self.self_ref);
+        let resume_idx = self.builder.ins().iconst(types::I64, i64::from(resume_idx));
+        for (i, value) in [self_addr, resume_idx, fp].into_iter().enumerate() {
+            self.builder
+                .ins()
+                .store(MemFlagsData::trusted(), value, callee_frame, (i * 8) as i32);
+        }
+        self.builder.ins().store(
+            MemFlagsData::trusted(),
+            callee_fp,
+            self.vmctx,
+            offset_of!(VmCtx, fp) as i32,
+        );
+        block
+    }
+
+    /// Writes the results to the values buffer, then tail-calls the location found in the
+    /// header of the frame of the function.
+    fn emit_return(&mut self, results: &[ir::Value]) {
+        if !results.is_empty() {
+            let values = self.vmctx_load(offset_of!(VmCtx, values));
+            for (i, result) in results.iter().enumerate() {
+                // `values_len` is at least the number of parameters and results of every
+                // function.
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), *result, values, (i * 8) as i32);
+            }
+        }
+        let frame = self.builder.use_var(self.frame_var);
+        let [return_fn, return_idx, return_fp] = [0, 8, 16].map(|offset| {
+            self.builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), frame, offset)
+        });
+        self.builder.ins().store(
+            MemFlagsData::trusted(),
+            return_fp,
+            self.vmctx,
+            offset_of!(VmCtx, fp) as i32,
+        );
+        let return_idx = self.builder.ins().ireduce(types::I32, return_idx);
+        self.builder.ins().return_call_indirect(
+            self.wasm_sig,
+            return_fn,
+            &[self.vmctx, return_idx],
+        );
+    }
+
+    /// Returns the block that writes the given `STATUS_TRAP_*` constant and returns to the
+    /// host.
+    fn trap_block(&mut self, status: u32) -> ir::Block {
+        if let Some((_, block)) = self.trap_blocks.iter().find(|(s, _)| *s == status) {
+            return *block;
+        }
+        let block = self.builder.create_block();
+        self.builder.set_cold_block(block);
+        self.trap_blocks.push((status, block));
+        block
+    }
+
+    /// Traps with the given `STATUS_TRAP_*` constant if `condition` is non-zero.
+    fn trap_if(&mut self, condition: ir::Value, status: u32) {
+        let trap = self.trap_block(status);
+        let next = self.builder.create_block();
+        self.builder.ins().brif(condition, trap, &[], next, &[]);
+        self.builder.switch_to_block(next);
+    }
+
+    /// Loads the results of a call to a Wasm function from the values buffer, and pushes them
+    /// on the operand stack.
+    fn push_call_results(&mut self, results: &[ir::Type]) {
+        if results.is_empty() {
+            return;
+        }
+        let values = self.vmctx_load(offset_of!(VmCtx, values));
+        for (i, ty) in results.iter().enumerate() {
+            // `values_len` is at least the number of parameters and results of every function
+            // type.
+            let result =
+                self.builder
+                    .ins()
+                    .load(*ty, MemFlagsData::trusted(), values, (i * 8) as i32);
+            self.stack.push(result);
+        }
     }
 
     fn create_block_with_params(&mut self, tys: &[ir::Type]) -> ir::Block {
@@ -1783,7 +1944,7 @@ impl<'a> Translator<'a> {
             .builder
             .ins()
             .icmp(IntCC::UnsignedGreaterThan, end, mem_len);
-        self.builder.ins().trapnz(oob, TrapCode::HEAP_OUT_OF_BOUNDS);
+        self.trap_if(oob, STATUS_TRAP_OUT_OF_BOUNDS);
         let base = self.vmctx_load(offset_of!(VmCtx, mem_base));
         let ptr = self.builder.ins().iadd(base, addr);
         self.builder.ins().iadd_imm_u(ptr, memarg.offset as i64)
@@ -1837,7 +1998,8 @@ impl<'a> Translator<'a> {
         match op {
             Operator::Nop => {}
             Operator::Unreachable => {
-                self.builder.ins().trap(TrapCode::user(1).unwrap());
+                let trap = self.trap_block(STATUS_TRAP_UNREACHABLE);
+                self.builder.ins().jump(trap, &[]);
                 self.reachable = false;
             }
 
@@ -1992,15 +2154,14 @@ impl<'a> Translator<'a> {
             }
             Operator::Return => {
                 let n = self.funcs[self.func_idx].results.len();
-                let rets = self.stack[self.stack.len() - n..].to_vec();
-                self.builder.ins().return_(&rets);
+                let results = self.stack[self.stack.len() - n..].to_vec();
+                self.emit_return(&results);
                 self.reachable = false;
             }
             Operator::Call { function_index } if (function_index as usize) < self.num_imports => {
                 // Calling an import consists in writing its parameters to the values buffer and
-                // its index to `import_idx`, then switching back to the host with
-                // `stack_switch_yield`. The host writes the result to the values buffer before
-                // resuming the execution.
+                // its index to `import_idx`, then going back to the host. The host writes the
+                // result to the values buffer before resuming the execution.
                 // `Builder::build` checks that all imports have at most one result.
                 let funcs = self.funcs;
                 let sig = &funcs[function_index as usize];
@@ -2029,41 +2190,37 @@ impl<'a> Translator<'a> {
                     self.vmctx,
                     offset_of!(VmCtx, import_idx) as i32,
                 );
-                let stack_ctx = self.vmctx_load(offset_of!(VmCtx, stack_ctx));
-                self.builder.ins().call(self.yield_ref, &[stack_ctx]);
+                let (block, resume_idx) = self.save_state();
+                self.yield_to_host(STATUS_YIELDED, resume_idx);
+                self.restore_state(block);
 
                 if let Some(ty) = result_ty {
                     let values = self.vmctx_load(offset_of!(VmCtx, values));
-                    let raw_result =
-                        self.builder
-                            .ins()
-                            .load(i64t, MemFlagsData::trusted(), values, 0);
-                    if ty == i64t {
-                        self.stack.push(raw_result);
-                    } else {
-                        let result = self.builder.ins().ireduce(ty, raw_result);
-                        self.stack.push(result);
-                    }
+                    let result = self
+                        .builder
+                        .ins()
+                        .load(ty, MemFlagsData::trusted(), values, 0);
+                    self.stack.push(result);
                 }
             }
             Operator::Call { function_index } => {
                 let funcs = self.funcs;
                 let sig = &funcs[function_index as usize];
-                let (num_params, num_results) = (sig.params.len(), sig.results.len());
                 let func_ref = match self.func_refs.get(&function_index) {
                     Some(r) => *r,
                     None => {
-                        let r = import_wasm_func(&mut self.builder, sig, function_index);
+                        let r = import_wasm_func(&mut self.builder, function_index);
                         self.func_refs.insert(function_index, r);
                         r
                     }
                 };
-                let mut args = vec![self.vmctx];
-                args.extend(self.stack.drain(self.stack.len() - num_params..));
-                let call = self.builder.ins().call(func_ref, &args);
-                let results = self.builder.inst_results(call);
-                debug_assert_eq!(results.len(), num_results);
-                self.stack.extend_from_slice(results);
+                let block = self.prepare_wasm_call(sig.params.len());
+                let zero = self.builder.ins().iconst(i32t, 0);
+                self.builder
+                    .ins()
+                    .return_call(func_ref, &[self.vmctx, zero]);
+                self.restore_state(block);
+                self.push_call_results(&sig.results);
             }
             Operator::CallIndirect {
                 type_index,
@@ -2093,9 +2250,7 @@ impl<'a> Translator<'a> {
                     self.builder
                         .ins()
                         .icmp(IntCC::UnsignedGreaterThanOrEqual, index, table_len);
-                self.builder
-                    .ins()
-                    .trapnz(oob, TrapCode::user(2).unwrap_or_else(|| unreachable!()));
+                self.trap_if(oob, STATUS_TRAP_TABLE_OUT_OF_BOUNDS);
 
                 // Load the element, and check that it is non-null and has the right signature.
                 let entry_offset = self
@@ -2109,9 +2264,8 @@ impl<'a> Translator<'a> {
                     entry,
                     offset_of!(TableEntry, func) as i32,
                 );
-                self.builder
-                    .ins()
-                    .trapz(callee, TrapCode::user(3).unwrap_or_else(|| unreachable!()));
+                let is_null = self.builder.ins().icmp_imm_u(IntCC::Equal, callee, 0);
+                self.trap_if(is_null, STATUS_TRAP_INDIRECT_CALL_TO_NULL);
                 let type_id = self.builder.ins().load(
                     i64t,
                     MemFlagsData::trusted(),
@@ -2123,17 +2277,15 @@ impl<'a> Translator<'a> {
                     type_id,
                     self.type_ids[type_index as usize].cast_signed(),
                 );
+                self.trap_if(bad_sig, STATUS_TRAP_BAD_SIGNATURE);
+
+                let block = self.prepare_wasm_call(sig.params.len());
+                let zero = self.builder.ins().iconst(i32t, 0);
                 self.builder
                     .ins()
-                    .trapnz(bad_sig, TrapCode::user(4).unwrap_or_else(|| unreachable!()));
-
-                let sig_ref = self.builder.import_signature(sig.to_clif());
-                let mut args = vec![self.vmctx];
-                args.extend(self.stack.drain(self.stack.len() - sig.params.len()..));
-                let call = self.builder.ins().call_indirect(sig_ref, callee, &args);
-                let results = self.builder.inst_results(call);
-                debug_assert_eq!(results.len(), sig.results.len());
-                self.stack.extend_from_slice(results);
+                    .return_call_indirect(self.wasm_sig, callee, &[self.vmctx, zero]);
+                self.restore_state(block);
+                self.push_call_results(&sig.results);
             }
 
             Operator::Drop => {
@@ -2148,16 +2300,16 @@ impl<'a> Translator<'a> {
             }
 
             Operator::LocalGet { local_index } => {
-                let v = self.builder.use_var(self.locals[local_index as usize]);
+                let v = self.builder.use_var(self.locals[local_index as usize].0);
                 self.stack.push(v);
             }
             Operator::LocalSet { local_index } => {
                 let v = self.stack.pop().unwrap_or_else(|| unreachable!());
-                self.builder.def_var(self.locals[local_index as usize], v);
+                self.builder.def_var(self.locals[local_index as usize].0, v);
             }
             Operator::LocalTee { local_index } => {
                 let v = *self.stack.last().unwrap();
-                self.builder.def_var(self.locals[local_index as usize], v);
+                self.builder.def_var(self.locals[local_index as usize].0, v);
             }
             Operator::GlobalGet { global_index } => {
                 let ty = match self.globals[global_index as usize] {
@@ -2247,11 +2399,10 @@ impl<'a> Translator<'a> {
             }
             Operator::MemoryGrow { .. } => {
                 // Similar to calling an import: writes the zero-extended delta to the first slot
-                // of the values buffer and `IMPORT_IDX_MEMORY_GROW` to `import_idx`, then
-                // switches back to the host with `stack_switch_yield`. The host might grow the memory
-                // and writes the result to the values buffer before resuming the execution. The
-                // memory might move, but `mem_base` and `mem_len` are loaded again from the
-                // `VmCtx` at each access.
+                // of the values buffer and `IMPORT_IDX_MEMORY_GROW` to `import_idx`, then goes
+                // back to the host. The host might grow the memory and writes the result to the
+                // values buffer before resuming the execution. The memory might move, but
+                // `mem_base` and `mem_len` are loaded again from the `VmCtx` at each access.
                 let delta = self.stack.pop().unwrap_or_else(|| unreachable!());
                 let delta = self.builder.ins().uextend(i64t, delta);
                 // The values buffer always has at least one slot.
@@ -2269,16 +2420,16 @@ impl<'a> Translator<'a> {
                     self.vmctx,
                     offset_of!(VmCtx, import_idx) as i32,
                 );
-                let stack_ctx = self.vmctx_load(offset_of!(VmCtx, stack_ctx));
-                self.builder.ins().call(self.yield_ref, &[stack_ctx]);
+                let (block, resume_idx) = self.save_state();
+                self.yield_to_host(STATUS_YIELDED, resume_idx);
+                self.restore_state(block);
 
                 let values = self.vmctx_load(offset_of!(VmCtx, values));
-                let raw_result = self
+                let result = self
                     .builder
                     .ins()
-                    .load(i64t, MemFlagsData::trusted(), values, 0);
-                let v = self.builder.ins().ireduce(i32t, raw_result);
-                self.stack.push(v);
+                    .load(i32t, MemFlagsData::trusted(), values, 0);
+                self.stack.push(result);
             }
 
             Operator::I32Const { value } => {
@@ -2409,29 +2560,47 @@ impl<'a> Translator<'a> {
                 let v = self.builder.ins().imul(a, b);
                 self.stack.push(v);
             }
-            // Cranelift's division and remainder trap on division by zero and on overflow,
-            // and `srem(INT_MIN, -1)` returns 0, which matches Wasm semantics.
+            // Division by zero and overflow are checked explicitly. Cranelift's division and
+            // remainder also check them, but these checks are never reached.
+            // `srem(INT_MIN, -1)` returns 0 in Cranelift, which matches Wasm semantics.
             Operator::I32DivS | Operator::I64DivS => {
                 let b = self.stack.pop().unwrap_or_else(|| unreachable!());
                 let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let is_zero = self.builder.ins().icmp_imm_u(IntCC::Equal, b, 0);
+                self.trap_if(is_zero, STATUS_TRAP_DIVISION_BY_ZERO);
+                let min = if self.builder.func.dfg.value_type(a) == i32t {
+                    i64::from(i32::MIN)
+                } else {
+                    i64::MIN
+                };
+                let a_is_min = self.builder.ins().icmp_imm_u(IntCC::Equal, a, min);
+                let b_is_minus_one = self.builder.ins().icmp_imm_u(IntCC::Equal, b, -1);
+                let overflow = self.builder.ins().band(a_is_min, b_is_minus_one);
+                self.trap_if(overflow, STATUS_TRAP_INTEGER_OVERFLOW);
                 let v = self.builder.ins().sdiv(a, b);
                 self.stack.push(v);
             }
             Operator::I32DivU | Operator::I64DivU => {
                 let b = self.stack.pop().unwrap_or_else(|| unreachable!());
                 let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let is_zero = self.builder.ins().icmp_imm_u(IntCC::Equal, b, 0);
+                self.trap_if(is_zero, STATUS_TRAP_DIVISION_BY_ZERO);
                 let v = self.builder.ins().udiv(a, b);
                 self.stack.push(v);
             }
             Operator::I32RemS | Operator::I64RemS => {
                 let b = self.stack.pop().unwrap_or_else(|| unreachable!());
                 let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let is_zero = self.builder.ins().icmp_imm_u(IntCC::Equal, b, 0);
+                self.trap_if(is_zero, STATUS_TRAP_DIVISION_BY_ZERO);
                 let v = self.builder.ins().srem(a, b);
                 self.stack.push(v);
             }
             Operator::I32RemU | Operator::I64RemU => {
                 let b = self.stack.pop().unwrap_or_else(|| unreachable!());
                 let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let is_zero = self.builder.ins().icmp_imm_u(IntCC::Equal, b, 0);
+                self.trap_if(is_zero, STATUS_TRAP_DIVISION_BY_ZERO);
                 let v = self.builder.ins().urem(a, b);
                 self.stack.push(v);
             }
