@@ -4,7 +4,7 @@
 //! to it with [`InstanceBuilder::build`], and [`Executor::run`] pops an instance from the queue
 //! and runs it until it parks itself.
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{alloc::Allocator, fmt};
 
 use crate::low_level_vm;
@@ -144,16 +144,14 @@ struct PendingDelivery<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc:
     /// Instance that has sent the message. Suspended in a call to an imported function of type
     /// [`ModuleImport::Request`] or [`ModuleImport::Notification`].
     instance: Instance<TCodeAlloc, TStackAlloc, TMemAlloc>,
+    /// `true` if the message is a request, `false` if it is a notification.
+    expects_response: bool,
     /// Offset in the linear memory of [`PendingDelivery::instance`] of the buffer containing
     /// the message.
-    // TODO: not used yet, as message delivery isn't implemented
-    #[expect(dead_code)]
     buffer_ptr: u32,
     /// Size in bytes of the buffer containing the message. The range
     /// `buffer_ptr..buffer_ptr + buffer_len` is always within the bounds of the linear memory
     /// of [`PendingDelivery::instance`], as the linear memory can only grow.
-    // TODO: not used yet, as message delivery isn't implemented
-    #[expect(dead_code)]
     buffer_len: u32,
 }
 
@@ -169,8 +167,6 @@ struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Alloca
     /// Imported functions of the module, ordered by import index. See [`Module::imports`].
     imports: Arc<[ModuleImport]>,
     /// Public key of the instance.
-    // TODO: not used yet
-    #[expect(dead_code)]
     public_key: [u8; 32],
     /// Delivery queue of the instance handling each interface used by the module, indexed by
     /// interface. Doesn't contain the interfaces implemented natively.
@@ -182,6 +178,9 @@ struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Alloca
     /// Messages waiting to be delivered to this instance.
     pending_delivery:
         Arc<crossbeam_queue::SegQueue<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+    /// Message that didn't fit in the buffer passed to `wait_for_message`. Delivered before
+    /// the ones in [`Instance::pending_delivery`], in order to preserve the ordering.
+    oversized_delivery: Option<Box<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
 }
 
 impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
@@ -209,21 +208,101 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 buffer_ptr,
                 buffer_len,
             } => {
-                if let Some(delivery) = instance.pending_delivery.pop() {
-                    // TODO: deliver the message to `instance`
+                let Some(delivery) = instance
+                    .oversized_delivery
+                    .take()
+                    .map(|delivery| *delivery)
+                    .or_else(|| instance.pending_delivery.pop())
+                else {
+                    // TODO: spin loop
+                    self.ready.push(ReadyInstance {
+                        instance,
+                        status: ReadyStatus::WaitingForMessage {
+                            buffer_ptr,
+                            buffer_len,
+                        },
+                    });
+                    return;
+                };
+
+                // The message is delivered as a CBOR sequence of the public key of the sender
+                // as a `bstr`, a boolean indicating whether a response is expected, and the
+                // message as a `tstr`.
+                // The range is within the bounds of the memory of the sender, as it has been
+                // checked when the sender sent the message and the memory can only grow.
+                let message = usize::try_from(delivery.buffer_ptr)
+                    .ok()
+                    .zip(usize::try_from(delivery.buffer_len).ok())
+                    .and_then(|(ptr, len)| delivery.instance.vm.memory().get(ptr..)?.get(..len))
+                    .unwrap_or_else(|| unreachable!());
+                let mut prefix = arrayvec::ArrayVec::<u8, 40>::new();
+                prefix.push(0x58); // `bstr` whose length is in the next byte
+                prefix.push(32);
+                prefix
+                    .try_extend_from_slice(&delivery.instance.public_key)
+                    .unwrap_or_else(|_| unreachable!());
+                prefix.push(if delivery.expects_response {
+                    0xf5
+                } else {
+                    0xf4
+                });
+                match delivery.buffer_len {
+                    len @ 0..24 => {
+                        prefix.push(0x60 | u8::try_from(len).unwrap_or_else(|_| unreachable!()))
+                    }
+                    len @ 24..=0xff => {
+                        prefix.push(0x78);
+                        prefix.push(u8::try_from(len).unwrap_or_else(|_| unreachable!()));
+                    }
+                    len @ 0x100..=0xffff => {
+                        prefix.push(0x79);
+                        prefix
+                            .try_extend_from_slice(
+                                &u16::try_from(len)
+                                    .unwrap_or_else(|_| unreachable!())
+                                    .to_be_bytes(),
+                            )
+                            .unwrap_or_else(|_| unreachable!());
+                    }
+                    len => {
+                        prefix.push(0x7a);
+                        prefix
+                            .try_extend_from_slice(&len.to_be_bytes())
+                            .unwrap_or_else(|_| unreachable!());
+                    }
+                }
+
+                // If the encoded message doesn't fit in a `u32`, it doesn't fit in the buffer
+                // either, and returning `u32::MAX` conveys that.
+                let total_len = prefix.len().saturating_add(message.len());
+                let total_len_u32 = u32::try_from(total_len).unwrap_or(u32::MAX);
+                if total_len_u32 <= buffer_len {
+                    // The buffer is within the bounds of the memory, as checked when
+                    // `wait_for_message` was called, and the memory can only grow.
+                    let Some(destination) = usize::try_from(buffer_ptr).ok().and_then(|ptr| {
+                        instance
+                            .vm
+                            .memory_mut()
+                            .get_mut(ptr..)?
+                            .get_mut(..total_len)
+                    }) else {
+                        unreachable!()
+                    };
+                    let (destination_prefix, destination_message) =
+                        destination.split_at_mut(prefix.len());
+                    destination_prefix.copy_from_slice(&prefix);
+                    destination_message.copy_from_slice(message);
                     self.ready.push(ReadyInstance {
                         instance: delivery.instance,
                         status: ReadyStatus::MessageDelivered,
                     });
+                } else {
+                    instance.oversized_delivery = Some(Box::new(delivery));
                 }
-                self.ready.push(ReadyInstance {
-                    instance,
-                    status: ReadyStatus::WaitingForMessage {
-                        buffer_ptr,
-                        buffer_len,
-                    },
-                });
-                return;
+
+                instance
+                    .vm
+                    .resume(Some(low_level_vm::Value::I32(total_len_u32.cast_signed())))
             }
             // TODO: native interfaces aren't implemented, the instance is currently destroyed
             ReadyStatus::SendingNativeInterfaceRequest { .. }
@@ -241,6 +320,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     let import = usize::try_from(import)
                         .ok()
                         .and_then(|import| instance.imports.get(import))
+                        .copied()
                         .unwrap_or_else(|| unreachable!());
                     // All the imports have the signature `(i32, i32)`, which has been checked
                     // when building the module.
@@ -260,7 +340,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     {
                         return;
                     }
-                    match *import {
+                    match import {
                         ModuleImport::Request { interface }
                             if self.native_interfaces.contains(&interface) =>
                         {
@@ -297,6 +377,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                             );
                             queue.push(PendingDelivery {
                                 instance,
+                                expects_response: matches!(import, ModuleImport::Request { .. }),
                                 buffer_ptr,
                                 buffer_len,
                             });
@@ -355,6 +436,14 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     ///
     /// The `wait_for_message` function must have the signature `(i32, i32) -> i32`, and the
     /// `request` and `notification` functions must have the signature `(i32, i32) -> ()`.
+    ///
+    /// The parameters of `wait_for_message` are a pointer and a length of a buffer. When a
+    /// message is received, it is written to this buffer as a CBOR sequence of the public key
+    /// of the sender as a `bstr`, then a boolean indicating whether the message is a request
+    /// that expects a response, then the message itself as a `tstr`. The function returns the
+    /// length in bytes of this CBOR sequence, interpreted as a `u32`. If this length is
+    /// greater than the size of the buffer, nothing is written, and the same message will be
+    /// returned at the next call.
     pub fn build(self) -> Result<Module<TCodeAlloc>, ModuleBuilderError> {
         let inner = self.inner.build().map_err(ModuleBuilderError::Vm)?;
 
@@ -644,6 +733,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 public_key: self.public_key,
                 interface_handlers,
                 pending_delivery,
+                oversized_delivery: None,
             },
             status: ReadyStatus::NotStarted,
         });

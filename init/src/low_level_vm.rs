@@ -1286,6 +1286,19 @@ impl<
         }
     }
 
+    /// Returns the content of the linear memory. Its size is always a multiple of 65536.
+    pub fn memory_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the Wasm code isn't running and the memory can't be grown, freed, or
+        // accessed through another reference while the returned slice is alive, as `self` is
+        // borrowed mutably. `mem_base` points to `mem_len` initialized bytes.
+        unsafe {
+            let vmctx = &*self.vmctx;
+            // The memory has been successfully allocated with this size.
+            let len = usize::try_from(vmctx.mem_len).unwrap_or_else(|_| unreachable!());
+            slice::from_raw_parts_mut(vmctx.mem_base.as_ptr(), len)
+        }
+    }
+
     /// Starts executing the exported function with the given name.
     ///
     /// If the execution of a previous call is suspended, it is discarded.
