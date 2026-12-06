@@ -100,12 +100,12 @@ pub fn run(config: Config) -> ! {
     // `init` itself is the handler of the interfaces implemented natively.
     let mut executor_builder = executor::ExecutorBuilder::new();
     // TODO: the `test` interface is temporary, and should eventually be removed
-    if let Err(err) = executor_builder.register_native_interface(
-        test_interface::test::HASH,
-        x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
-    ) {
-        println!("Failed to register the test interface: {err}");
-    }
+    executor_builder
+        .register_native_interface(
+            test_interface::test::HASH,
+            x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+        )
+        .unwrap_or_else(|_| unreachable!());
     let executor = executor_builder.build();
 
     // Instantiate each available program.
