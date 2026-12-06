@@ -1,6 +1,7 @@
 extern crate alloc;
 
 mod alloc_mmap;
+mod kernel_modules;
 
 mod timer_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
@@ -20,8 +21,8 @@ pub struct Config {
 pub fn run(config: Config) -> ! {
     // The programs are stored on the boot partition, which is mounted read-only at `/boot`.
     // In order to find it, mount `sysfs` and `devtmpfs`, then look for the block device whose
-    // GPT partition name is `boot`.
-    for directory in ["/sys", "/boot"] {
+    // GPT partition name is `boot`. `/proc` is needed in order to configure the kernel.
+    for directory in ["/sys", "/proc", "/boot"] {
         match std::fs::create_dir(directory) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -41,6 +42,19 @@ pub fn run(config: Config) -> ! {
         )
     } {
         println!("Failed to mount /sys: {err}");
+    }
+    // SAFETY: see above.
+    if let Err(err) = unsafe {
+        syscalls::syscall!(
+            syscalls::Sysno::mount,
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            0usize,
+            0usize
+        )
+    } {
+        println!("Failed to mount /proc: {err}");
     }
     // SAFETY: see above.
     if let Err(err) = unsafe {
@@ -88,6 +102,11 @@ pub fn run(config: Config) -> ! {
         }
         None => println!("Boot partition not found"),
     }
+
+    kernel_modules::load_gpu_modules(
+        std::path::Path::new("/boot/modules"),
+        std::path::Path::new("/boot/firmware"),
+    );
 
     let available_programs = scan_available_programs_unordered(std::path::Path::new("/boot"))
         .collect::<hashbrown::HashSet<_, fnv::FnvBuildHasher>>();
