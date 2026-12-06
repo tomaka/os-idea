@@ -188,13 +188,12 @@ pub fn run(config: Config) -> ! {
                     .encode_into(|bytes| response.extend_from_slice(bytes));
                 executor.respond_native(&test_interface::test::HASH, &sender, id, response);
             }
-            executor::RunOutcome::NativeNotification {
-                interface, message, ..
-            } if interface == test_interface::test::HASH => {
-                match test_interface::test::HelloRequest::decode(&message) {
-                    Ok(test_interface::test::HelloRequest(text)) => println!("{text}"),
-                    Err(err) => println!("Invalid test notification: {err:?}"),
-                }
+            // The `test` interface doesn't have any notification.
+            // TODO: kill the sender?
+            executor::RunOutcome::NativeNotification { interface, .. }
+                if interface == test_interface::test::HASH =>
+            {
+                println!("Invalid notification on the test interface");
             }
             // Can't happen, as only the interfaces above are registered as native.
             executor::RunOutcome::NativeRequest { .. }
