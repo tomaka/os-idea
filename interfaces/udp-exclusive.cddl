@@ -1,3 +1,6 @@
+; Gives exclusive access to UDP networking. Only one program can use this interface, and it
+; implicitly owns all local ports.
+
 message =
     udp-ipv6-message /
     udp-ipv4-message /
@@ -20,9 +23,8 @@ udp-ipv4-message = [
     payload: bytes,
 ]
 
-; Waits for the next UDP datagram received on the given local port.
+; Waits for the next UDP datagram received on any local port.
 next-incoming-request = [
-    local-port: 0..65535,
 ]
 
 next-incoming-response = udp-ipv6-message / udp-ipv4-message
