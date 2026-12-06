@@ -1,6 +1,7 @@
 extern crate alloc;
 
 mod alloc_mmap;
+mod gpu;
 mod kernel_modules;
 
 mod timer_interface {
@@ -107,6 +108,14 @@ pub fn run(config: Config) -> ! {
         std::path::Path::new("/boot/modules"),
         std::path::Path::new("/boot/firmware"),
     );
+    let gpus = gpu::gpus_by_preference();
+    for gpu in &gpus {
+        println!(
+            "GPU {}: Vulkan drivers {:?}",
+            gpu.pci_address.as_deref().unwrap_or("(no PCI address)"),
+            gpu.icds
+        );
+    }
 
     let available_programs = scan_available_programs_unordered(std::path::Path::new("/boot"))
         .collect::<hashbrown::HashSet<_, fnv::FnvBuildHasher>>();
