@@ -1,4 +1,4 @@
-use crate::{build_init, build_kernel, build_wasm_programs};
+use crate::{build_init, build_init_gpu_helper, build_kernel, build_wasm_programs};
 use core::iter;
 use std::path::{Path, PathBuf};
 
@@ -10,19 +10,24 @@ pub struct BuildOutput {
     pub kernel_modules: PathBuf,
     /// Path to the init ramdisk.
     pub init: PathBuf,
+    /// Path to the directory containing `init-gpu-helper` and its shared libraries. See
+    /// [`build_init_gpu_helper::build_init_gpu_helper`].
+    pub gpu: PathBuf,
+    /// Path to the directory containing the firmware of the GPUs.
+    pub firmware: PathBuf,
     /// List of Wasm programs to include at the root.
     pub wasm_programs: Vec<([u8; 32], PathBuf)>,
 }
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 
-/// Builds the kernel, the init ramdisk, and the Wasm programs.
+/// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs.
 ///
 /// # Panic
 ///
-/// Panics if building the kernel or the Wasm programs fails.
+/// Panics if building the kernel, `init-gpu-helper`, or the Wasm programs fails.
 pub fn build(multi: &indicatif::MultiProgress, project_root: &Path) -> BuildOutput {
-    let overall = multi.add(indicatif::ProgressBar::new(3));
+    let overall = multi.add(indicatif::ProgressBar::new(4));
     overall.set_style(
         indicatif::ProgressStyle::with_template("{prefix:>16.bold} [{bar:30}] {pos}/{len}")
             .unwrap_or_else(|_| unreachable!())
@@ -37,6 +42,9 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path) -> BuildOutp
         bzimage,
         modules: kernel_modules,
     } = build_kernel::build_kernel(multi, project_root).unwrap();
+    overall.inc(1);
+    let build_init_gpu_helper::InitGpuHelperBuildOutput { gpu, firmware } =
+        build_init_gpu_helper::build_init_gpu_helper(multi, project_root).unwrap();
     overall.inc(1);
     let wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
     overall.inc(1);
@@ -63,6 +71,8 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path) -> BuildOutp
         bzimage,
         kernel_modules,
         init,
+        gpu,
+        firmware,
         wasm_programs,
     }
 }

@@ -1,0 +1,30 @@
+# Image used to build `init-gpu-helper` and to gather the files it needs at runtime: the musl
+# dynamic loader, the Mesa Vulkan drivers and their dependencies, and the firmware of the GPUs.
+#
+# Alpine is used because it is based on musl, which is what the dynamic loader on the boot
+# partition is. The packages, and thus the versions of Mesa and of the firmware, are pinned by
+# the Alpine release.
+FROM --platform=amd64 alpine:3.23
+
+RUN apk add --no-cache \
+    cargo \
+    mesa-vulkan-ati \
+    mesa-vulkan-intel \
+    mesa-vulkan-swrast \
+    pax-utils \
+    rust
+
+# Not every Mesa driver and firmware family is necessarily packaged separately by Alpine.
+# Missing ones are skipped, and `init` falls back to the next driver or to lavapipe.
+RUN for package in \
+        mesa-vulkan-nouveau \
+        mesa-vulkan-virtio \
+        linux-firmware-amdgpu \
+        linux-firmware-i915 \
+        linux-firmware-xe \
+        linux-firmware-nvidia \
+    ; do \
+        apk add --no-cache "$package" || echo "Package $package not available, skipping"; \
+    done
+
+CMD ["/bin/sh"]

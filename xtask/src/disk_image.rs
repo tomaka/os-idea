@@ -3,16 +3,23 @@ use std::{fs, io, path::Path};
 
 /// Builds the disk image, made of a single FAT32 partition named `boot` containing the kernel
 /// at `EFI/BOOT/BOOTX64.EFI`, the `initramfs.cpio.gz` containing `init`, the Wasm programs at
-/// the root, and the kernel modules of the GPU drivers in `modules`.
+/// the root, the kernel modules of the GPU drivers in `modules`, the content of `gpu_dir` in
+/// `gpu`, and the content of `gpu_firmware_dir` in `firmware`.
+///
+/// `gpu_dir` and `gpu_firmware_dir` must only contain regular files and directories, as FAT32
+/// doesn't support symbolic links.
 ///
 /// Only the modules of the GPU drivers (`amdgpu`, `i915`, `xe`, and `nouveau`) and the modules
 /// they depend on are copied, alongside with `modules.dep` and `modules.alias`, at the same paths
 /// relative to `modules` as in `kernel_modules_dir`.
+#[expect(clippy::too_many_arguments)]
 pub fn build_disk_image(
     multi: &indicatif::MultiProgress,
     kernel_file_path: impl AsRef<Path>,
     kernel_modules_dir: impl AsRef<Path>,
     init_program_path: impl AsRef<Path>,
+    gpu_dir: impl AsRef<Path>,
+    gpu_firmware_dir: impl AsRef<Path>,
     wasm_programs: impl Iterator<Item = ([u8; 32], impl AsRef<Path>)>,
     disk_image_path: impl AsRef<Path>,
 ) -> Result<(), io::Error> {
@@ -31,12 +38,14 @@ pub fn build_disk_image(
         .create(true)
         .truncate(true)
         .open(disk_image_path)?;
-    file.set_len(512 * 1024 * 1024)?; // TODO: big enough?
+    // The Mesa Vulkan drivers, LLVM (used by lavapipe), and the firmware of the GPUs take
+    // several hundred megabytes.
+    file.set_len(1024 * 1024 * 1024)?; // TODO: big enough?
     file.sync_data()?;
 
     let (mut file, start_sector, sectors_length) = {
         gpt::mbr::ProtectiveMBR::with_lb_size(
-            u32::try_from((512 * 1024 * 1024) / 512).unwrap() - 1,
+            u32::try_from((1024 * 1024 * 1024) / 512).unwrap() - 1,
         )
         .overwrite_lba0(&mut file)
         .unwrap(); // TODO: don't panic; convert error
@@ -139,6 +148,44 @@ pub fn build_disk_image(
                                 &mut fs::File::open(kernel_modules_dir.join(relative_path))?,
                                 &mut writer,
                             )?;
+                        }
+                    }
+                }
+
+                // Copy the directories recursively. Each entry of the stack is a directory on the
+                // host and the corresponding directory on the boot partition.
+                bar.set_message("writing GPU drivers and firmware");
+                let mut stack = vec![
+                    (gpu_dir.as_ref().to_path_buf(), root_dir.create_dir("gpu")?),
+                    (
+                        gpu_firmware_dir.as_ref().to_path_buf(),
+                        root_dir.create_dir("firmware")?,
+                    ),
+                ];
+                while let Some((host_dir, fat_dir)) = stack.pop() {
+                    for entry in fs::read_dir(&host_dir)? {
+                        let entry = entry?;
+                        let file_type = entry.file_type()?;
+                        let Some(name) = entry.file_name().to_str().map(String::from) else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("non-UTF-8 file name in {}", host_dir.display()),
+                            ));
+                        };
+                        if file_type.is_dir() {
+                            stack.push((entry.path(), fat_dir.create_dir(&name)?));
+                        } else if file_type.is_file() {
+                            let mut writer = fat_dir.create_file(&name)?;
+                            writer.truncate()?;
+                            io::copy(&mut fs::File::open(entry.path())?, &mut writer)?;
+                        } else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "{} is neither a file nor a directory",
+                                    entry.path().display()
+                                ),
+                            ));
                         }
                     }
                 }

@@ -5,6 +5,7 @@ use std::{
 
 mod build;
 mod build_init;
+mod build_init_gpu_helper;
 mod build_kernel;
 mod build_wasm_programs;
 mod cargo;
@@ -29,7 +30,20 @@ enum Command {
         /// Name or path of the QEMU binary to use.
         #[arg(long, default_value = "qemu-system-x86_64")]
         qemu: PathBuf,
+        /// GPU of the virtual machine.
+        #[arg(long, value_enum, default_value_t = Gpu::None)]
+        gpu: Gpu,
     },
+}
+
+/// See the `--gpu` option of [`Command::Run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Gpu {
+    /// No GPU. The Vulkan driver falls back to lavapipe, which renders on the CPU.
+    None,
+    /// virtio-gpu with Venus, which forwards Vulkan to the GPU of the host. Requires a QEMU
+    /// built with virglrenderer with Venus support, and a host with a working Vulkan driver.
+    Venus,
 }
 
 fn main() {
@@ -49,6 +63,8 @@ fn main() {
         bzimage,
         kernel_modules,
         init,
+        gpu,
+        firmware: gpu_firmware,
         wasm_programs,
     } = build::build(&multi, &project_root);
 
@@ -57,6 +73,8 @@ fn main() {
         bzimage,
         kernel_modules,
         init,
+        gpu,
+        gpu_firmware,
         wasm_programs.into_iter(),
         &image_path,
     )
@@ -64,7 +82,11 @@ fn main() {
 
     match cli.command {
         Command::Build => {}
-        Command::Run { firmware, qemu } => {
+        Command::Run {
+            firmware,
+            qemu,
+            gpu,
+        } => {
             let firmware = match firmware {
                 Some(firmware) => firmware,
                 None => {
@@ -78,9 +100,8 @@ fn main() {
                 }
             };
 
-            let status = process::Command::new(&qemu)
-                .arg("-machine")
-                .arg("q35")
+            let mut command = process::Command::new(&qemu);
+            command
                 .arg("-m")
                 .arg("1G")
                 .arg("-drive")
@@ -89,9 +110,33 @@ fn main() {
                     firmware.display()
                 ))
                 .arg("-drive")
-                .arg(format!("format=raw,file={}", image_path.display()))
-                .arg("-nographic")
-                .status();
+                .arg(format!("format=raw,file={}", image_path.display()));
+            match gpu {
+                Gpu::None => {
+                    command.args(["-machine", "q35", "-nographic"]);
+                }
+                Gpu::Venus => {
+                    // Venus needs blob resources, which need the memory of the guest to be
+                    // shareable with the host, and a display with OpenGL support. The console
+                    // stays on the serial port.
+                    // TODO: verify these options against the QEMU version in use
+                    command.args([
+                        "-object",
+                        "memory-backend-memfd,id=mem1,size=1G",
+                        "-machine",
+                        "q35,memory-backend=mem1",
+                        "-device",
+                        "virtio-gpu-gl,hostmem=4G,blob=true,venus=true",
+                        "-vga",
+                        "none",
+                        "-display",
+                        "egl-headless",
+                        "-serial",
+                        "mon:stdio",
+                    ]);
+                }
+            }
+            let status = command.status();
 
             match status {
                 Ok(status) if status.success() => {}
