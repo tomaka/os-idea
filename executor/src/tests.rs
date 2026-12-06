@@ -3,7 +3,10 @@
 use alloc::{collections::VecDeque, vec::Vec};
 
 use crate::test_alloc_mmap::Mmap;
-use crate::{ExecutorBuilder, InstanceBuilder, InstanceBuilderError, ModuleBuilder, RunOutcome};
+use crate::{
+    ExecutorBuilder, InstanceBuilder, InstanceBuilderError, ModuleBuilder,
+    RegisterNativeInterfaceError, RunOutcome,
+};
 
 /// Instances send requests on an interface implemented natively, and the host answers them in a
 /// random order, at random moments, with responses of random sizes. Each instance reports every
@@ -48,8 +51,22 @@ fn native_interfaces_random() {
 
     for _ in 0..20 {
         let mut builder = ExecutorBuilder::new();
-        builder.register_native_interface([1; 32], [0xaa; 32]);
-        builder.register_native_interface([2; 32], [0xbb; 32]);
+        assert_eq!(
+            builder.register_native_interface([1; 32], [0xaa; 32]),
+            Ok(())
+        );
+        assert_eq!(
+            builder.register_native_interface([2; 32], [0xbb; 32]),
+            Ok(())
+        );
+        assert_eq!(
+            builder.register_native_interface([1; 32], [0xcc; 32]),
+            Err(RegisterNativeInterfaceError::AlreadyRegistered)
+        );
+        assert_eq!(
+            builder.register_native_interface([3; 32], [0xaa; 32]),
+            Err(RegisterNativeInterfaceError::DuplicatePublicKey)
+        );
         let executor = builder.build();
 
         // The public keys of the handlers of native interfaces can't be used by instances.

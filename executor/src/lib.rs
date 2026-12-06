@@ -62,19 +62,25 @@ impl ExecutorBuilder {
     /// handler, and thus each interface implemented natively, has its own public key, which
     /// can't be used by any instance either.
     ///
-    /// # Panic
-    ///
-    /// Panics if the interface is already registered, or if another interface implemented
-    /// natively has the same public key.
-    pub fn register_native_interface(&mut self, interface: [u8; 32], handler_public_key: [u8; 32]) {
-        assert!(
-            !self
-                .native_interfaces
-                .values()
-                .any(|key| *key == handler_public_key)
-        );
-        let previous = self.native_interfaces.insert(interface, handler_public_key);
-        assert!(previous.is_none());
+    /// Returns an error, and does nothing, if the interface is already registered, or if
+    /// another interface implemented natively has the same public key.
+    pub fn register_native_interface(
+        &mut self,
+        interface: [u8; 32],
+        handler_public_key: [u8; 32],
+    ) -> Result<(), RegisterNativeInterfaceError> {
+        if self.native_interfaces.contains_key(&interface) {
+            return Err(RegisterNativeInterfaceError::AlreadyRegistered);
+        }
+        if self
+            .native_interfaces
+            .values()
+            .any(|key| *key == handler_public_key)
+        {
+            return Err(RegisterNativeInterfaceError::DuplicatePublicKey);
+        }
+        self.native_interfaces.insert(interface, handler_public_key);
+        Ok(())
     }
 
     /// Builds the [`Executor`]. It initially doesn't contain any instance.
@@ -88,6 +94,29 @@ impl ExecutorBuilder {
             mailboxes: spin::Mutex::new(hashbrown::HashMap::with_hasher(
                 fnv::FnvBuildHasher::default(),
             )),
+        }
+    }
+}
+
+/// Error that can happen in [`ExecutorBuilder::register_native_interface`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterNativeInterfaceError {
+    /// The interface is already registered.
+    AlreadyRegistered,
+    /// Another interface implemented natively has the same public key.
+    DuplicatePublicKey,
+}
+
+impl fmt::Display for RegisterNativeInterfaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegisterNativeInterfaceError::AlreadyRegistered => {
+                write!(f, "interface already implemented natively")
+            }
+            RegisterNativeInterfaceError::DuplicatePublicKey => write!(
+                f,
+                "another interface implemented natively has the same public key"
+            ),
         }
     }
 }
