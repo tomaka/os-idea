@@ -92,9 +92,7 @@ pub fn run(config: Config) -> ! {
 
     println!("Hello world");
 
-    let executor =
-        executor::ExecutorBuilder::new(x25519_dalek::PublicKey::from(&secret_key).to_bytes())
-            .build();
+    let executor = executor::ExecutorBuilder::new().build();
 
     // Instantiate each available program.
     let mut num_instances = 0usize;

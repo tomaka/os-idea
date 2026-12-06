@@ -24,12 +24,9 @@ use core::{alloc::Allocator, fmt, num::NonZero};
 pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
     /// Instances that are ready to unpark, alongside with what to do when unparking them.
     ready: crossbeam_queue::SegQueue<ReadyInstance<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-    /// Interfaces implemented natively by the host. See
+    /// Interfaces implemented natively by the host, with the public key of their handler. See
     /// [`ExecutorBuilder::register_native_interface`].
-    native_interfaces: hashbrown::HashSet<[u8; 32], fnv::FnvBuildHasher>,
-    /// Public key reported as the sender of the messages delivered with
-    /// [`Executor::respond_native`]. See [`ExecutorBuilder::new`].
-    host_public_key: [u8; 32],
+    native_interfaces: hashbrown::HashMap<[u8; 32], [u8; 32], fnv::FnvBuildHasher>,
     /// Mailbox of each instance, indexed by public key of the instance.
     // TODO: entries are never removed, even when the instance is destroyed
     // TODO: do better than a spin::Mutex
@@ -45,29 +42,39 @@ pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
 /// Prototype for an [`Executor`].
 pub struct ExecutorBuilder {
     /// See [`Executor::native_interfaces`].
-    native_interfaces: hashbrown::HashSet<[u8; 32], fnv::FnvBuildHasher>,
-    /// See [`Executor::host_public_key`].
-    host_public_key: [u8; 32],
+    native_interfaces: hashbrown::HashMap<[u8; 32], [u8; 32], fnv::FnvBuildHasher>,
 }
 
 impl ExecutorBuilder {
     /// Initializes a new builder. Initially, no interface is implemented natively.
-    ///
-    /// `host_public_key` is the public key reported to instances as the sender of the responses
-    /// to the requests sent on interfaces implemented natively.
     #[inline]
-    pub fn new(host_public_key: [u8; 32]) -> Self {
+    pub fn new() -> Self {
         ExecutorBuilder {
-            native_interfaces: hashbrown::HashSet::with_hasher(fnv::FnvBuildHasher::default()),
-            host_public_key,
+            native_interfaces: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
         }
     }
 
     /// Registers the given interface as being implemented natively by the host, for all the
-    /// instances of the executor. Has no effect if the interface is already registered.
-    #[inline]
-    pub fn register_native_interface(&mut self, interface: [u8; 32]) {
-        self.native_interfaces.insert(interface);
+    /// instances of the executor.
+    ///
+    /// `handler_public_key` is the public key of the handler of the interface, reported to
+    /// instances as the sender of the responses passed to [`Executor::respond_native`]. Each
+    /// handler, and thus each interface implemented natively, has its own public key, which
+    /// can't be used by any instance either.
+    ///
+    /// # Panic
+    ///
+    /// Panics if the interface is already registered, or if another interface implemented
+    /// natively has the same public key.
+    pub fn register_native_interface(&mut self, interface: [u8; 32], handler_public_key: [u8; 32]) {
+        assert!(
+            !self
+                .native_interfaces
+                .values()
+                .any(|key| *key == handler_public_key)
+        );
+        let previous = self.native_interfaces.insert(interface, handler_public_key);
+        assert!(previous.is_none());
     }
 
     /// Builds the [`Executor`]. It initially doesn't contain any instance.
@@ -78,7 +85,6 @@ impl ExecutorBuilder {
         Executor {
             ready: crossbeam_queue::SegQueue::new(),
             native_interfaces: self.native_interfaces,
-            host_public_key: self.host_public_key,
             mailboxes: spin::Mutex::new(hashbrown::HashMap::with_hasher(
                 fnv::FnvBuildHasher::default(),
             )),
@@ -155,6 +161,9 @@ enum DeliverySource<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
     },
     /// The message has been passed to [`Executor::respond_native`].
     Host {
+        /// Public key of the handler of the interface implemented natively the message has
+        /// been sent on.
+        sender_public_key: [u8; 32],
         /// The message.
         message: Vec<u8>,
     },
@@ -258,7 +267,10 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                             .and_then(|(ptr, len)| sender.vm.memory().get(ptr..)?.get(..len))
                             .unwrap_or_else(|| unreachable!()),
                     ),
-                    DeliverySource::Host { message } => (&self.host_public_key, &message[..]),
+                    DeliverySource::Host {
+                        sender_public_key,
+                        message,
+                    } => (sender_public_key, &message[..]),
                 };
 
                 // The message is delivered as a CBOR sequence of the public key of the sender
@@ -372,7 +384,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     };
                     match import {
                         ModuleImport::Request { interface }
-                            if self.native_interfaces.contains(&interface) =>
+                            if self.native_interfaces.contains_key(&interface) =>
                         {
                             let [low_level_vm::Value::I32(id)] = *extra_args else {
                                 unreachable!()
@@ -390,7 +402,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                             return outcome;
                         }
                         ModuleImport::Notification { interface }
-                            if self.native_interfaces.contains(&interface) =>
+                            if self.native_interfaces.contains_key(&interface) =>
                         {
                             let outcome = RunOutcome::NativeNotification {
                                 interface,
@@ -519,20 +531,36 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     }
 
     /// Delivers a response to a request that the instance whose public key is `requester` has
-    /// sent with the identifier `id` on an interface implemented natively. See
+    /// sent with the identifier `id` on `interface`, which is implemented natively. See
     /// [`RunOutcome::NativeRequest`]. The sender of the response is reported as being the
-    /// public key passed to [`ExecutorBuilder::new`].
+    /// public key passed to [`ExecutorBuilder::register_native_interface`] for this interface.
     ///
     /// Does nothing if no instance with this public key exists. The executor doesn't check
     /// whether such a request has been sent and not answered yet.
-    pub fn respond_native(&self, requester: &[u8; 32], id: u32, response: Vec<u8>) {
+    ///
+    /// # Panic
+    ///
+    /// Panics if `interface` isn't implemented natively.
+    pub fn respond_native(
+        &self,
+        interface: &[u8; 32],
+        requester: &[u8; 32],
+        id: u32,
+        response: Vec<u8>,
+    ) {
+        let Some(sender_public_key) = self.native_interfaces.get(interface).copied() else {
+            panic!()
+        };
         let Some(mailbox) = self.mailboxes.lock().get(requester).map(Arc::clone) else {
             return;
         };
         self.deliver(
             &mailbox,
             PendingDelivery {
-                source: DeliverySource::Host { message: response },
+                source: DeliverySource::Host {
+                    sender_public_key,
+                    message: response,
+                },
                 kind: DeliveryKind::Response { id },
             },
         );
@@ -875,7 +903,8 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// [`ExecutorBuilder::register_native_interface`]), or if an interface used by the module
     /// is neither implemented natively nor registered, or if the handler of an interface hasn't
     /// been instantiated in the executor, or if an instance with the same public key has
-    /// already been instantiated in the executor. Also returns an error if allocating the
+    /// already been instantiated in the executor or is the public key of the handler of an
+    /// interface implemented natively. Also returns an error if allocating the
     /// linear memory of the instance fails, or if a data segment of the module doesn't fit in
     /// its linear memory.
     pub fn build(
@@ -885,7 +914,12 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         // The lock is held until the end of the function, so that no other instance with the
         // same public key can be registered in the meantime.
         let mut mailboxes = executor.mailboxes.lock();
-        if mailboxes.contains_key(&self.public_key) {
+        if mailboxes.contains_key(&self.public_key)
+            || executor
+                .native_interfaces
+                .values()
+                .any(|key| *key == self.public_key)
+        {
             return Err(InstanceBuilderError::DuplicatePublicKey);
         }
 
@@ -894,7 +928,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             fnv::FnvBuildHasher::default(),
         );
         for (interface, handler_public_key) in self.interface_handlers {
-            if executor.native_interfaces.contains(&interface) {
+            if executor.native_interfaces.contains_key(&interface) {
                 return Err(InstanceBuilderError::NativeInterfaceHandler { interface });
             }
             let Some(mailbox) = mailboxes.get(&handler_public_key) else {
@@ -917,7 +951,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             else {
                 continue;
             };
-            if !executor.native_interfaces.contains(interface)
+            if !executor.native_interfaces.contains_key(interface)
                 && !interface_handlers.contains_key(interface)
             {
                 return Err(InstanceBuilderError::MissingInterfaceHandler {
@@ -985,7 +1019,8 @@ pub enum InstanceBuilderError {
         /// Public key of the handler that hasn't been instantiated.
         handler_public_key: [u8; 32],
     },
-    /// An instance with the same public key has already been instantiated in the executor.
+    /// An instance with the same public key has already been instantiated in the executor, or
+    /// the public key is the one of the handler of an interface implemented natively.
     DuplicatePublicKey,
     /// Failed to instantiate the module.
     // TODO: don't expose low_level_vm::Error
