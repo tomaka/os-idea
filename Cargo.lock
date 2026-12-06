@@ -566,6 +566,7 @@ dependencies = [
  "crossbeam-queue",
  "fnv",
  "hashbrown 0.17.1",
+ "libm",
  "spin",
  "syscalls",
  "target-lexicon",
