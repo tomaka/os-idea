@@ -13,7 +13,8 @@ use crate::{
 /// message it receives back to the host through a notification on a second native interface,
 /// which makes it possible to check that each response is delivered exactly once, in order, to
 /// the right instance. Also checks that instances waiting for a message don't keep the executor
-/// busy.
+/// busy, and that the host is notified of each instance using a native interface before any
+/// message sent by this instance.
 #[test]
 fn native_interfaces_random() {
     // The instance sends three requests whose identifiers are 10, 11, and 12, and whose
@@ -93,6 +94,9 @@ fn native_interfaces_random() {
         // For each instance, encoded messages that it is expected to report, in order.
         let mut expected_reports =
             hashbrown::HashMap::<[u8; 32], VecDeque<Vec<u8>>, fnv::FnvBuildHasher>::default();
+        // Pairs of user and interface reported as connected.
+        let mut connected =
+            hashbrown::HashSet::<([u8; 32], [u8; 32]), fnv::FnvBuildHasher>::default();
         let mut num_requests = 0usize;
         let mut num_reports = 0usize;
 
@@ -109,6 +113,12 @@ fn native_interfaces_random() {
 
             match outcome {
                 Some(RunOutcome::Ran) => {}
+                Some(RunOutcome::NativeUserConnected { interface, user }) => {
+                    assert!(interface == [1; 32] || interface == [2; 32]);
+                    assert!(connected.insert((user, interface)));
+                }
+                // The instances never terminate.
+                Some(RunOutcome::NativeUserTerminated { .. }) => panic!(),
                 Some(RunOutcome::NativeRequest {
                     interface,
                     sender,
@@ -116,6 +126,7 @@ fn native_interfaces_random() {
                     message,
                 }) => {
                     assert_eq!(interface, [1; 32]);
+                    assert!(connected.contains(&(sender, interface)));
                     let expected: &[u8] = match id {
                         10 => b"a",
                         11 => b"bb",
@@ -133,6 +144,7 @@ fn native_interfaces_random() {
                     message,
                 }) => {
                     assert_eq!(interface, [2; 32]);
+                    assert!(connected.contains(&(sender, interface)));
                     let Some(expected) = expected_reports
                         .get_mut(&sender)
                         .and_then(|queue| queue.pop_front())
@@ -184,8 +196,262 @@ fn native_interfaces_random() {
             }
         }
 
+        assert_eq!(connected.len(), num_instances * 2);
         assert_eq!(num_requests, num_instances * 3);
         assert_eq!(num_reports, num_instances * 3);
         assert!(expected_reports.values().all(|queue| queue.is_empty()));
+    }
+}
+
+/// A handler instance reports to the host, through a notification on a native interface, every
+/// message it receives. Users of the handler, whose number and behavior are random, send it a
+/// notification then either return from `main` or trap. Some users kill the handler by sending it
+/// a large notification. Checks that the handler and the host are notified of each user
+/// connecting and terminating, in the right order, and that users sending messages to a handler
+/// that has been destroyed don't get stuck.
+#[test]
+fn interface_users_random() {
+    // Waits for messages in a loop and reports them to the host. Traps after reporting a message
+    // longer than 100 bytes.
+    let handler_wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "interface-0202020202020202020202020202020202020202020202020202020202020202"
+            "notification" (func $report (param i32 i32)))
+          (import "interface" "wait_for_message" (func $wait (param i32 i32) (result i32)))
+          (memory 1)
+          (func (export "main") (local $n i32)
+            (loop $next
+              (local.set $n (call $wait (i32.const 0) (i32.const 1024)))
+              (call $report (i32.const 0) (local.get $n))
+              (if (i32.gt_u (local.get $n) (i32.const 100)) (then unreachable))
+              (br $next))))
+        "#
+    );
+    // Sends `hi` to the handler and to the host, then returns.
+    let user_return_wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "interface-0505050505050505050505050505050505050505050505050505050505050505"
+            "notification" (func $send (param i32 i32)))
+          (import "interface-0303030303030303030303030303030303030303030303030303030303030303"
+            "notification" (func $native (param i32 i32)))
+          (memory 1)
+          (data (i32.const 0) "hi")
+          (func (export "main")
+            (call $send (i32.const 0) (i32.const 2))
+            (call $native (i32.const 0) (i32.const 2))))
+        "#
+    );
+    // Sends `hi` to the handler and to the host, then traps. Also uses the handler's interface
+    // through requests, which must not lead to duplicate notifications.
+    let user_trap_wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "interface-0505050505050505050505050505050505050505050505050505050505050505"
+            "notification" (func $send (param i32 i32)))
+          (import "interface-0505050505050505050505050505050505050505050505050505050505050505"
+            "request" (func $request (param i32 i32 i32)))
+          (import "interface-0303030303030303030303030303030303030303030303030303030303030303"
+            "notification" (func $native (param i32 i32)))
+          (memory 1)
+          (data (i32.const 0) "hi")
+          (func (export "main")
+            (call $send (i32.const 0) (i32.const 2))
+            (call $native (i32.const 0) (i32.const 2))
+            unreachable))
+        "#
+    );
+    // Sends a 100 bytes notification to the handler, which kills it, then sends `hi` to the
+    // host and returns.
+    let user_killer_wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "interface-0505050505050505050505050505050505050505050505050505050505050505"
+            "notification" (func $send (param i32 i32)))
+          (import "interface-0303030303030303030303030303030303030303030303030303030303030303"
+            "notification" (func $native (param i32 i32)))
+          (memory 1)
+          (data (i32.const 0) "hi")
+          (func (export "main")
+            (call $send (i32.const 0) (i32.const 100))
+            (call $native (i32.const 0) (i32.const 2))))
+        "#
+    );
+
+    let Ok(handler_module) = ModuleBuilder::new(&handler_wasm, Mmap::read_write_exec()).build()
+    else {
+        panic!()
+    };
+    let user_modules = [
+        &user_return_wasm[..],
+        &user_trap_wasm[..],
+        &user_killer_wasm[..],
+    ]
+    .map(|wasm| {
+        let Ok(module) = ModuleBuilder::new(wasm, Mmap::read_write_exec()).build() else {
+            panic!()
+        };
+        module
+    });
+
+    let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+
+    for _ in 0..50 {
+        let mut builder = ExecutorBuilder::new();
+        assert_eq!(
+            builder.register_native_interface([2; 32], [0xaa; 32]),
+            Ok(())
+        );
+        assert_eq!(
+            builder.register_native_interface([3; 32], [0xaa; 32]),
+            Ok(())
+        );
+        let executor = builder.build();
+
+        let Ok(()) = InstanceBuilder::new(
+            &handler_module,
+            [0x80; 32],
+            Mmap::read_write(),
+            Mmap::read_write(),
+        )
+        .build(&executor) else {
+            panic!()
+        };
+
+        // For each user, index of its module within `user_modules`.
+        let mut users = Vec::<([u8; 32], usize)>::new();
+        let num_users = 1 + usize::try_from(rng_state % 12).unwrap_or_else(|_| unreachable!());
+        for index in 0..num_users {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            let kind = match rng_state % 16 {
+                0 => 2,
+                n => usize::try_from(n % 2).unwrap_or_else(|_| unreachable!()),
+            };
+            let public_key = [u8::try_from(index).unwrap_or_else(|_| unreachable!()); 32];
+            let mut instance = InstanceBuilder::new(
+                &user_modules[kind],
+                public_key,
+                Mmap::read_write(),
+                Mmap::read_write(),
+            );
+            instance.register_interface_handler([5; 32], [0x80; 32]);
+            let Ok(()) = instance.build(&executor) else {
+                panic!()
+            };
+            users.push((public_key, kind));
+        }
+
+        // Messages reported by the handler, and native events concerning each user, in order.
+        let mut handler_reports = Vec::<Vec<u8>>::new();
+        let mut native_events =
+            hashbrown::HashMap::<[u8; 32], Vec<u8>, fnv::FnvBuildHasher>::default();
+        let mut handler_terminated = false;
+
+        loop {
+            match executor.run() {
+                RunOutcome::Idle => break,
+                RunOutcome::Ran => {}
+                RunOutcome::NativeRequest { .. } => panic!(),
+                RunOutcome::NativeNotification {
+                    interface,
+                    sender,
+                    message,
+                } => {
+                    if interface == [2; 32] {
+                        assert_eq!(sender, [0x80; 32]);
+                        assert!(!handler_terminated);
+                        handler_reports.push(message);
+                    } else {
+                        assert_eq!(interface, [3; 32]);
+                        assert_eq!(message, b"hi");
+                        native_events.entry(sender).or_default().push(b'n');
+                    }
+                }
+                RunOutcome::NativeUserConnected { interface, user } => {
+                    if user == [0x80; 32] {
+                        assert_eq!(interface, [2; 32]);
+                    } else {
+                        assert_eq!(interface, [3; 32]);
+                        native_events.entry(user).or_default().push(b'c');
+                    }
+                }
+                RunOutcome::NativeUserTerminated { interface, user } => {
+                    if user == [0x80; 32] {
+                        assert_eq!(interface, [2; 32]);
+                        assert!(!handler_terminated);
+                        handler_terminated = true;
+                    } else {
+                        assert_eq!(interface, [3; 32]);
+                        native_events.entry(user).or_default().push(b't');
+                    }
+                }
+            }
+        }
+
+        // All the users have terminated, even the ones whose messages were discarded because the
+        // handler had been destroyed.
+        for (public_key, _) in &users {
+            assert_eq!(
+                native_events.get(public_key).map(|e| &e[..]),
+                Some(&b"cnt"[..])
+            );
+        }
+
+        // Check the messages reported by the handler. For each user, the handler reports that it
+        // connected, then its message, then that it terminated, unless the handler has been
+        // killed in the meantime. All the users connect before the handler starts running.
+        let mut expected_per_user =
+            hashbrown::HashMap::<[u8; 32], VecDeque<Vec<u8>>, fnv::FnvBuildHasher>::default();
+        for (public_key, kind) in &users {
+            let queue = expected_per_user.entry(*public_key).or_default();
+            for message_kind in [3u8, 0, 4] {
+                let mut expected = Vec::new();
+                expected.extend_from_slice(&[0x58, 0x20]);
+                expected.extend_from_slice(public_key);
+                expected.push(message_kind);
+                expected.push(0xf6);
+                match (message_kind, kind) {
+                    (0, 2) => {
+                        expected.extend_from_slice(&[0x58, 100]);
+                        expected.extend_from_slice(b"hi");
+                        expected.extend_from_slice(&[0; 98]);
+                    }
+                    (0, _) => expected.extend_from_slice(b"\x42hi"),
+                    _ => {
+                        expected.extend_from_slice(&[0x58, 0x20]);
+                        expected.extend_from_slice(&[5; 32]);
+                    }
+                }
+                queue.push_back(expected);
+            }
+        }
+        for (index, report) in handler_reports.iter().enumerate() {
+            let Some(user) = report.get(2..34) else {
+                panic!()
+            };
+            let Ok(user) = <[u8; 32]>::try_from(user) else {
+                panic!()
+            };
+            let Some(expected) = expected_per_user
+                .get_mut(&user)
+                .and_then(|queue| queue.pop_front())
+            else {
+                panic!()
+            };
+            assert_eq!(*report, expected);
+            if index < users.len() {
+                assert_eq!(report[34], 3);
+            }
+        }
+
+        // The handler is killed if and only if it has received a message from a killer.
+        let killed = handler_reports.iter().any(|report| report.len() > 100);
+        assert_eq!(killed, handler_terminated);
+        if !killed {
+            assert!(expected_per_user.values().all(|queue| queue.is_empty()));
+        }
     }
 }
