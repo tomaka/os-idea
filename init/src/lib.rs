@@ -2,6 +2,11 @@ extern crate alloc;
 
 mod alloc_mmap;
 
+// TODO: the `test` interface is temporary, and should eventually be removed
+mod test_interface {
+    interface_bindings::interface_bindings_definitions_only!("../interfaces/test.cddl");
+}
+
 /// Configuration passed to [`run`].
 pub struct Config {
     /// Secret key of the program.
@@ -92,10 +97,18 @@ pub fn run(config: Config) -> ! {
 
     println!("Hello world");
 
-    let executor = executor::ExecutorBuilder::new().build();
+    // `init` itself is the handler of the interfaces implemented natively.
+    let mut executor_builder = executor::ExecutorBuilder::new();
+    // TODO: the `test` interface is temporary, and should eventually be removed
+    if let Err(err) = executor_builder.register_native_interface(
+        test_interface::test::HASH,
+        x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+    ) {
+        println!("Failed to register the test interface: {err}");
+    }
+    let executor = executor_builder.build();
 
     // Instantiate each available program.
-    let mut num_instances = 0usize;
     for program in &available_programs {
         let mut path = String::from("/boot/");
         for byte in program {
@@ -145,17 +158,48 @@ pub fn run(config: Config) -> ! {
             alloc_mmap::Mmap::read_write(),
             alloc_mmap::Mmap::read_write(),
         );
-        match instance.build(&executor) {
-            Ok(()) => num_instances += 1,
-            Err(err) => println!("Program {path}: failed to instantiate: {err}"),
+        if let Err(err) = instance.build(&executor) {
+            println!("Program {path}: failed to instantiate: {err}");
         }
     }
 
-    // Run each instance once.
-    // TODO: instances are never pushed back to the queue at the moment, so calling `run` more
-    // often than that would do nothing
-    for _ in 0..num_instances {
-        executor.run();
+    // Run the instances until none of them is ready, answering the requests sent on the
+    // interfaces implemented natively.
+    // TODO: once an interface implemented natively can answer later, sleep instead of exiting
+    // the loop when the executor is idle
+    loop {
+        match executor.run() {
+            executor::RunOutcome::Ran => {}
+            executor::RunOutcome::Idle => break,
+            // TODO: the `test` interface is temporary, and should eventually be removed
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
+            } if interface == test_interface::test::HASH => {
+                match test_interface::test::HelloRequest::decode(&message) {
+                    Ok(test_interface::test::HelloRequest(text)) => println!("{text}"),
+                    // TODO: kill the sender?
+                    Err(err) => println!("Invalid test request: {err:?}"),
+                }
+                let mut response = Vec::new();
+                test_interface::test::HelloResponse {}
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                executor.respond_native(&test_interface::test::HASH, &sender, id, response);
+            }
+            executor::RunOutcome::NativeNotification {
+                interface, message, ..
+            } if interface == test_interface::test::HASH => {
+                match test_interface::test::HelloRequest::decode(&message) {
+                    Ok(test_interface::test::HelloRequest(text)) => println!("{text}"),
+                    Err(err) => println!("Invalid test notification: {err:?}"),
+                }
+            }
+            // Can't happen, as only the interfaces above are registered as native.
+            executor::RunOutcome::NativeRequest { .. }
+            | executor::RunOutcome::NativeNotification { .. } => unreachable!(),
+        }
     }
 
     // As PID 1, exiting would make the kernel panic. Pause forever instead.
