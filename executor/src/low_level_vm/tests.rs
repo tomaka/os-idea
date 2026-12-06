@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use super::{Builder, Error, Instance, Module, RunOutcome, Trap, Value};
-use crate::alloc_mmap::Mmap;
+use crate::test_alloc_mmap::Mmap;
 
 #[test]
 fn random_operations() {

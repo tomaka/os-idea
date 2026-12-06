@@ -1,8 +1,6 @@
 extern crate alloc;
 
 mod alloc_mmap;
-mod executor;
-mod low_level_vm;
 
 /// Configuration passed to [`run`].
 pub struct Config {

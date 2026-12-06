@@ -3,11 +3,21 @@
 //! The [`Executor`] holds a queue of instances that are ready to execute. Instances are added
 //! to it with [`InstanceBuilder::build`], and [`Executor::run`] pops an instance from the queue
 //! and runs it until it parks itself.
+//!
+//! This crate is `#![no_std]`, and neither it nor its dependencies interact with the operating
+//! system. All the memory used by the Wasm instances is obtained from the allocators passed by
+//! the user.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+pub mod low_level_vm;
+
+mod test_alloc_mmap;
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{alloc::Allocator, fmt, num::NonZero};
-
-use crate::low_level_vm;
 
 /// Queue of Wasm instances that are ready to execute.
 pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {

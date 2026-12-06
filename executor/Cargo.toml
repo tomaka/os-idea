@@ -1,0 +1,19 @@
+[package]
+name = "executor"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+arrayvec = { version = "0.7.8", default-features = false }
+cranelift-codegen = { version = "0.135.5", default-features = false, features = ["core", "host-arch"] }
+cranelift-frontend = { version = "0.135.5", default-features = false, features = ["core"] }
+crossbeam-queue = { version = "0.3.14", default-features = false, features = ["alloc"] }
+fnv = { version = "1.0.7", default-features = false }
+hashbrown = { version = "0.17.1", default-features = false }
+spin = { version = "0.9.8", default-features = false, features = ["spin_mutex"] }
+target-lexicon = { version = "0.13.5", default-features = false }
+wasmparser = { version = "0.249.0", default-features = false, features = ["validate", "features"] }
+
+[dev-dependencies]
+syscalls = { version = "0.8.1", default-features = false }
+wat-to-wasm = { path = "../wat-to-wasm" }

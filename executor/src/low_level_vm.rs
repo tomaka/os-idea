@@ -75,7 +75,7 @@ use core::{
     ptr::{self, NonNull},
     slice,
 };
-use std::collections::BTreeMap;
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
 use arrayvec::ArrayVec;
 use cranelift_codegen::{
@@ -177,8 +177,6 @@ pub enum Error {
     Compile,
     /// Failed to allocate memory.
     Allocation,
-    /// Failed to make the compiled code visible to the instruction cache of the processor.
-    InstructionCacheFlush,
     /// The requested export doesn't exist or isn't a function.
     NoSuchExport,
     /// The parameters passed to [`Instance::call`] or [`Instance::resume`] don't match the
@@ -248,7 +246,6 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "unsupported Wasm feature: {what}"),
             Error::Compile => write!(f, "compilation failed"),
             Error::Allocation => write!(f, "failed to allocate memory"),
-            Error::InstructionCacheFlush => write!(f, "failed to flush the instruction cache"),
             Error::NoSuchExport => write!(f, "no such exported function"),
             Error::BadArgs => write!(f, "arguments don't match the function signature"),
             Error::NotSuspended => write!(f, "no execution is suspended"),
@@ -438,6 +435,14 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
     }
 
     /// Parses, validates and compiles the Wasm module.
+    ///
+    /// On architectures whose instruction cache isn't coherent with the data cache (AArch64 and
+    /// RISC-V), this function makes the compiled code visible to the instruction stream of the
+    /// current CPU core only, as doing so for the other cores requires help from the operating
+    /// system. Before the [`Module`] is executed on a different CPU core, the user must make
+    /// sure that this core doesn't execute stale instructions, for example on Linux by using the
+    /// `membarrier` system call with `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE` on AArch64 or
+    /// the `riscv_flush_icache` system call on RISC-V.
     pub fn build(self) -> Result<Module<TCodeAlloc>, Error> {
         let Builder {
             wasm,
@@ -921,18 +926,45 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
         }
 
         // On some architectures, such as AArch64 and RISC-V, the instruction cache isn't
-        // coherent with the data cache, and must be explicitly flushed. The code might be
-        // executed by any thread, hence the pipeline flush.
-        // SAFETY: `code_mem` is valid for `code.len()` bytes.
+        // coherent with the data cache, and must be explicitly synchronized. This is done with
+        // unprivileged instructions rather than by asking the operating system.
+        // See the documentation of `build` for what happens with the other CPU cores.
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: these instructions only perform cache maintenance, which doesn't modify the
+        // content of any memory, on the cache lines of `code_mem`.
         unsafe {
-            wasmtime_internal_jit_icache_coherence::clear_cache(
-                code_mem.as_ptr().cast(),
-                code.len(),
-            )
+            // `CTR_EL0` contains the log2 of the number of 4-bytes words in the smallest data
+            // cache line (bits 16 to 19) and in the smallest instruction cache line (bits 0
+            // to 3).
+            let ctr_el0: u64;
+            core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr_el0, options(nomem, nostack, preserves_flags));
+            let code_end = code_base + code.len();
+
+            // Clean the data cache to the point of unification, so that instruction fetches
+            // see the new code.
+            let dcache_line = 4usize << ((ctr_el0 >> 16) & 0xf);
+            let mut addr = code_base & !(dcache_line - 1);
+            while addr < code_end {
+                core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
+                addr += dcache_line;
+            }
+            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+
+            // Invalidate the instruction cache, which is broadcast to all the cores of the
+            // inner shareable domain.
+            let icache_line = 4usize << (ctr_el0 & 0xf);
+            let mut addr = code_base & !(icache_line - 1);
+            while addr < code_end {
+                core::arch::asm!("ic ivau, {}", in(reg) addr, options(nostack, preserves_flags));
+                addr += icache_line;
+            }
+            core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
         }
-        .map_err(|_| Error::InstructionCacheFlush)?;
-        wasmtime_internal_jit_icache_coherence::pipeline_flush_mt()
-            .map_err(|_| Error::InstructionCacheFlush)?;
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: `fence.i` only synchronizes the instruction stream of the current hart.
+        unsafe {
+            core::arch::asm!("fence.i", options(nostack, preserves_flags));
+        }
 
         let func_addrs = (0..funcs.len())
             .map(|func_idx| {
