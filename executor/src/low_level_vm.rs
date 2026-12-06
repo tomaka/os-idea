@@ -791,49 +791,49 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                         let addr = match libcall {
                             LibCall::CeilF32 => {
                                 extern "C" fn ceil_f32(x: f32) -> f32 {
-                                    x.ceil()
+                                    libm::ceilf(x)
                                 }
                                 ceil_f32 as *const ()
                             }
                             LibCall::CeilF64 => {
                                 extern "C" fn ceil_f64(x: f64) -> f64 {
-                                    x.ceil()
+                                    libm::ceil(x)
                                 }
                                 ceil_f64 as *const ()
                             }
                             LibCall::FloorF32 => {
                                 extern "C" fn floor_f32(x: f32) -> f32 {
-                                    x.floor()
+                                    libm::floorf(x)
                                 }
                                 floor_f32 as *const ()
                             }
                             LibCall::FloorF64 => {
                                 extern "C" fn floor_f64(x: f64) -> f64 {
-                                    x.floor()
+                                    libm::floor(x)
                                 }
                                 floor_f64 as *const ()
                             }
                             LibCall::TruncF32 => {
                                 extern "C" fn trunc_f32(x: f32) -> f32 {
-                                    x.trunc()
+                                    libm::truncf(x)
                                 }
                                 trunc_f32 as *const ()
                             }
                             LibCall::TruncF64 => {
                                 extern "C" fn trunc_f64(x: f64) -> f64 {
-                                    x.trunc()
+                                    libm::trunc(x)
                                 }
                                 trunc_f64 as *const ()
                             }
                             LibCall::NearestF32 => {
                                 extern "C" fn nearest_f32(x: f32) -> f32 {
-                                    x.round_ties_even()
+                                    libm::roundevenf(x)
                                 }
                                 nearest_f32 as *const ()
                             }
                             LibCall::NearestF64 => {
                                 extern "C" fn nearest_f64(x: f64) -> f64 {
-                                    x.round_ties_even()
+                                    libm::roundeven(x)
                                 }
                                 nearest_f64 as *const ()
                             }
