@@ -38,8 +38,6 @@ pub fn build_disk_image(
         .create(true)
         .truncate(true)
         .open(disk_image_path)?;
-    // The Mesa Vulkan drivers, LLVM (used by lavapipe), and the firmware of the GPUs take
-    // several hundred megabytes.
     file.set_len(1024 * 1024 * 1024)?; // TODO: big enough?
     file.sync_data()?;
 
