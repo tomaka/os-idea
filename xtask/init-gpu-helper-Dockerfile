@@ -7,12 +7,17 @@
 FROM --platform=amd64 alpine:3.23
 
 RUN apk add --no-cache \
-    cargo \
+    gcc \
     mesa-vulkan-ati \
     mesa-vulkan-intel \
     mesa-vulkan-swrast \
+    musl-dev \
     pax-utils \
-    rust
+    rustup
+
+# `init-gpu-helper` uses `core::mem::DropGuard`, which the Rust packaged by Alpine doesn't have.
+RUN rustup-init -y --profile minimal --default-toolchain nightly
+ENV PATH="/root/.cargo/bin:${PATH}"
 
 # Not every Mesa driver and firmware family is necessarily packaged separately by Alpine.
 # Missing ones are skipped, and `init` falls back to the next driver or to lavapipe.

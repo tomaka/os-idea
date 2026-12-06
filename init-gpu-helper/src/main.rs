@@ -37,20 +37,24 @@ mod protocol {
 }
 
 fn main() {
-    let mut pci_address = None::<String>;
-    let mut drivers = Vec::<OsString>::new();
-    let mut args = std::env::args_os().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--pci-address" {
-            let Some(address) = args.next().and_then(|address| address.into_string().ok()) else {
-                eprintln!("--pci-address requires a value");
-                std::process::exit(2);
-            };
-            pci_address = Some(address.to_ascii_lowercase());
-        } else {
-            drivers.push(arg);
+    let (pci_address, drivers) = {
+        let mut pci_address = None::<String>;
+        let mut drivers = Vec::<OsString>::new();
+        let mut args = std::env::args_os().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--pci-address" {
+                let Some(address) = args.next().and_then(|address| address.into_string().ok())
+                else {
+                    eprintln!("--pci-address requires a value");
+                    std::process::exit(2);
+                };
+                pci_address = Some(address.to_ascii_lowercase());
+            } else {
+                drivers.push(arg);
+            }
         }
-    }
+        (pci_address, drivers)
+    };
 
     // SAFETY: file descriptor 3 is, by contract with `init`, a socket that nothing else in this
     // process uses.
@@ -59,14 +63,13 @@ fn main() {
 
     // Try each driver in order. The library and the instance of the driver that is used are
     // kept alive until the process exits.
-    let mut selected = None;
-    for driver in &drivers {
+    let selected = drivers.iter().find_map(|driver| {
         // SAFETY: loading a Vulkan driver runs its initialization routines, which are trusted.
         let library = match unsafe { libloading::Library::new(driver) } {
             Ok(library) => library,
             Err(err) => {
                 eprintln!("{}: failed to load: {err}", driver.display());
-                continue;
+                return None;
             }
         };
 
@@ -83,7 +86,7 @@ fn main() {
             Ok(negotiate) => negotiate,
             Err(err) => {
                 eprintln!("{}: not a Vulkan driver: {err}", driver.display());
-                continue;
+                return None;
             }
         };
         let mut interface_version = 7u32;
@@ -95,7 +98,7 @@ fn main() {
                  {interface_version})",
                 driver.display()
             );
-            continue;
+            return None;
         }
 
         // SAFETY: the signature matches the one documented in `LoaderDriverInterface.md`.
@@ -105,7 +108,7 @@ fn main() {
             Ok(function) => *function,
             Err(err) => {
                 eprintln!("{}: not a Vulkan driver: {err}", driver.display());
-                continue;
+                return None;
             }
         };
 
@@ -126,10 +129,13 @@ fn main() {
                 None,
             )
         } {
-            Ok(instance) => instance,
+            // SAFETY: nothing created from the instance is alive when the guard is dropped.
+            Ok(instance) => core::mem::DropGuard::new(instance, |instance| unsafe {
+                instance.destroy_instance(None)
+            }),
             Err(err) => {
                 eprintln!("{}: failed to create instance: {err}", driver.display());
-                continue;
+                return None;
             }
         };
 
@@ -194,14 +200,11 @@ fn main() {
 
         if matching.is_empty() {
             eprintln!("{}: no matching physical device", driver.display());
-            // SAFETY: nothing created from the instance is alive.
-            unsafe { instance.destroy_instance(None) };
-            continue;
+            return None;
         }
 
-        selected = Some((driver, library, instance, matching));
-        break;
-    }
+        Some((driver, library, instance, matching))
+    });
 
     let Some((driver, _library, _instance, matching)) = selected else {
         eprintln!("No Vulkan driver reports a matching physical device");
@@ -230,6 +233,7 @@ fn main() {
     }
 
     // `init` doesn't send any message yet. Wait until it closes the socket.
+    // TODO: implement here
     let mut buffer = vec![0u8; 65536];
     loop {
         match socket.recv(&mut buffer) {
