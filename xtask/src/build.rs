@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 pub struct BuildOutput {
     /// Path to the kernel `bzImage`.
     pub bzimage: PathBuf,
+    /// Path to the directory containing the kernel modules. See [`build_kernel::build_kernel`].
+    pub kernel_modules: PathBuf,
     /// Path to the init ramdisk.
     pub init: PathBuf,
     /// List of Wasm programs to include at the root.
@@ -31,7 +33,10 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path) -> BuildOutp
     let init_secret_key = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
     let init_public_key = x25519_dalek::PublicKey::from(&init_secret_key);
 
-    let bzimage = build_kernel::build_kernel(multi, project_root).unwrap();
+    let build_kernel::KernelBuildOutput {
+        bzimage,
+        modules: kernel_modules,
+    } = build_kernel::build_kernel(multi, project_root).unwrap();
     overall.inc(1);
     let wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
     overall.inc(1);
@@ -56,6 +61,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path) -> BuildOutp
 
     BuildOutput {
         bzimage,
+        kernel_modules,
         init,
         wasm_programs,
     }

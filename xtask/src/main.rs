@@ -47,6 +47,7 @@ fn main() {
 
     let build::BuildOutput {
         bzimage,
+        kernel_modules,
         init,
         wasm_programs,
     } = build::build(&multi, &project_root);
@@ -54,6 +55,7 @@ fn main() {
     disk_image::build_disk_image(
         &multi,
         bzimage,
+        kernel_modules,
         init,
         wasm_programs.into_iter(),
         &image_path,
@@ -123,7 +125,12 @@ fn find_firmware(qemu: &Path) -> Option<PathBuf> {
         .and_then(|path| path.canonicalize().ok())
         .and_then(|path| path.ancestors().nth(2).map(Path::to_path_buf))
     {
-        candidates.push(prefix.join("share").join("qemu").join("edk2-x86_64-code.fd"));
+        candidates.push(
+            prefix
+                .join("share")
+                .join("qemu")
+                .join("edk2-x86_64-code.fd"),
+        );
     }
     candidates.extend(
         [

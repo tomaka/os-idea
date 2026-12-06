@@ -1,9 +1,17 @@
-use core::fmt;
+use core::{fmt, iter};
 use std::{fs, io, path::Path};
 
+/// Builds the disk image, made of a single FAT32 partition named `boot` containing the kernel
+/// at `EFI/BOOT/BOOTX64.EFI`, the `initramfs.cpio.gz` containing `init`, the Wasm programs at
+/// the root, and the kernel modules of the GPU drivers in `modules`.
+///
+/// Only the modules of the GPU drivers (`amdgpu`, `i915`, `xe`, and `nouveau`) and the modules
+/// they depend on are copied, alongside with `modules.dep` and `modules.alias`, at the same paths
+/// relative to `modules` as in `kernel_modules_dir`.
 pub fn build_disk_image(
     multi: &indicatif::MultiProgress,
     kernel_file_path: impl AsRef<Path>,
+    kernel_modules_dir: impl AsRef<Path>,
     init_program_path: impl AsRef<Path>,
     wasm_programs: impl Iterator<Item = ([u8; 32], impl AsRef<Path>)>,
     disk_image_path: impl AsRef<Path>,
@@ -93,6 +101,47 @@ pub fn build_disk_image(
                 let mut initramfs_writer = root_dir.create_file("initramfs.cpio.gz")?;
                 let init_program = fs::read(init_program_path)?;
                 io::Write::write_all(&mut initramfs_writer, &initramfs(&init_program))?;
+
+                bar.set_message("writing kernel modules");
+                let kernel_modules_dir = kernel_modules_dir.as_ref();
+                let modules_dep = fs::read_to_string(kernel_modules_dir.join("modules.dep"))?;
+                let mut files_to_copy =
+                    vec![String::from("modules.dep"), String::from("modules.alias")];
+                for line in modules_dep.lines() {
+                    let Some((module, dependencies)) = line.split_once(':') else {
+                        continue;
+                    };
+                    let module_name = module
+                        .rsplit('/')
+                        .next()
+                        .and_then(|file_name| file_name.strip_suffix(".ko"));
+                    if !matches!(module_name, Some("amdgpu" | "i915" | "xe" | "nouveau")) {
+                        continue;
+                    }
+                    for path in iter::once(module).chain(dependencies.split_whitespace()) {
+                        if !files_to_copy.iter().any(|p| p == path) {
+                            files_to_copy.push(String::from(path));
+                        }
+                    }
+                }
+                let modules_root = root_dir.create_dir("modules")?;
+                for relative_path in &files_to_copy {
+                    // `create_dir` opens the directory if it already exists.
+                    let mut directory = modules_root.clone();
+                    let mut components = relative_path.split('/').peekable();
+                    while let Some(component) = components.next() {
+                        if components.peek().is_some() {
+                            directory = directory.create_dir(component)?;
+                        } else {
+                            let mut writer = directory.create_file(component)?;
+                            writer.truncate()?;
+                            io::copy(
+                                &mut fs::File::open(kernel_modules_dir.join(relative_path))?,
+                                &mut writer,
+                            )?;
+                        }
+                    }
+                }
 
                 for (hash, program_path) in wasm_programs {
                     let mut file_name = String::with_capacity(hash.len() * 2 + 5);
