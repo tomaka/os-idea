@@ -1,0 +1,15 @@
+[package]
+name = "wasi-to-redshirt"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+wasm-encoder = { version = "0.263.0", default-features = false, features = ["wasmparser"] }
+wasmparser = { version = "0.263.0", default-features = false, features = ["features", "validate"] }
+
+[dev-dependencies]
+arbitrary = "1.4.2"
+wasm-smith = { version = "0.263.0", default-features = false, features = ["wasmparser"] }
+wasmprinter = "0.263.0"
+wat-to-wasm = { path = "../wat-to-wasm" }

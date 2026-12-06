@@ -4,6 +4,7 @@ default-members = ["xtask"]
 members = [
     "interface-bindings",
     "interface-parser",
+    "wasi-to-redshirt",
     "wat-to-wasm",
     "xtask"
 ]
