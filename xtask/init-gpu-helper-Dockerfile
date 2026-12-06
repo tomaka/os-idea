@@ -15,8 +15,7 @@ RUN apk add --no-cache \
     pax-utils \
     rustup
 
-# `init-gpu-helper` uses `core::mem::DropGuard`, which is more recent than the Rust packaged by
-# Alpine.
+# TODO: don't do this in the future?
 RUN rustup-init -y --profile minimal --default-toolchain stable
 ENV PATH="/root/.cargo/bin:${PATH}"
 
