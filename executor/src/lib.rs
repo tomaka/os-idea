@@ -15,6 +15,7 @@ extern crate alloc;
 pub mod low_level_vm;
 
 mod test_alloc_mmap;
+mod tests;
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{alloc::Allocator, fmt, num::NonZero};
@@ -23,16 +24,16 @@ use core::{alloc::Allocator, fmt, num::NonZero};
 pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
     /// Instances that are ready to unpark, alongside with what to do when unparking them.
     ready: crossbeam_queue::SegQueue<ReadyInstance<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-    /// Interfaces implemented natively by the host. See
+    /// Interfaces implemented natively by the host, with the public key of their handler. See
     /// [`ExecutorBuilder::register_native_interface`].
-    native_interfaces: hashbrown::HashSet<[u8; 32], fnv::FnvBuildHasher>,
-    /// Delivery queue of each instance, indexed by public key of the instance.
+    native_interfaces: hashbrown::HashMap<[u8; 32], [u8; 32], fnv::FnvBuildHasher>,
+    /// Mailbox of each instance, indexed by public key of the instance.
     // TODO: entries are never removed, even when the instance is destroyed
     // TODO: do better than a spin::Mutex
-    delivery_queues: spin::Mutex<
+    mailboxes: spin::Mutex<
         hashbrown::HashMap<
             [u8; 32],
-            Arc<crossbeam_queue::SegQueue<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+            Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
             fnv::FnvBuildHasher,
         >,
     >,
@@ -41,7 +42,7 @@ pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
 /// Prototype for an [`Executor`].
 pub struct ExecutorBuilder {
     /// See [`Executor::native_interfaces`].
-    native_interfaces: hashbrown::HashSet<[u8; 32], fnv::FnvBuildHasher>,
+    native_interfaces: hashbrown::HashMap<[u8; 32], [u8; 32], fnv::FnvBuildHasher>,
 }
 
 impl ExecutorBuilder {
@@ -49,15 +50,29 @@ impl ExecutorBuilder {
     #[inline]
     pub fn new() -> Self {
         ExecutorBuilder {
-            native_interfaces: hashbrown::HashSet::with_hasher(fnv::FnvBuildHasher::default()),
+            native_interfaces: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
         }
     }
 
     /// Registers the given interface as being implemented natively by the host, for all the
-    /// instances of the executor. Has no effect if the interface is already registered.
-    #[inline]
-    pub fn register_native_interface(&mut self, interface: [u8; 32]) {
-        self.native_interfaces.insert(interface);
+    /// instances of the executor.
+    ///
+    /// `handler_public_key` is the public key of the handler of the interface, reported to
+    /// instances as the sender of the responses passed to [`Executor::respond_native`]. A
+    /// handler can implement multiple interfaces, in which case they are registered with the
+    /// same public key. The public key of a handler can't be used by any instance.
+    ///
+    /// Returns an error, and does nothing, if the interface is already registered.
+    pub fn register_native_interface(
+        &mut self,
+        interface: [u8; 32],
+        handler_public_key: [u8; 32],
+    ) -> Result<(), RegisterNativeInterfaceError> {
+        if self.native_interfaces.contains_key(&interface) {
+            return Err(RegisterNativeInterfaceError::AlreadyRegistered);
+        }
+        self.native_interfaces.insert(interface, handler_public_key);
+        Ok(())
     }
 
     /// Builds the [`Executor`]. It initially doesn't contain any instance.
@@ -68,9 +83,26 @@ impl ExecutorBuilder {
         Executor {
             ready: crossbeam_queue::SegQueue::new(),
             native_interfaces: self.native_interfaces,
-            delivery_queues: spin::Mutex::new(hashbrown::HashMap::with_hasher(
+            mailboxes: spin::Mutex::new(hashbrown::HashMap::with_hasher(
                 fnv::FnvBuildHasher::default(),
             )),
+        }
+    }
+}
+
+/// Error that can happen in [`ExecutorBuilder::register_native_interface`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterNativeInterfaceError {
+    /// The interface is already registered.
+    AlreadyRegistered,
+}
+
+impl fmt::Display for RegisterNativeInterfaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RegisterNativeInterfaceError::AlreadyRegistered => {
+                write!(f, "interface already implemented natively")
+            }
         }
     }
 }
@@ -89,53 +121,11 @@ enum ReadyStatus {
     NotStarted,
     /// The instance is suspended in a call to an imported function of type
     /// [`ModuleImport::Request`], [`ModuleImport::Notification`], or [`ModuleImport::Respond`],
-    /// and the message has been delivered. The call must return.
+    /// and the message has been delivered or handed to the host. The call must return.
     MessageDelivered,
     /// The instance is suspended in a call to an imported function of type
-    /// [`ModuleImport::Request`] on an interface implemented natively, and the request must be
-    /// sent.
-    SendingNativeInterfaceRequest {
-        /// Interface the request is sent on.
-        // TODO: not used yet, as native interfaces aren't implemented
-        #[expect(dead_code)]
-        interface: [u8; 32],
-        /// Identifier of the request passed by the instance.
-        // TODO: not used yet, as native interfaces aren't implemented
-        #[expect(dead_code)]
-        id: u32,
-        /// Offset in the linear memory of the instance of the buffer containing the request.
-        // TODO: not used yet, as native interfaces aren't implemented
-        #[expect(dead_code)]
-        buffer_ptr: u32,
-        /// Size in bytes of the buffer containing the request. The range
-        /// `buffer_ptr..buffer_ptr + buffer_len` is always within the bounds of the linear
-        /// memory, as the linear memory can only grow.
-        // TODO: not used yet, as native interfaces aren't implemented
-        #[expect(dead_code)]
-        buffer_len: u32,
-    },
-    /// The instance is suspended in a call to an imported function of type
-    /// [`ModuleImport::Notification`] on an interface implemented natively, and the
-    /// notification must be sent.
-    SendingNativeInterfaceNotification {
-        /// Interface the notification is sent on.
-        // TODO: not used yet, as native interfaces aren't implemented
-        #[expect(dead_code)]
-        interface: [u8; 32],
-        /// Offset in the linear memory of the instance of the buffer containing the
-        /// notification.
-        // TODO: not used yet, as native interfaces aren't implemented
-        #[expect(dead_code)]
-        buffer_ptr: u32,
-        /// Size in bytes of the buffer containing the notification. The range
-        /// `buffer_ptr..buffer_ptr + buffer_len` is always within the bounds of the linear
-        /// memory, as the linear memory can only grow.
-        // TODO: not used yet, as native interfaces aren't implemented
-        #[expect(dead_code)]
-        buffer_len: u32,
-    },
-    /// The instance is suspended in a call to an imported function of type
-    /// [`ModuleImport::WaitForMessage`], and is waiting for a message to be delivered to it.
+    /// [`ModuleImport::WaitForMessage`], and a message is ready to be delivered to it, either
+    /// in [`Instance::oversized_delivery`] or in the queue of its [`Mailbox`].
     WaitingForMessage {
         /// Offset in the linear memory of the instance of the buffer where to write the
         /// message.
@@ -147,20 +137,51 @@ enum ReadyStatus {
     },
 }
 
-/// Entry in [`Instance::pending_delivery`].
+/// Messages waiting to be delivered to an instance, alongside with the instance itself if it is
+/// waiting for one of these messages.
+struct Mailbox<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
+    /// Messages waiting to be delivered, in order.
+    queue: crossbeam_queue::SegQueue<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+    /// The instance owning the mailbox if it is suspended in a call to an imported function of
+    /// type [`ModuleImport::WaitForMessage`] and [`Mailbox::queue`] was empty at the time of the
+    /// call. Its status is always [`ReadyStatus::WaitingForMessage`].
+    ///
+    /// In order to avoid missing a wake-up, the instance checks whether [`Mailbox::queue`] is
+    /// empty while holding the lock, and senders push to [`Mailbox::queue`] before locking.
+    parked: spin::Mutex<Option<ReadyInstance<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+}
+
+/// Entry in [`Mailbox::queue`].
 struct PendingDelivery<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
-    /// Instance that has sent the message. Suspended in a call to an imported function of type
-    /// [`ModuleImport::Request`], [`ModuleImport::Notification`], or [`ModuleImport::Respond`].
-    instance: Instance<TCodeAlloc, TStackAlloc, TMemAlloc>,
+    /// Where the message comes from.
+    source: DeliverySource<TCodeAlloc, TStackAlloc, TMemAlloc>,
     /// Kind of message.
     kind: DeliveryKind,
-    /// Offset in the linear memory of [`PendingDelivery::instance`] of the buffer containing
-    /// the message.
-    buffer_ptr: u32,
-    /// Size in bytes of the buffer containing the message. The range
-    /// `buffer_ptr..buffer_ptr + buffer_len` is always within the bounds of the linear memory
-    /// of [`PendingDelivery::instance`], as the linear memory can only grow.
-    buffer_len: u32,
+}
+
+/// See [`PendingDelivery::source`].
+enum DeliverySource<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
+    /// The message has been sent by an instance.
+    Instance {
+        /// Instance that has sent the message. Suspended in a call to an imported function of
+        /// type [`ModuleImport::Request`], [`ModuleImport::Notification`], or
+        /// [`ModuleImport::Respond`].
+        instance: Instance<TCodeAlloc, TStackAlloc, TMemAlloc>,
+        /// Offset in the linear memory of `instance` of the buffer containing the message.
+        buffer_ptr: u32,
+        /// Size in bytes of the buffer containing the message. The range
+        /// `buffer_ptr..buffer_ptr + buffer_len` is always within the bounds of the linear
+        /// memory of `instance`, as the linear memory can only grow.
+        buffer_len: u32,
+    },
+    /// The message has been passed to [`Executor::respond_native`].
+    Host {
+        /// Public key of the handler of the interface implemented natively the message has
+        /// been sent on.
+        sender_public_key: [u8; 32],
+        /// The message.
+        message: Vec<u8>,
+    },
 }
 
 /// See [`PendingDelivery::kind`].
@@ -193,18 +214,17 @@ struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Alloca
     imports: Arc<[ModuleImport]>,
     /// Public key of the instance.
     public_key: [u8; 32],
-    /// Delivery queue of the instance handling each interface used by the module, indexed by
+    /// Mailbox of the instance handling each interface used by the module, indexed by
     /// interface. Doesn't contain the interfaces implemented natively.
     interface_handlers: hashbrown::HashMap<
         [u8; 32],
-        Arc<crossbeam_queue::SegQueue<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+        Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
         fnv::FnvBuildHasher,
     >,
     /// Messages waiting to be delivered to this instance.
-    pending_delivery:
-        Arc<crossbeam_queue::SegQueue<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+    mailbox: Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
     /// Message that didn't fit in the buffer passed to `wait_for_message`. Delivered before
-    /// the ones in [`Instance::pending_delivery`], in order to preserve the ordering.
+    /// the ones in [`Instance::mailbox`], in order to preserve the ordering.
     oversized_delivery: Option<Box<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
     /// Requests delivered to this instance and not answered yet, indexed by public key of the
     /// sender and request identifier. The value is the number of such requests, as a sender
@@ -216,18 +236,18 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     Executor<TCodeAlloc, TStackAlloc, TMemAlloc>
 {
     /// Pops an instance from the queue of instances that are ready, and runs it until it parks
-    /// itself, returns from its `main` function, or fails. In the last two cases, the instance
-    /// is destroyed.
+    /// itself, sends a message on an interface implemented natively, returns from its `main`
+    /// function, or fails. In the last two cases, the instance is destroyed.
     ///
-    /// Does nothing if no instance is ready.
-    // TODO: pause if no instance is ready
-    pub fn run(&self) {
+    /// Returns [`RunOutcome::Idle`] if no instance is ready. Instances become ready again when
+    /// a message is delivered to them, which includes calls to [`Executor::respond_native`].
+    pub fn run(&self) -> RunOutcome {
         let Some(ReadyInstance {
             mut instance,
             status,
         }) = self.ready.pop()
         else {
-            return;
+            return RunOutcome::Idle;
         };
 
         let mut outcome = match status {
@@ -237,37 +257,46 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 buffer_ptr,
                 buffer_len,
             } => {
-                let Some(delivery) = instance
+                // An instance is only pushed with this status if a message is available, and
+                // nothing else than the instance itself pops from its mailbox.
+                let delivery = instance
                     .oversized_delivery
                     .take()
                     .map(|delivery| *delivery)
-                    .or_else(|| instance.pending_delivery.pop())
-                else {
-                    // TODO: spin loop
-                    self.ready.push(ReadyInstance {
-                        instance,
-                        status: ReadyStatus::WaitingForMessage {
-                            buffer_ptr,
-                            buffer_len,
-                        },
-                    });
-                    return;
+                    .or_else(|| instance.mailbox.queue.pop())
+                    .unwrap_or_else(|| unreachable!());
+
+                let (sender_public_key, message) = match &delivery.source {
+                    // The range is within the bounds of the memory of the sender, as it has
+                    // been checked when the sender sent the message and the memory can only
+                    // grow.
+                    DeliverySource::Instance {
+                        instance: sender,
+                        buffer_ptr,
+                        buffer_len,
+                    } => (
+                        &sender.public_key,
+                        usize::try_from(*buffer_ptr)
+                            .ok()
+                            .zip(usize::try_from(*buffer_len).ok())
+                            .and_then(|(ptr, len)| sender.vm.memory().get(ptr..)?.get(..len))
+                            .unwrap_or_else(|| unreachable!()),
+                    ),
+                    DeliverySource::Host {
+                        sender_public_key,
+                        message,
+                    } => (sender_public_key, &message[..]),
                 };
 
                 // The message is delivered as a CBOR sequence of the public key of the sender
                 // as a `bstr`, the kind of message as a `uint`, the identifier of the request
                 // as a `uint` or `nil` for notifications, and the message as a `bstr`.
-                // The range is within the bounds of the memory of the sender, as it has been
-                // checked when the sender sent the message and the memory can only grow.
-                let message = usize::try_from(delivery.buffer_ptr)
-                    .ok()
-                    .zip(usize::try_from(delivery.buffer_len).ok())
-                    .and_then(|(ptr, len)| delivery.instance.vm.memory().get(ptr..)?.get(..len))
-                    .unwrap_or_else(|| unreachable!());
+                // If the message doesn't fit in a `u32`, it doesn't fit in the buffer either,
+                // and the head of the `bstr` is irrelevant.
                 let mut prefix = arrayvec::ArrayVec::<u8, 45>::new();
                 push_cbor_head(&mut prefix, 2, 32);
                 prefix
-                    .try_extend_from_slice(&delivery.instance.public_key)
+                    .try_extend_from_slice(sender_public_key)
                     .unwrap_or_else(|_| unreachable!());
                 match delivery.kind {
                     DeliveryKind::Notification => {
@@ -283,7 +312,11 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         push_cbor_head(&mut prefix, 0, id);
                     }
                 }
-                push_cbor_head(&mut prefix, 2, delivery.buffer_len);
+                push_cbor_head(
+                    &mut prefix,
+                    2,
+                    u32::try_from(message.len()).unwrap_or(u32::MAX),
+                );
 
                 // If the encoded message doesn't fit in a `u32`, it doesn't fit in the buffer
                 // either, and returning `u32::MAX` conveys that.
@@ -308,14 +341,19 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     if let DeliveryKind::Request { id } = delivery.kind {
                         instance
                             .pending_responses
-                            .entry((delivery.instance.public_key, id))
+                            .entry((*sender_public_key, id))
                             .and_modify(|count| *count = count.saturating_add(1))
                             .or_insert(NonZero::<u64>::MIN);
                     }
-                    self.ready.push(ReadyInstance {
-                        instance: delivery.instance,
-                        status: ReadyStatus::MessageDelivered,
-                    });
+                    if let DeliverySource::Instance {
+                        instance: sender, ..
+                    } = delivery.source
+                    {
+                        self.ready.push(ReadyInstance {
+                            instance: sender,
+                            status: ReadyStatus::MessageDelivered,
+                        });
+                    }
                 } else {
                     instance.oversized_delivery = Some(Box::new(delivery));
                 }
@@ -324,16 +362,13 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     .vm
                     .resume(Some(low_level_vm::Value::I32(total_len_u32.cast_signed())))
             }
-            // TODO: native interfaces aren't implemented, the instance is currently destroyed
-            ReadyStatus::SendingNativeInterfaceRequest { .. }
-            | ReadyStatus::SendingNativeInterfaceNotification { .. } => return,
         };
 
         loop {
             match outcome {
                 // TODO: report the error somehow
-                Err(_) => return,
-                Ok(low_level_vm::RunOutcome::Return(_)) => return,
+                Err(_) => return RunOutcome::Ran,
+                Ok(low_level_vm::RunOutcome::Return(_)) => return RunOutcome::Ran,
                 Ok(low_level_vm::RunOutcome::ImportCall { import, args }) => {
                     // The low-level VM only reports imports that exist in the module, and
                     // `instance.imports` contains all the imports of the module.
@@ -344,56 +379,62 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         .unwrap_or_else(|| unreachable!());
                     // The parameters of all the imports are only `i32`s and end with a pointer
                     // and a length, which has been checked when building the module.
-                    let [ref extra_args @ .., low_level_vm::Value::I32(buffer_ptr), low_level_vm::Value::I32(buffer_len)] =
-                        args[..]
+                    let [
+                        ref extra_args @ ..,
+                        low_level_vm::Value::I32(buffer_ptr),
+                        low_level_vm::Value::I32(buffer_len),
+                    ] = args[..]
                     else {
                         unreachable!()
                     };
                     let buffer_ptr = buffer_ptr.cast_unsigned();
                     let buffer_len = buffer_len.cast_unsigned();
                     // TODO: report the error somehow
-                    if usize::try_from(buffer_ptr)
+                    let Some(buffer) = usize::try_from(buffer_ptr)
                         .ok()
                         .zip(usize::try_from(buffer_len).ok())
                         .and_then(|(ptr, len)| instance.vm.memory().get(ptr..)?.get(..len))
-                        .is_none()
-                    {
-                        return;
-                    }
+                    else {
+                        return RunOutcome::Ran;
+                    };
                     match import {
                         ModuleImport::Request { interface }
-                            if self.native_interfaces.contains(&interface) =>
+                            if self.native_interfaces.contains_key(&interface) =>
                         {
                             let [low_level_vm::Value::I32(id)] = *extra_args else {
                                 unreachable!()
                             };
+                            let outcome = RunOutcome::NativeRequest {
+                                interface,
+                                sender: instance.public_key,
+                                id: id.cast_unsigned(),
+                                message: buffer.to_vec(),
+                            };
                             self.ready.push(ReadyInstance {
                                 instance,
-                                status: ReadyStatus::SendingNativeInterfaceRequest {
-                                    interface,
-                                    id: id.cast_unsigned(),
-                                    buffer_ptr,
-                                    buffer_len,
-                                },
+                                status: ReadyStatus::MessageDelivered,
                             });
+                            return outcome;
                         }
                         ModuleImport::Notification { interface }
-                            if self.native_interfaces.contains(&interface) =>
+                            if self.native_interfaces.contains_key(&interface) =>
                         {
+                            let outcome = RunOutcome::NativeNotification {
+                                interface,
+                                sender: instance.public_key,
+                                message: buffer.to_vec(),
+                            };
                             self.ready.push(ReadyInstance {
                                 instance,
-                                status: ReadyStatus::SendingNativeInterfaceNotification {
-                                    interface,
-                                    buffer_ptr,
-                                    buffer_len,
-                                },
+                                status: ReadyStatus::MessageDelivered,
                             });
+                            return outcome;
                         }
                         ModuleImport::Request { interface }
                         | ModuleImport::Notification { interface } => {
                             // `InstanceBuilder::build` makes sure that all the interfaces used
                             // by the module are either implemented natively or have a handler.
-                            let queue = Arc::clone(
+                            let mailbox = Arc::clone(
                                 instance
                                     .interface_handlers
                                     .get(&interface)
@@ -406,16 +447,23 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                                 [] => DeliveryKind::Notification,
                                 _ => unreachable!(),
                             };
-                            queue.push(PendingDelivery {
-                                instance,
-                                kind,
-                                buffer_ptr,
-                                buffer_len,
-                            });
+                            self.deliver(
+                                &mailbox,
+                                PendingDelivery {
+                                    source: DeliverySource::Instance {
+                                        instance,
+                                        buffer_ptr,
+                                        buffer_len,
+                                    },
+                                    kind,
+                                },
+                            );
                         }
                         ModuleImport::Respond => {
-                            let [low_level_vm::Value::I32(requester_ptr), low_level_vm::Value::I32(id)] =
-                                *extra_args
+                            let [
+                                low_level_vm::Value::I32(requester_ptr),
+                                low_level_vm::Value::I32(id),
+                            ] = *extra_args
                             else {
                                 unreachable!()
                             };
@@ -425,7 +473,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                                 .and_then(|ptr| instance.vm.memory().get(ptr..)?.get(..32))
                             else {
                                 // Sending program died. Silently discard the response.
-                                return;
+                                return RunOutcome::Ran;
                             };
                             let requester =
                                 <[u8; 32]>::try_from(requester).unwrap_or_else(|_| unreachable!());
@@ -436,7 +484,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                             else {
                                 // Program answered a non-existing request. Crashing it would be
                                 // excessive, so we just silently discard the response.
-                                return;
+                                return RunOutcome::Ran;
                             };
                             match NonZero::new(count.get() - 1) {
                                 Some(new_count) => *count = new_count,
@@ -445,17 +493,22 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                                 }
                             }
 
-                            let queue = self.delivery_queues.lock().get(&requester).map(Arc::clone);
-                            match queue {
-                                Some(queue) => queue.push(PendingDelivery {
-                                    instance,
-                                    kind: DeliveryKind::Response { id },
-                                    buffer_ptr,
-                                    buffer_len,
-                                }),
-                                // The requester is always registered at the moment, but this
-                                // might change in the future. Discard the response.
-                                // TODO: ?!
+                            let mailbox = self.mailboxes.lock().get(&requester).map(Arc::clone);
+                            match mailbox {
+                                Some(mailbox) => self.deliver(
+                                    &mailbox,
+                                    PendingDelivery {
+                                        source: DeliverySource::Instance {
+                                            instance,
+                                            buffer_ptr,
+                                            buffer_len,
+                                        },
+                                        kind: DeliveryKind::Response { id },
+                                    },
+                                ),
+                                // The requester is either an instance, which is always
+                                // registered at the moment, or the host, which never sends
+                                // requests at the moment. Discard the response.
                                 None => self.ready.push(ReadyInstance {
                                     instance,
                                     status: ReadyStatus::MessageDelivered,
@@ -463,16 +516,20 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                             }
                         }
                         ModuleImport::WaitForMessage => {
-                            self.ready.push(ReadyInstance {
-                                instance,
-                                status: ReadyStatus::WaitingForMessage {
-                                    buffer_ptr,
-                                    buffer_len,
-                                },
-                            });
+                            let mailbox = Arc::clone(&instance.mailbox);
+                            let mut parked = mailbox.parked.lock();
+                            let status = ReadyStatus::WaitingForMessage {
+                                buffer_ptr,
+                                buffer_len,
+                            };
+                            if instance.oversized_delivery.is_none() && mailbox.queue.is_empty() {
+                                *parked = Some(ReadyInstance { instance, status });
+                            } else {
+                                self.ready.push(ReadyInstance { instance, status });
+                            }
                         }
                     }
-                    return;
+                    return RunOutcome::Ran;
                 }
                 Ok(low_level_vm::RunOutcome::MemoryGrow { delta }) => {
                     let result = match instance.vm.grow_memory(delta) {
@@ -487,6 +544,91 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             }
         }
     }
+
+    /// Delivers a response to a request that the instance whose public key is `requester` has
+    /// sent with the identifier `id` on `interface`, which is implemented natively. See
+    /// [`RunOutcome::NativeRequest`]. The sender of the response is reported as being the
+    /// public key passed to [`ExecutorBuilder::register_native_interface`] for this interface.
+    ///
+    /// Does nothing if no instance with this public key exists. The executor doesn't check
+    /// whether such a request has been sent and not answered yet.
+    ///
+    /// # Panic
+    ///
+    /// Panics if `interface` isn't implemented natively.
+    pub fn respond_native(
+        &self,
+        interface: &[u8; 32],
+        requester: &[u8; 32],
+        id: u32,
+        response: Vec<u8>,
+    ) {
+        let Some(sender_public_key) = self.native_interfaces.get(interface).copied() else {
+            panic!()
+        };
+        let Some(mailbox) = self.mailboxes.lock().get(requester).map(Arc::clone) else {
+            return;
+        };
+        self.deliver(
+            &mailbox,
+            PendingDelivery {
+                source: DeliverySource::Host {
+                    sender_public_key,
+                    message: response,
+                },
+                kind: DeliveryKind::Response { id },
+            },
+        );
+    }
+
+    /// Pushes a message to the queue of the given mailbox, and marks the instance owning this
+    /// mailbox as ready if it is waiting for a message.
+    fn deliver(
+        &self,
+        mailbox: &Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>,
+        delivery: PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>,
+    ) {
+        // The message must be pushed before locking. See `Mailbox::parked`.
+        mailbox.queue.push(delivery);
+        let parked = mailbox.parked.lock().take();
+        if let Some(parked) = parked {
+            self.ready.push(parked);
+        }
+    }
+}
+
+/// Outcome of [`Executor::run`].
+#[derive(Debug)]
+pub enum RunOutcome {
+    /// No instance was ready.
+    Idle,
+    /// An instance has run, and has parked itself, returned from its `main` function, or
+    /// failed.
+    Ran,
+    /// An instance has sent a request on an interface implemented natively. The host is
+    /// expected to call [`Executor::respond_native`] later. The instance continues its
+    /// execution in the meanwhile.
+    NativeRequest {
+        /// Interface the request has been sent on.
+        interface: [u8; 32],
+        /// Public key of the instance that has sent the request.
+        sender: [u8; 32],
+        /// Identifier of the request chosen by the sender. Must be passed back to
+        /// [`Executor::respond_native`].
+        id: u32,
+        /// The request.
+        message: Vec<u8>,
+    },
+    /// An instance has sent a notification on an interface implemented natively. The instance
+    /// continues its execution in the meanwhile.
+    NativeNotification {
+        /// Interface the notification has been sent on.
+        interface: [u8; 32],
+        /// Public key of the instance that has sent the notification.
+        sender: [u8; 32],
+        /// The notification.
+        message: Vec<u8>,
+    },
 }
 
 /// Prototype for a [`Module`].
@@ -776,7 +918,8 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// [`ExecutorBuilder::register_native_interface`]), or if an interface used by the module
     /// is neither implemented natively nor registered, or if the handler of an interface hasn't
     /// been instantiated in the executor, or if an instance with the same public key has
-    /// already been instantiated in the executor. Also returns an error if allocating the
+    /// already been instantiated in the executor or is the public key of the handler of an
+    /// interface implemented natively. Also returns an error if allocating the
     /// linear memory of the instance fails, or if a data segment of the module doesn't fit in
     /// its linear memory.
     pub fn build(
@@ -785,8 +928,13 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     ) -> Result<(), InstanceBuilderError> {
         // The lock is held until the end of the function, so that no other instance with the
         // same public key can be registered in the meantime.
-        let mut delivery_queues = executor.delivery_queues.lock();
-        if delivery_queues.contains_key(&self.public_key) {
+        let mut mailboxes = executor.mailboxes.lock();
+        if mailboxes.contains_key(&self.public_key)
+            || executor
+                .native_interfaces
+                .values()
+                .any(|key| *key == self.public_key)
+        {
             return Err(InstanceBuilderError::DuplicatePublicKey);
         }
 
@@ -795,17 +943,17 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             fnv::FnvBuildHasher::default(),
         );
         for (interface, handler_public_key) in self.interface_handlers {
-            if executor.native_interfaces.contains(&interface) {
+            if executor.native_interfaces.contains_key(&interface) {
                 return Err(InstanceBuilderError::NativeInterfaceHandler { interface });
             }
-            let Some(queue) = delivery_queues.get(&handler_public_key) else {
+            let Some(mailbox) = mailboxes.get(&handler_public_key) else {
                 return Err(InstanceBuilderError::UnknownInterfaceHandler {
                     interface,
                     handler_public_key,
                 });
             };
             if interface_handlers
-                .insert(interface, Arc::clone(queue))
+                .insert(interface, Arc::clone(mailbox))
                 .is_some()
             {
                 return Err(InstanceBuilderError::DuplicateInterfaceHandler { interface });
@@ -818,7 +966,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             else {
                 continue;
             };
-            if !executor.native_interfaces.contains(interface)
+            if !executor.native_interfaces.contains_key(interface)
                 && !interface_handlers.contains_key(interface)
             {
                 return Err(InstanceBuilderError::MissingInterfaceHandler {
@@ -834,8 +982,11 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         )
         .map_err(InstanceBuilderError::Vm)?;
 
-        let pending_delivery = Arc::new(crossbeam_queue::SegQueue::new());
-        delivery_queues.insert(self.public_key, Arc::clone(&pending_delivery));
+        let mailbox = Arc::new(Mailbox {
+            queue: crossbeam_queue::SegQueue::new(),
+            parked: spin::Mutex::new(None),
+        });
+        mailboxes.insert(self.public_key, Arc::clone(&mailbox));
 
         executor.ready.push(ReadyInstance {
             instance: Instance {
@@ -843,7 +994,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 imports: self.module.imports,
                 public_key: self.public_key,
                 interface_handlers,
-                pending_delivery,
+                mailbox,
                 oversized_delivery: None,
                 pending_responses: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
             },
@@ -883,7 +1034,8 @@ pub enum InstanceBuilderError {
         /// Public key of the handler that hasn't been instantiated.
         handler_public_key: [u8; 32],
     },
-    /// An instance with the same public key has already been instantiated in the executor.
+    /// An instance with the same public key has already been instantiated in the executor, or
+    /// the public key is the one of the handler of an interface implemented natively.
     DuplicatePublicKey,
     /// Failed to instantiate the module.
     // TODO: don't expose low_level_vm::Error
