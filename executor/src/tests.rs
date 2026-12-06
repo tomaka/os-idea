@@ -3,7 +3,10 @@
 use alloc::{collections::VecDeque, vec::Vec};
 
 use crate::test_alloc_mmap::Mmap;
-use crate::{ExecutorBuilder, InstanceBuilder, ModuleBuilder, RunOutcome};
+use crate::{
+    ExecutorBuilder, InstanceBuilder, InstanceBuilderError, ModuleBuilder,
+    RegisterNativeInterfaceError, RunOutcome,
+};
 
 /// Instances send requests on an interface implemented natively, and the host answers them in a
 /// random order, at random moments, with responses of random sizes. Each instance reports every
@@ -47,11 +50,32 @@ fn native_interfaces_random() {
     let mut rng_state = 0x2545_f491_4f6c_dd1du64;
 
     for _ in 0..20 {
-        let host_public_key = [0xaa; 32];
-        let mut builder = ExecutorBuilder::new(host_public_key);
-        builder.register_native_interface([1; 32]);
-        builder.register_native_interface([2; 32]);
+        let mut builder = ExecutorBuilder::new();
+        assert_eq!(
+            builder.register_native_interface([1; 32], [0xaa; 32]),
+            Ok(())
+        );
+        assert_eq!(
+            builder.register_native_interface([2; 32], [0xbb; 32]),
+            Ok(())
+        );
+        assert_eq!(
+            builder.register_native_interface([1; 32], [0xcc; 32]),
+            Err(RegisterNativeInterfaceError::AlreadyRegistered)
+        );
+        // The same handler can implement multiple interfaces.
+        assert_eq!(
+            builder.register_native_interface([3; 32], [0xaa; 32]),
+            Ok(())
+        );
         let executor = builder.build();
+
+        // The public keys of the handlers of native interfaces can't be used by instances.
+        assert!(matches!(
+            InstanceBuilder::new(&module, [0xbb; 32], Mmap::read_write(), Mmap::read_write())
+                .build(&executor),
+            Err(InstanceBuilderError::DuplicatePublicKey)
+        ));
 
         let num_instances = 1 + usize::try_from(rng_state % 16).unwrap_or_else(|_| unreachable!());
         for index in 0..num_instances {
@@ -135,7 +159,7 @@ fn native_interfaces_random() {
                     // (response), the identifier of the request, and the response.
                     let mut expected = Vec::new();
                     expected.extend_from_slice(&[0x58, 0x20]);
-                    expected.extend_from_slice(&host_public_key);
+                    expected.extend_from_slice(&[0xaa; 32]);
                     expected.push(0x02);
                     expected.push(u8::try_from(id).unwrap_or_else(|_| unreachable!()));
                     if let Ok(len @ 0..24) = u8::try_from(response_len) {
@@ -155,7 +179,7 @@ fn native_interfaces_random() {
                         .or_default()
                         .push_back(expected);
 
-                    executor.respond_native(&requester, id, response);
+                    executor.respond_native(&[1; 32], &requester, id, response);
                 }
             }
         }

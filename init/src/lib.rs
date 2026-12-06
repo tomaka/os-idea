@@ -138,9 +138,14 @@ pub fn run(config: Config) -> ! {
 
     println!("Hello world");
 
-    let mut executor_builder =
-        executor::ExecutorBuilder::new(x25519_dalek::PublicKey::from(&secret_key).to_bytes());
-    executor_builder.register_native_interface(timer_interface::timer::HASH);
+    // `init` itself is the handler of the interfaces implemented natively.
+    let mut executor_builder = executor::ExecutorBuilder::new();
+    if let Err(err) = executor_builder.register_native_interface(
+        timer_interface::timer::HASH,
+        x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+    ) {
+        println!("Failed to register the timer interface: {err}");
+    }
     let executor = executor_builder.build();
 
     // Instantiate each available program.
@@ -217,7 +222,7 @@ pub fn run(config: Config) -> ! {
             let mut response = Vec::new();
             timer_interface::timer::WakeUpInResponse {}
                 .encode_into(|bytes| response.extend_from_slice(bytes));
-            executor.respond_native(&requester, id, response);
+            executor.respond_native(&timer_interface::timer::HASH, &requester, id, response);
         }
 
         match executor.run() {
