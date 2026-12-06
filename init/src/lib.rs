@@ -19,6 +19,11 @@ struct PollFd {
     revents: i16,
 }
 
+// TODO: the `test` interface is temporary, and should eventually be removed
+mod test_interface {
+    interface_bindings::interface_bindings_definitions_only!("../interfaces/test.cddl");
+}
+
 /// Configuration passed to [`run`].
 pub struct Config {
     /// Secret key of the program.
@@ -139,14 +144,23 @@ pub fn run(config: Config) -> ! {
     println!("Hello world");
 
     // `init` itself is the handler of the interfaces implemented natively.
-    let mut executor_builder = executor::ExecutorBuilder::new();
-    if let Err(err) = executor_builder.register_native_interface(
-        timer_interface::timer::HASH,
-        x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
-    ) {
-        println!("Failed to register the timer interface: {err}");
-    }
-    let executor = executor_builder.build();
+    let executor = {
+        let mut executor_builder = executor::ExecutorBuilder::new();
+        executor_builder
+            .register_native_interface(
+                timer_interface::timer::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
+        // TODO: the `test` interface is temporary, and should eventually be removed
+        executor_builder
+            .register_native_interface(
+                test_interface::test::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
+        executor_builder.build()
+    };
 
     // Instantiate each available program.
     for program in &available_programs {
@@ -198,9 +212,8 @@ pub fn run(config: Config) -> ! {
             alloc_mmap::Mmap::read_write(),
             alloc_mmap::Mmap::read_write(),
         );
-        match instance.build(&executor) {
-            Ok(()) => {}
-            Err(err) => println!("Program {path}: failed to instantiate: {err}"),
+        if let Err(err) = instance.build(&executor) {
+            println!("Program {path}: failed to instantiate: {err}");
         }
     }
 
@@ -289,6 +302,37 @@ pub fn run(config: Config) -> ! {
                     // TODO: kill the sender?
                     Err(err) => println!("Invalid timer request: {err:?}"),
                 }
+            }
+            // TODO: the `test` interface is temporary, and should eventually be removed
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
+            } if interface == test_interface::test::HASH => {
+                match test_interface::test::HelloRequest::decode(&message) {
+                    Ok(test_interface::test::HelloRequest(text)) => println!("{text}"),
+                    // TODO: kill the sender?
+                    Err(err) => println!("Invalid test request: {err:?}"),
+                }
+                let mut response = Vec::new();
+                test_interface::test::HelloResponse {}
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                executor.respond_native(&test_interface::test::HASH, &sender, id, response);
+            }
+            // The `test` interface doesn't have any notification.
+            // TODO: kill the sender?
+            executor::RunOutcome::NativeNotification { interface, .. }
+                if interface == test_interface::test::HASH =>
+            {
+                println!("Invalid notification on the test interface");
+            }
+            // The `timer` interface doesn't have any notification.
+            // TODO: kill the sender?
+            executor::RunOutcome::NativeNotification { interface, .. }
+                if interface == timer_interface::timer::HASH =>
+            {
+                println!("Invalid notification on the timer interface");
             }
             // Can't happen, as only the interfaces above are registered as native.
             executor::RunOutcome::NativeRequest { .. }
