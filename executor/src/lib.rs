@@ -58,12 +58,11 @@ impl ExecutorBuilder {
     /// instances of the executor.
     ///
     /// `handler_public_key` is the public key of the handler of the interface, reported to
-    /// instances as the sender of the responses passed to [`Executor::respond_native`]. Each
-    /// handler, and thus each interface implemented natively, has its own public key, which
-    /// can't be used by any instance either.
+    /// instances as the sender of the responses passed to [`Executor::respond_native`]. A
+    /// handler can implement multiple interfaces, in which case they are registered with the
+    /// same public key. The public key of a handler can't be used by any instance.
     ///
-    /// Returns an error, and does nothing, if the interface is already registered, or if
-    /// another interface implemented natively has the same public key.
+    /// Returns an error, and does nothing, if the interface is already registered.
     pub fn register_native_interface(
         &mut self,
         interface: [u8; 32],
@@ -71,13 +70,6 @@ impl ExecutorBuilder {
     ) -> Result<(), RegisterNativeInterfaceError> {
         if self.native_interfaces.contains_key(&interface) {
             return Err(RegisterNativeInterfaceError::AlreadyRegistered);
-        }
-        if self
-            .native_interfaces
-            .values()
-            .any(|key| *key == handler_public_key)
-        {
-            return Err(RegisterNativeInterfaceError::DuplicatePublicKey);
         }
         self.native_interfaces.insert(interface, handler_public_key);
         Ok(())
@@ -103,8 +95,6 @@ impl ExecutorBuilder {
 pub enum RegisterNativeInterfaceError {
     /// The interface is already registered.
     AlreadyRegistered,
-    /// Another interface implemented natively has the same public key.
-    DuplicatePublicKey,
 }
 
 impl fmt::Display for RegisterNativeInterfaceError {
@@ -113,10 +103,6 @@ impl fmt::Display for RegisterNativeInterfaceError {
             RegisterNativeInterfaceError::AlreadyRegistered => {
                 write!(f, "interface already implemented natively")
             }
-            RegisterNativeInterfaceError::DuplicatePublicKey => write!(
-                f,
-                "another interface implemented natively has the same public key"
-            ),
         }
     }
 }

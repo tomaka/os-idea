@@ -63,9 +63,10 @@ fn native_interfaces_random() {
             builder.register_native_interface([1; 32], [0xcc; 32]),
             Err(RegisterNativeInterfaceError::AlreadyRegistered)
         );
+        // The same handler can implement multiple interfaces.
         assert_eq!(
             builder.register_native_interface([3; 32], [0xaa; 32]),
-            Err(RegisterNativeInterfaceError::DuplicatePublicKey)
+            Ok(())
         );
         let executor = builder.build();
 
