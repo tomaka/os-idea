@@ -15,8 +15,15 @@ use std::path::{Path, PathBuf};
 /// paths relative to `modules_directory` listed in `modules.dep`. Before loading any module, the
 /// kernel is configured to look for firmware files in `firmware_directory`.
 ///
-/// Requires `/sys` and `/proc` to be mounted. Errors are printed and otherwise ignored, as a
-/// missing GPU driver shouldn't prevent the rest of the system from working.
+/// Requires `/sys` and `/proc` to be mounted. Display controllers that no kernel module supports
+/// are ignored.
+///
+/// # Panic
+///
+/// Panics if configuring the kernel, reading the list of PCI devices or the module files, or
+/// loading a module fails, if a module listed in `modules.alias` is missing from `modules.dep`,
+/// or if a display controller doesn't get a render node within 5 seconds after its modules have
+/// been loaded.
 pub fn load_gpu_modules(modules_directory: &Path, firmware_directory: &Path) {
     // From now on, the kernel looks for firmware files in this directory, including for the
     // firmware that drivers load in the background after they have probed.
@@ -24,37 +31,34 @@ pub fn load_gpu_modules(modules_directory: &Path, firmware_directory: &Path) {
         "/sys/module/firmware_class/parameters/path",
         firmware_directory.as_os_str().as_encoded_bytes(),
     ) {
-        println!("Failed to set the firmware path: {err}");
+        panic!("Failed to set the firmware path: {err}");
     }
 
     // Each line is of the form `alias <pattern> <module name>`.
     let modules_alias = std::fs::read_to_string(modules_directory.join("modules.alias"))
-        .unwrap_or_else(|err| {
-            println!("Failed to read modules.alias: {err}");
-            String::new()
-        });
+        .unwrap_or_else(|err| panic!("Failed to read modules.alias: {err}"));
     // Each line is of the form `<module path>: <dependency path> <dependency path> ...`, where
     // the dependencies are all the modules that the module depends on, directly or indirectly,
     // in an order such that loading them in reverse order works.
     let modules_dep = std::fs::read_to_string(modules_directory.join("modules.dep"))
-        .unwrap_or_else(|err| {
-            println!("Failed to read modules.dep: {err}");
-            String::new()
-        });
+        .unwrap_or_else(|err| panic!("Failed to read modules.dep: {err}"));
 
     // Display controllers found on the PCI bus, with their `modalias`, for example
     // `pci:v00001002d000073BFsv00001458sd00002318bc03sc00i00`. Their `class` file contains for
     // example `0x030000`, where `0x03` designates display controllers.
     let display_controllers = std::fs::read_dir("/sys/bus/pci/devices")
-        .into_iter()
-        .flatten()
+        .unwrap_or_else(|err| panic!("Failed to list the PCI devices: {err}"))
         .filter_map(|entry| {
-            let path = entry.ok()?.path();
-            let class = std::fs::read_to_string(path.join("class")).ok()?;
+            let path = entry
+                .unwrap_or_else(|err| panic!("Failed to list the PCI devices: {err}"))
+                .path();
+            let class = std::fs::read_to_string(path.join("class"))
+                .unwrap_or_else(|err| panic!("Failed to read {}/class: {err}", path.display()));
             if !class.trim().starts_with("0x03") {
                 return None;
             }
-            let modalias = std::fs::read_to_string(path.join("modalias")).ok()?;
+            let modalias = std::fs::read_to_string(path.join("modalias"))
+                .unwrap_or_else(|err| panic!("Failed to read {}/modalias: {err}", path.display()));
             Some((path, String::from(modalias.trim())))
         })
         .collect::<Vec<(PathBuf, String)>>();
@@ -133,8 +137,7 @@ pub fn load_gpu_modules(modules_directory: &Path, firmware_directory: &Path) {
                 }
                 Some((module_path, dependencies))
             }) else {
-                println!("Kernel module {module_name} not found in modules.dep");
-                continue;
+                panic!("Kernel module {module_name} not found in modules.dep");
             };
 
             for path in dependencies
@@ -146,13 +149,8 @@ pub fn load_gpu_modules(modules_directory: &Path, firmware_directory: &Path) {
                     continue;
                 }
 
-                let file = match std::fs::File::open(modules_directory.join(path)) {
-                    Ok(file) => file,
-                    Err(err) => {
-                        println!("Failed to open kernel module {path}: {err}");
-                        continue;
-                    }
-                };
+                let file = std::fs::File::open(modules_directory.join(path))
+                    .unwrap_or_else(|err| panic!("Failed to open kernel module {path}: {err}"));
 
                 // SAFETY: the file descriptor is valid for the duration of the call, the
                 // parameters are a valid NUL-terminated string, and loading a module doesn't
@@ -166,7 +164,7 @@ pub fn load_gpu_modules(modules_directory: &Path, firmware_directory: &Path) {
                     )
                 } {
                     Ok(_) | Err(syscalls::Errno::EEXIST) => {}
-                    Err(err) => println!("Failed to load kernel module {path}: {err}"),
+                    Err(err) => panic!("Failed to load kernel module {path}: {err}"),
                 }
             }
         }
@@ -188,11 +186,10 @@ pub fn load_gpu_modules(modules_directory: &Path, firmware_directory: &Path) {
                 break;
             }
             if start.elapsed() > core::time::Duration::from_secs(5) {
-                println!(
+                panic!(
                     "Timeout while waiting for a render node for {}",
                     device_path.display()
                 );
-                break;
             }
             std::thread::sleep(core::time::Duration::from_millis(50));
         }
@@ -201,6 +198,6 @@ pub fn load_gpu_modules(modules_directory: &Path, firmware_directory: &Path) {
     // Nothing can load kernel code from now on until the next reboot, which removes the attack
     // surface that loadable modules introduce.
     if let Err(err) = std::fs::write("/proc/sys/kernel/modules_disabled", "1") {
-        println!("Failed to disable kernel module loading: {err}");
+        panic!("Failed to disable kernel module loading: {err}");
     }
 }
