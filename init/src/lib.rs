@@ -334,6 +334,11 @@ pub fn run(config: Config) -> ! {
             {
                 println!("Invalid notification on the timer interface");
             }
+            // Neither the `test` nor the `timer` interface needs to track its users. The timers
+            // of a terminated user are left in place, as the executor discards responses sent
+            // to instances that no longer exist.
+            executor::RunOutcome::NativeUserConnected { .. }
+            | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.
             executor::RunOutcome::NativeRequest { .. }
             | executor::RunOutcome::NativeNotification { .. } => unreachable!(),
