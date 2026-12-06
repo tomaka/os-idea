@@ -11,5 +11,6 @@ wasmparser = { version = "0.263.0", default-features = false, features = ["featu
 [dev-dependencies]
 arbitrary = "1.4.2"
 wasm-smith = { version = "0.263.0", default-features = false, features = ["wasmparser"] }
+wasmi = "2.0.5"
 wasmprinter = "0.263.0"
 wat-to-wasm = { path = "../wat-to-wasm" }

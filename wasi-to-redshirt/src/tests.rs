@@ -58,7 +58,7 @@ fn rewrite_fuzz() {
         };
         let input = input_module.to_bytes();
 
-        let output = super::rewrite(&input).unwrap_or_else(|err| panic!("{err}"));
+        let output = super::rewrite(&input, &[], &[]).unwrap_or_else(|err| panic!("{err}"));
         wasmparser::Validator::new()
             .validate_all(&output)
             .unwrap_or_else(|err| panic!("{err}"));
@@ -154,7 +154,7 @@ fn rewrite_example() {
         )"#
     );
 
-    let output = super::rewrite(&input).unwrap_or_else(|err| panic!("{err}"));
+    let output = super::rewrite(&input, &[], &[]).unwrap_or_else(|err| panic!("{err}"));
     let printed = wasmprinter::print_bytes(&output).unwrap_or_else(|err| panic!("{err}"));
 
     assert_eq!(
@@ -185,7 +185,7 @@ fn rewrite_example() {
     unreachable
   )
   (func (;3;) (type 2) (result i32)
-    unreachable
+    i32.const 0
   )
 )
 "#
@@ -194,7 +194,276 @@ fn rewrite_example() {
     // Components aren't supported.
     let component = wat_to_wasm::wat_to_wasm!("(component)");
     assert!(matches!(
-        super::rewrite(&component),
+        super::rewrite(&component, &[], &[]),
         Err(super::Error::Component)
     ));
+}
+
+#[test]
+fn execute_fuzz() {
+    // Exports the WASI functions that are implemented without any Redshirt interface, so that
+    // the test can call them after the rewriting.
+    let input = wat_to_wasm::wat_to_wasm!(
+        r#"(module
+            (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
+            (import "wasi_unstable" "environ_sizes_get" (func $environ_sizes_get (param i32 i32) (result i32)))
+            (import "wasi_unstable" "environ_get" (func $environ_get (param i32 i32) (result i32)))
+            (import "wasi_unstable" "sched_yield" (func $sched_yield (result i32)))
+            (import "wasi_snapshot_preview1" "clock_res_get" (func $clock_res_get (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+            (import "wasi:clocks/monotonic-clock@0.2.0" "resolution" (func $monotonic_resolution (result i64)))
+            (import "wasi:clocks/wall-clock@0.2.0" "resolution" (func $wall_resolution (param i32)))
+            (import "wasi:cli/environment@0.2.0" "get-arguments" (func $get_arguments (param i32)))
+            (import "wasi:cli/environment@0.2.0" "get-environment" (func $get_environment (param i32)))
+            (import "wasi:cli/environment@0.2.0" "initial-cwd" (func $initial_cwd (param i32)))
+            (import "wasi:cli/terminal-stderr@0.2.0" "get-terminal-stderr" (func $get_terminal_stderr (param i32)))
+            (import "wasi:cli/exit@0.2.0" "exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            ;; Bump allocator starting at 32768.
+            (global $heap (mut i32) (i32.const 32768))
+            (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (local i32)
+                (local.set 4 (i32.and
+                    (i32.add (global.get $heap) (i32.sub (local.get 2) (i32.const 1)))
+                    (i32.sub (i32.const 0) (local.get 2))))
+                (global.set $heap (i32.add (local.get 4) (local.get 3)))
+                (local.get 4))
+            (export "args_sizes_get" (func $args_sizes_get))
+            (export "args_get" (func $args_get))
+            (export "environ_sizes_get" (func $environ_sizes_get))
+            (export "environ_get" (func $environ_get))
+            (export "sched_yield" (func $sched_yield))
+            (export "clock_res_get" (func $clock_res_get))
+            (export "proc_exit" (func $proc_exit))
+            (export "monotonic_resolution" (func $monotonic_resolution))
+            (export "wall_resolution" (func $wall_resolution))
+            (export "get_arguments" (func $get_arguments))
+            (export "get_environment" (func $get_environment))
+            (export "initial_cwd" (func $initial_cwd))
+            (export "get_terminal_stderr" (func $get_terminal_stderr))
+            (export "exit" (func $exit))
+        )"#
+    );
+
+    // Invalid arguments or environment variables are rejected.
+    for (args, env) in [
+        (&["a\0b"][..], &[][..]),
+        (&[][..], &[("a=b", "c")][..]),
+        (&[][..], &[("a\0", "c")][..]),
+        (&[][..], &[("a", "c\0")][..]),
+    ] {
+        assert!(matches!(
+            super::rewrite(&input, args, env),
+            Err(super::Error::InvalidArgsOrEnv)
+        ));
+    }
+
+    let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..200 {
+        // Generate random arguments and environment variables made of characters of various
+        // UTF-8 lengths, in order to test all the ways strings are written in memory.
+        let mut random_strings = (0..32)
+            .map(|_| {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                let len = usize::try_from(rng_state % 20).unwrap_or_else(|_| panic!());
+                (0..len)
+                    .map(|index| {
+                        ['a', '=', 'é', '€', '🦀', ' '][usize::try_from(
+                            (rng_state >> (index * 3)) % 6,
+                        )
+                        .unwrap_or_else(|_| panic!())]
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let num_args = usize::try_from(rng_state % 8).unwrap_or_else(|_| panic!());
+        let num_env = usize::try_from((rng_state >> 8) % 8).unwrap_or_else(|_| panic!());
+        for string in &mut random_strings[num_args..num_args + num_env] {
+            *string = string.replace('=', "");
+        }
+        let args = random_strings[..num_args]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let env = random_strings[num_args..num_args + num_env]
+            .iter()
+            .zip(&random_strings[16..16 + num_env])
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+
+        let output = super::rewrite(&input, &args, &env).unwrap_or_else(|err| panic!("{err}"));
+
+        let engine = wasmi::Engine::default();
+        let module = wasmi::Module::new(&engine, &output).unwrap_or_else(|err| panic!("{err}"));
+        let mut store = wasmi::Store::new(&engine, ());
+        let instance = wasmi::Linker::<()>::new(&engine)
+            .instantiate_and_start(&mut store, &module)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let memory = instance
+            .get_memory(&store, "memory")
+            .unwrap_or_else(|| panic!());
+
+        // WASI preview 1 arguments and environment variables.
+        for (sizes_get, get, expected) in [
+            (
+                "args_sizes_get",
+                "args_get",
+                args.iter()
+                    .map(|arg| std::format!("{arg}\0"))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "environ_sizes_get",
+                "environ_get",
+                env.iter()
+                    .map(|(name, value)| std::format!("{name}={value}\0"))
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            let errno = instance
+                .get_typed_func::<(i32, i32), i32>(&store, sizes_get)
+                .unwrap_or_else(|err| panic!("{err}"))
+                .call(&mut store, (0, 4))
+                .unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(errno, 0);
+            let data = memory.data(&store);
+            assert_eq!(
+                u32::from_le_bytes(data[0..4].try_into().unwrap_or_else(|_| panic!())),
+                u32::try_from(expected.len()).unwrap_or_else(|_| panic!())
+            );
+            assert_eq!(
+                u32::from_le_bytes(data[4..8].try_into().unwrap_or_else(|_| panic!())),
+                u32::try_from(expected.iter().map(String::len).sum::<usize>())
+                    .unwrap_or_else(|_| panic!())
+            );
+
+            let errno = instance
+                .get_typed_func::<(i32, i32), i32>(&store, get)
+                .unwrap_or_else(|err| panic!("{err}"))
+                .call(&mut store, (1024, 8192))
+                .unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(errno, 0);
+            let data = memory.data(&store);
+            let mut expected_pointer = 8192usize;
+            for (index, string) in expected.iter().enumerate() {
+                let pointer = u32::from_le_bytes(
+                    data[1024 + index * 4..][..4]
+                        .try_into()
+                        .unwrap_or_else(|_| panic!()),
+                );
+                assert_eq!(
+                    usize::try_from(pointer).unwrap_or_else(|_| panic!()),
+                    expected_pointer
+                );
+                assert_eq!(&data[expected_pointer..][..string.len()], string.as_bytes());
+                expected_pointer += string.len();
+            }
+        }
+
+        // WASI preview 2 arguments and environment variables.
+        for (function, expected) in [
+            (
+                "get_arguments",
+                args.iter().map(|arg| vec![*arg]).collect::<Vec<_>>(),
+            ),
+            (
+                "get_environment",
+                env.iter()
+                    .map(|(name, value)| vec![*name, *value])
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            instance
+                .get_typed_func::<i32, ()>(&store, function)
+                .unwrap_or_else(|err| panic!("{err}"))
+                .call(&mut store, 16)
+                .unwrap_or_else(|err| panic!("{err}"));
+            let data = memory.data(&store);
+            let list = usize::try_from(u32::from_le_bytes(
+                data[16..20].try_into().unwrap_or_else(|_| panic!()),
+            ))
+            .unwrap_or_else(|_| panic!());
+            assert_eq!(
+                u32::from_le_bytes(data[20..24].try_into().unwrap_or_else(|_| panic!())),
+                u32::try_from(expected.len()).unwrap_or_else(|_| panic!())
+            );
+            for (index, string) in expected.iter().flatten().enumerate() {
+                let pointer = usize::try_from(u32::from_le_bytes(
+                    data[list + index * 8..][..4]
+                        .try_into()
+                        .unwrap_or_else(|_| panic!()),
+                ))
+                .unwrap_or_else(|_| panic!());
+                let len = usize::try_from(u32::from_le_bytes(
+                    data[list + index * 8 + 4..][..4]
+                        .try_into()
+                        .unwrap_or_else(|_| panic!()),
+                ))
+                .unwrap_or_else(|_| panic!());
+                assert_eq!(&data[pointer..][..len], string.as_bytes());
+            }
+        }
+
+        // Clock resolutions.
+        for (clock, expected_errno) in [(0, 0), (1, 0), (2, 58), (3, 58), (4, 28)] {
+            memory.data_mut(&mut store)[100..108].fill(0xff);
+            let errno = instance
+                .get_typed_func::<(i32, i32), i32>(&store, "clock_res_get")
+                .unwrap_or_else(|err| panic!("{err}"))
+                .call(&mut store, (clock, 100))
+                .unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(errno, expected_errno);
+            if expected_errno == 0 {
+                assert_eq!(memory.data(&store)[100..108], 1u64.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            instance
+                .get_typed_func::<(), i64>(&store, "monotonic_resolution")
+                .unwrap_or_else(|err| panic!("{err}"))
+                .call(&mut store, ())
+                .unwrap_or_else(|err| panic!("{err}")),
+            1
+        );
+        instance
+            .get_typed_func::<i32, ()>(&store, "wall_resolution")
+            .unwrap_or_else(|err| panic!("{err}"))
+            .call(&mut store, 200)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(memory.data(&store)[200..208], 0u64.to_le_bytes());
+        assert_eq!(memory.data(&store)[208..212], 1u32.to_le_bytes());
+
+        // `option::none` is returned.
+        for function in ["initial_cwd", "get_terminal_stderr"] {
+            memory.data_mut(&mut store)[300] = 0xff;
+            instance
+                .get_typed_func::<i32, ()>(&store, function)
+                .unwrap_or_else(|err| panic!("{err}"))
+                .call(&mut store, 300)
+                .unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(memory.data(&store)[300], 0);
+        }
+
+        assert_eq!(
+            instance
+                .get_typed_func::<(), i32>(&store, "sched_yield")
+                .unwrap_or_else(|err| panic!("{err}"))
+                .call(&mut store, ())
+                .unwrap_or_else(|err| panic!("{err}")),
+            0
+        );
+
+        // Exiting traps.
+        for function in ["proc_exit", "exit"] {
+            assert!(
+                instance
+                    .get_typed_func::<i32, ()>(&store, function)
+                    .unwrap_or_else(|err| panic!("{err}"))
+                    .call(&mut store, 0)
+                    .is_err()
+            );
+        }
+    }
 }
