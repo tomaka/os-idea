@@ -9,9 +9,12 @@
 //!
 //! - Function imports only, each with at most four parameters and at most one result. No start
 //!   function.
-//! - Only `i32` and `i64` value types (no floats, no SIMD, no references).
+//! - Only `i32`, `i64`, `f32` and `f64` value types (no SIMD, no references).
 //! - Control flow (`block`, `loop`, `if`/`else`, `br`, `br_if`, `br_table`, `return`,
-//!   `unreachable`), direct and indirect calls, locals, globals, all integer arithmetic.
+//!   `unreachable`), direct and indirect calls, locals, globals, all integer and floating
+//!   point arithmetic and conversions, including the non-trapping float-to-int conversions.
+//!   NaNs aren't canonicalized, which Wasm allows: the bits of a NaN produced by an arithmetic
+//!   instruction depend on the architecture.
 //! - At most one linear memory, with explicit bounds checks.
 //! - Any number of non-imported `funcref` tables, initialized by active element segments and
 //!   only accessible through `call_indirect`. As no instruction can modify them, their content
@@ -81,8 +84,10 @@ use cranelift_codegen::{
     control::ControlPlane,
     ir::{
         self, AbiParam, BlockArg, BlockCall, ExtFuncData, ExternalName, InstBuilder, JumpTableData,
-        MemFlagsData, Signature, UserExternalName, UserFuncName, condcodes::IntCC,
-        immediates::Imm64, types,
+        LibCall, MemFlagsData, Signature, UserExternalName, UserFuncName,
+        condcodes::{FloatCC, IntCC},
+        immediates::{Ieee32, Ieee64, Imm64},
+        types,
     },
     isa::{CallConv, OwnedTargetIsa},
     settings::{self, Configurable as _},
@@ -135,12 +140,21 @@ const STATUS_TRAP_INTEGER_OVERFLOW: u32 = 6;
 const STATUS_TRAP_TABLE_OUT_OF_BOUNDS: u32 = 7;
 const STATUS_TRAP_INDIRECT_CALL_TO_NULL: u32 = 8;
 const STATUS_TRAP_BAD_SIGNATURE: u32 = 9;
+const STATUS_TRAP_INVALID_CONVERSION: u32 = 10;
 
 /// A Wasm value.
+///
+/// Floating point values are represented by their bits (see [`f32::to_bits`] and
+/// [`f64::to_bits`]), so that the payload of NaNs is preserved and values can be compared
+/// bit by bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
     I32(i32),
     I64(i64),
+    /// Bits of an `f32`.
+    F32(u32),
+    /// Bits of an `f64`.
+    F64(u64),
 }
 
 /// Type of a Wasm value.
@@ -148,6 +162,8 @@ pub enum Value {
 pub enum ValueType {
     I32,
     I64,
+    F32,
+    F64,
 }
 
 /// Error that can happen when compiling or running a module.
@@ -193,6 +209,9 @@ pub enum Trap {
     IndirectCallToNull,
     /// The function designated by `call_indirect` doesn't have the expected signature.
     BadSignature,
+    /// A NaN was converted to an integer by a trapping conversion instruction. Out of range
+    /// conversions are reported as [`Trap::IntegerOverflow`].
+    InvalidConversionToInteger,
 }
 
 /// What happened to the execution of Wasm code after [`Instance::call`] or
@@ -337,16 +356,21 @@ fn val_type(ty: ValType) -> Result<ir::Type, Error> {
     match ty {
         ValType::I32 => Ok(types::I32),
         ValType::I64 => Ok(types::I64),
-        _ => Err(Error::Unsupported("non-integer value type")),
+        ValType::F32 => Ok(types::F32),
+        ValType::F64 => Ok(types::F64),
+        _ => Err(Error::Unsupported("SIMD or reference value type")),
     }
 }
 
-/// Evaluates a constant expression consisting of a single `i32.const` or `i64.const`.
+/// Evaluates a constant expression consisting of a single `i32.const`, `i64.const`,
+/// `f32.const` or `f64.const`.
 fn eval_const_expr(expr: &wasmparser::ConstExpr) -> Result<Value, Error> {
     let mut reader = expr.get_operators_reader();
     let value = match reader.read()? {
         Operator::I32Const { value } => Value::I32(value),
         Operator::I64Const { value } => Value::I64(value),
+        Operator::F32Const { value } => Value::F32(value.bits()),
+        Operator::F64Const { value } => Value::F64(value.bits()),
         _ => return Err(Error::Unsupported("non-trivial constant expression")),
     };
     match reader.read()? {
@@ -655,8 +679,15 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
         let mut code = Vec::<u8>::new();
         // (namespace, index) => offset in `code`.
         let mut offsets = BTreeMap::<(u32, u32), usize>::new();
+        // Target of a relocation.
+        enum RelocTarget {
+            /// Compiled function designated by its (namespace, index).
+            Compiled(u32, u32),
+            /// Host function at the given address.
+            Host(u64),
+        }
         // (offset in `code`, kind, target, addend)
-        let mut relocs = Vec::<(usize, Reloc, (u32, u32), i64)>::new();
+        let mut relocs = Vec::<(usize, Reloc, RelocTarget, i64)>::new();
 
         // Compile all the Wasm functions, followed with the wrappers of the imports referenced
         // by a table, followed with the entry trampoline and the exit function.
@@ -745,7 +776,68 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                 let target = match &reloc.target {
                     FinalizedRelocTarget::ExternalName(ExternalName::User(name)) => {
                         let name = &ctx.func.params.user_named_funcs()[*name];
-                        (name.namespace, name.index)
+                        RelocTarget::Compiled(name.namespace, name.index)
+                    }
+                    // Cranelift calls these functions in order to implement the rounding
+                    // instructions on architectures that don't have an equivalent instruction,
+                    // such as x86-64 without SSE 4.1. They are called with the default calling
+                    // convention of the platform, which is `extern "C"`.
+                    FinalizedRelocTarget::ExternalName(ExternalName::LibCall(libcall)) => {
+                        let addr = match libcall {
+                            LibCall::CeilF32 => {
+                                extern "C" fn ceil_f32(x: f32) -> f32 {
+                                    x.ceil()
+                                }
+                                ceil_f32 as *const ()
+                            }
+                            LibCall::CeilF64 => {
+                                extern "C" fn ceil_f64(x: f64) -> f64 {
+                                    x.ceil()
+                                }
+                                ceil_f64 as *const ()
+                            }
+                            LibCall::FloorF32 => {
+                                extern "C" fn floor_f32(x: f32) -> f32 {
+                                    x.floor()
+                                }
+                                floor_f32 as *const ()
+                            }
+                            LibCall::FloorF64 => {
+                                extern "C" fn floor_f64(x: f64) -> f64 {
+                                    x.floor()
+                                }
+                                floor_f64 as *const ()
+                            }
+                            LibCall::TruncF32 => {
+                                extern "C" fn trunc_f32(x: f32) -> f32 {
+                                    x.trunc()
+                                }
+                                trunc_f32 as *const ()
+                            }
+                            LibCall::TruncF64 => {
+                                extern "C" fn trunc_f64(x: f64) -> f64 {
+                                    x.trunc()
+                                }
+                                trunc_f64 as *const ()
+                            }
+                            LibCall::NearestF32 => {
+                                extern "C" fn nearest_f32(x: f32) -> f32 {
+                                    x.round_ties_even()
+                                }
+                                nearest_f32 as *const ()
+                            }
+                            LibCall::NearestF64 => {
+                                extern "C" fn nearest_f64(x: f64) -> f64 {
+                                    x.round_ties_even()
+                                }
+                                nearest_f64 as *const ()
+                            }
+                            _ => return Err(Error::Unsupported("relocation target")),
+                        };
+                        // The VM only supports 64-bit architectures.
+                        RelocTarget::Host(
+                            u64::try_from(addr.addr()).unwrap_or_else(|_| unreachable!()),
+                        )
                     }
                     _ => return Err(Error::Unsupported("relocation target")),
                 };
@@ -771,12 +863,18 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             ptr::copy_nonoverlapping(code.as_ptr(), code_mem.as_ptr(), code.len());
         }
 
-        // The compiled code only references other compiled functions, and only through calls,
-        // as the address of the function being executed is loaded from the `VmCtx`.
+        // The compiled code only references other compiled functions and host functions, and
+        // only through calls, as the address of the function being executed is loaded from the
+        // `VmCtx`.
         for (offset, kind, target, addend) in relocs {
-            // Every function referenced by the compiled code has been compiled, as calls to
-            // imports never reference the import itself.
-            let target_addr = (code_base + offsets[&target]) as i64 + addend;
+            let target_addr = match target {
+                // Every function referenced by the compiled code has been compiled, as calls to
+                // imports never reference the import itself.
+                RelocTarget::Compiled(namespace, index) => {
+                    (code_base + offsets[&(namespace, index)]) as i64 + addend
+                }
+                RelocTarget::Host(addr) => (addr as i64).wrapping_add(addend),
+            };
             let at = unsafe { code_mem.as_ptr().add(offset) };
             let pc_rel = target_addr - (code_base + offset) as i64;
             match kind {
@@ -941,7 +1039,9 @@ fn clif_to_value_type(ty: ir::Type) -> ValueType {
     match ty {
         types::I32 => ValueType::I32,
         types::I64 => ValueType::I64,
-        // `FuncSig`s are built with `val_type`, which only produces these two types.
+        types::F32 => ValueType::F32,
+        types::F64 => ValueType::F64,
+        // `FuncSig`s are built with `val_type`, which only produces these four types.
         _ => unreachable!(),
     }
 }
@@ -1149,6 +1249,8 @@ impl<
             .map(|g| match *g {
                 Value::I32(v) => u64::from(v as u32),
                 Value::I64(v) => v as u64,
+                Value::F32(v) => u64::from(v),
+                Value::F64(v) => v,
             })
             .collect::<Vec<u64>>();
 
@@ -1382,6 +1484,7 @@ impl<
                 STATUS_TRAP_TABLE_OUT_OF_BOUNDS => Trap::TableOutOfBounds,
                 STATUS_TRAP_INDIRECT_CALL_TO_NULL => Trap::IndirectCallToNull,
                 STATUS_TRAP_BAD_SIGNATURE => Trap::BadSignature,
+                STATUS_TRAP_INVALID_CONVERSION => Trap::InvalidConversionToInteger,
                 // The compiled code only writes the values above.
                 _ => unreachable!(),
             };
@@ -1433,6 +1536,8 @@ impl<
             let raw = match (*value, *ty) {
                 (Value::I32(v), types::I32) => u64::from(v as u32),
                 (Value::I64(v), types::I64) => v as u64,
+                (Value::F32(v), types::F32) => u64::from(v),
+                (Value::F64(v), types::F64) => v,
                 _ => return Err(Error::BadArgs),
             };
             // `values_len` is at least the number of parameters and results of every function.
@@ -1454,10 +1559,15 @@ impl<
                 // `values_len` is at least the number of parameters and results of every
                 // function.
                 let raw = unsafe { (*self.vmctx).values.add(i).read() };
-                if *ty == types::I32 {
-                    Value::I32(raw as u32 as i32)
-                } else {
-                    Value::I64(raw as i64)
+                // 32-bits values are in the lowest bits of the slot, while the highest bits are
+                // unspecified.
+                match *ty {
+                    types::I32 => Value::I32(raw as u32 as i32),
+                    types::I64 => Value::I64(raw as i64),
+                    types::F32 => Value::F32(raw as u32),
+                    // `FuncSig`s are built with `val_type`, which only produces these four
+                    // types.
+                    _ => Value::F64(raw),
                 }
             })
             .collect::<T>()
@@ -1472,7 +1582,7 @@ impl<
 > Drop for Instance<TModule, TCodeAlloc, TStackAlloc, TMemAlloc>
 {
     fn drop(&mut self) {
-        // The Wasm stack only contains integers, so a suspended execution can simply be
+        // The Wasm stack only contains plain numbers, so a suspended execution can simply be
         // discarded.
         let vmctx = unsafe { Box::from_raw(self.vmctx) };
         // The memory was successfully allocated or grown with this layout.
@@ -1671,7 +1781,11 @@ impl<'a> Translator<'a> {
         // Declared locals, initialized to zero.
         for ty in local_types {
             let var = self.builder.declare_var(*ty);
-            let zero = self.builder.ins().iconst(*ty, 0);
+            let zero = match *ty {
+                types::F32 => self.builder.ins().f32const(Ieee32::with_bits(0)),
+                types::F64 => self.builder.ins().f64const(Ieee64::with_bits(0)),
+                _ => self.builder.ins().iconst(*ty, 0),
+            };
             self.builder.def_var(var, zero);
             self.locals.push((var, *ty));
         }
@@ -2406,6 +2520,8 @@ impl<'a> Translator<'a> {
                 let ty = match self.globals[global_index as usize] {
                     Value::I32(_) => i32t,
                     Value::I64(_) => i64t,
+                    Value::F32(_) => types::F32,
+                    Value::F64(_) => types::F64,
                 };
                 let globals = self.vmctx_load(offset_of!(VmCtx, globals));
                 let v = self.builder.ins().load(
@@ -2788,6 +2904,272 @@ impl<'a> Translator<'a> {
                 let a = self.stack.pop().unwrap_or_else(|| unreachable!());
                 let a = self.builder.ins().ireduce(i32t, a);
                 let v = self.builder.ins().sextend(i64t, a);
+                self.stack.push(v);
+            }
+
+            Operator::F32Load { memarg } => {
+                self.load(&memarg, 4, |b, f, p| b.ins().load(types::F32, f, p, 0))
+            }
+            Operator::F64Load { memarg } => {
+                self.load(&memarg, 8, |b, f, p| b.ins().load(types::F64, f, p, 0))
+            }
+            Operator::F32Store { memarg } => self.store(&memarg, 4, |b, f, v, p| {
+                b.ins().store(f, v, p, 0);
+            }),
+            Operator::F64Store { memarg } => self.store(&memarg, 8, |b, f, v, p| {
+                b.ins().store(f, v, p, 0);
+            }),
+
+            Operator::F32Const { value } => {
+                let v = self.builder.ins().f32const(Ieee32::with_bits(value.bits()));
+                self.stack.push(v);
+            }
+            Operator::F64Const { value } => {
+                let v = self.builder.ins().f64const(Ieee64::with_bits(value.bits()));
+                self.stack.push(v);
+            }
+
+            // Cranelift's `ne` is true if the operands are unordered, like Wasm's `ne`, while
+            // the other conditions are false if the operands are unordered, like in Wasm.
+            Operator::F32Eq
+            | Operator::F64Eq
+            | Operator::F32Ne
+            | Operator::F64Ne
+            | Operator::F32Lt
+            | Operator::F64Lt
+            | Operator::F32Gt
+            | Operator::F64Gt
+            | Operator::F32Le
+            | Operator::F64Le
+            | Operator::F32Ge
+            | Operator::F64Ge => {
+                let cond = match op {
+                    Operator::F32Eq | Operator::F64Eq => FloatCC::Equal,
+                    Operator::F32Ne | Operator::F64Ne => FloatCC::NotEqual,
+                    Operator::F32Lt | Operator::F64Lt => FloatCC::LessThan,
+                    Operator::F32Gt | Operator::F64Gt => FloatCC::GreaterThan,
+                    Operator::F32Le | Operator::F64Le => FloatCC::LessThanOrEqual,
+                    _ => FloatCC::GreaterThanOrEqual,
+                };
+                let b = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let c = self.builder.ins().fcmp(cond, a, b);
+                let v = self.builder.ins().uextend(i32t, c);
+                self.stack.push(v);
+            }
+
+            Operator::F32Abs | Operator::F64Abs => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fabs(a);
+                self.stack.push(v);
+            }
+            Operator::F32Neg | Operator::F64Neg => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fneg(a);
+                self.stack.push(v);
+            }
+            Operator::F32Ceil | Operator::F64Ceil => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().ceil(a);
+                self.stack.push(v);
+            }
+            Operator::F32Floor | Operator::F64Floor => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().floor(a);
+                self.stack.push(v);
+            }
+            Operator::F32Trunc | Operator::F64Trunc => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().trunc(a);
+                self.stack.push(v);
+            }
+            // Cranelift's `nearest` rounds to the nearest integer, ties to even, like Wasm.
+            Operator::F32Nearest | Operator::F64Nearest => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().nearest(a);
+                self.stack.push(v);
+            }
+            Operator::F32Sqrt | Operator::F64Sqrt => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().sqrt(a);
+                self.stack.push(v);
+            }
+            Operator::F32Add | Operator::F64Add => {
+                let b = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fadd(a, b);
+                self.stack.push(v);
+            }
+            Operator::F32Sub | Operator::F64Sub => {
+                let b = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fsub(a, b);
+                self.stack.push(v);
+            }
+            Operator::F32Mul | Operator::F64Mul => {
+                let b = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fmul(a, b);
+                self.stack.push(v);
+            }
+            Operator::F32Div | Operator::F64Div => {
+                let b = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fdiv(a, b);
+                self.stack.push(v);
+            }
+            // Cranelift's `fmin` and `fmax` propagate NaNs and order `-0.0` before `0.0`, like
+            // Wasm.
+            Operator::F32Min | Operator::F64Min => {
+                let b = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fmin(a, b);
+                self.stack.push(v);
+            }
+            Operator::F32Max | Operator::F64Max => {
+                let b = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fmax(a, b);
+                self.stack.push(v);
+            }
+            Operator::F32Copysign | Operator::F64Copysign => {
+                let b = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fcopysign(a, b);
+                self.stack.push(v);
+            }
+
+            Operator::I32TruncF32S
+            | Operator::I32TruncF64S
+            | Operator::I32TruncF32U
+            | Operator::I32TruncF64U
+            | Operator::I64TruncF32S
+            | Operator::I64TruncF64S
+            | Operator::I64TruncF32U
+            | Operator::I64TruncF64U => {
+                let (int_ty, signed) = match op {
+                    Operator::I32TruncF32S | Operator::I32TruncF64S => (i32t, true),
+                    Operator::I32TruncF32U | Operator::I32TruncF64U => (i32t, false),
+                    Operator::I64TruncF32S | Operator::I64TruncF64S => (i64t, true),
+                    _ => (i64t, false),
+                };
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let is_nan = self.builder.ins().fcmp(FloatCC::Unordered, a, a);
+                self.trap_if(is_nan, STATUS_TRAP_INVALID_CONVERSION);
+                // The bounds are checked in `f64`, as every `f32` can be converted to an `f64`
+                // without loss. The conversion is valid if and only if the input truncated
+                // towards zero fits in the integer type. All the bounds below are exactly
+                // representable as `f64`s.
+                // For `i64`, the lower bound is inclusive, as no `f64` lies strictly between
+                // `-2^63 - 1` and `-2^63`.
+                let wide = if self.builder.func.dfg.value_type(a) == types::F32 {
+                    self.builder.ins().fpromote(types::F64, a)
+                } else {
+                    a
+                };
+                let (low_cond, low, high) = match (int_ty == i64t, signed) {
+                    (false, true) => (FloatCC::LessThanOrEqual, -2147483649.0, 2147483648.0),
+                    (false, false) => (FloatCC::LessThanOrEqual, -1.0, 4294967296.0),
+                    (true, true) => (
+                        FloatCC::LessThan,
+                        -9223372036854775808.0,
+                        9223372036854775808.0,
+                    ),
+                    (true, false) => (FloatCC::LessThanOrEqual, -1.0, 18446744073709551616.0),
+                };
+                let low = self.builder.ins().f64const(Ieee64::with_float(low));
+                let high = self.builder.ins().f64const(Ieee64::with_float(high));
+                let too_low = self.builder.ins().fcmp(low_cond, wide, low);
+                let too_high = self
+                    .builder
+                    .ins()
+                    .fcmp(FloatCC::GreaterThanOrEqual, wide, high);
+                let overflow = self.builder.ins().bor(too_low, too_high);
+                self.trap_if(overflow, STATUS_TRAP_INTEGER_OVERFLOW);
+                // The saturating conversions don't contain any trap, and give the same result
+                // as the trapping ones for the inputs that remain.
+                let v = if signed {
+                    self.builder.ins().fcvt_to_sint_sat(int_ty, a)
+                } else {
+                    self.builder.ins().fcvt_to_uint_sat(int_ty, a)
+                };
+                self.stack.push(v);
+            }
+            // Cranelift's saturating conversions convert NaNs to 0, like Wasm.
+            Operator::I32TruncSatF32S | Operator::I32TruncSatF64S => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fcvt_to_sint_sat(i32t, a);
+                self.stack.push(v);
+            }
+            Operator::I32TruncSatF32U | Operator::I32TruncSatF64U => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fcvt_to_uint_sat(i32t, a);
+                self.stack.push(v);
+            }
+            Operator::I64TruncSatF32S | Operator::I64TruncSatF64S => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fcvt_to_sint_sat(i64t, a);
+                self.stack.push(v);
+            }
+            Operator::I64TruncSatF32U | Operator::I64TruncSatF64U => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fcvt_to_uint_sat(i64t, a);
+                self.stack.push(v);
+            }
+            Operator::F32ConvertI32S | Operator::F32ConvertI64S => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fcvt_from_sint(types::F32, a);
+                self.stack.push(v);
+            }
+            Operator::F32ConvertI32U | Operator::F32ConvertI64U => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fcvt_from_uint(types::F32, a);
+                self.stack.push(v);
+            }
+            Operator::F64ConvertI32S | Operator::F64ConvertI64S => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fcvt_from_sint(types::F64, a);
+                self.stack.push(v);
+            }
+            Operator::F64ConvertI32U | Operator::F64ConvertI64U => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fcvt_from_uint(types::F64, a);
+                self.stack.push(v);
+            }
+            Operator::F32DemoteF64 => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fdemote(types::F32, a);
+                self.stack.push(v);
+            }
+            Operator::F64PromoteF32 => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().fpromote(types::F64, a);
+                self.stack.push(v);
+            }
+            Operator::I32ReinterpretF32 => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().bitcast(i32t, MemFlagsData::new(), a);
+                self.stack.push(v);
+            }
+            Operator::I64ReinterpretF64 => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self.builder.ins().bitcast(i64t, MemFlagsData::new(), a);
+                self.stack.push(v);
+            }
+            Operator::F32ReinterpretI32 => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self
+                    .builder
+                    .ins()
+                    .bitcast(types::F32, MemFlagsData::new(), a);
+                self.stack.push(v);
+            }
+            Operator::F64ReinterpretI64 => {
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let v = self
+                    .builder
+                    .ins()
+                    .bitcast(types::F64, MemFlagsData::new(), a);
                 self.stack.push(v);
             }
 

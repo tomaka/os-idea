@@ -317,3 +317,558 @@ fn random_operations() {
         }
     }
 }
+
+#[test]
+fn random_float_operations() {
+    let wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "env" "fhost" (func $fhost (param f32 f64) (result f64)))
+          (memory 1)
+          (global $g (mut f64) (f64.const 1.5))
+          (global $h f32 (f32.const -0.25))
+
+          (func (export "f32.add") (param f32 f32) (result f32) (f32.add (local.get 0) (local.get 1)))
+          (func (export "f32.sub") (param f32 f32) (result f32) (f32.sub (local.get 0) (local.get 1)))
+          (func (export "f32.mul") (param f32 f32) (result f32) (f32.mul (local.get 0) (local.get 1)))
+          (func (export "f32.div") (param f32 f32) (result f32) (f32.div (local.get 0) (local.get 1)))
+          (func (export "f32.min") (param f32 f32) (result f32) (f32.min (local.get 0) (local.get 1)))
+          (func (export "f32.max") (param f32 f32) (result f32) (f32.max (local.get 0) (local.get 1)))
+          (func (export "f32.copysign") (param f32 f32) (result f32) (f32.copysign (local.get 0) (local.get 1)))
+          (func (export "f32.abs") (param f32) (result f32) (f32.abs (local.get 0)))
+          (func (export "f32.neg") (param f32) (result f32) (f32.neg (local.get 0)))
+          (func (export "f32.ceil") (param f32) (result f32) (f32.ceil (local.get 0)))
+          (func (export "f32.floor") (param f32) (result f32) (f32.floor (local.get 0)))
+          (func (export "f32.trunc") (param f32) (result f32) (f32.trunc (local.get 0)))
+          (func (export "f32.nearest") (param f32) (result f32) (f32.nearest (local.get 0)))
+          (func (export "f32.sqrt") (param f32) (result f32) (f32.sqrt (local.get 0)))
+          (func (export "f32.eq") (param f32 f32) (result i32) (f32.eq (local.get 0) (local.get 1)))
+          (func (export "f32.ne") (param f32 f32) (result i32) (f32.ne (local.get 0) (local.get 1)))
+          (func (export "f32.lt") (param f32 f32) (result i32) (f32.lt (local.get 0) (local.get 1)))
+          (func (export "f32.gt") (param f32 f32) (result i32) (f32.gt (local.get 0) (local.get 1)))
+          (func (export "f32.le") (param f32 f32) (result i32) (f32.le (local.get 0) (local.get 1)))
+          (func (export "f32.ge") (param f32 f32) (result i32) (f32.ge (local.get 0) (local.get 1)))
+
+          (func (export "f64.add") (param f64 f64) (result f64) (f64.add (local.get 0) (local.get 1)))
+          (func (export "f64.sub") (param f64 f64) (result f64) (f64.sub (local.get 0) (local.get 1)))
+          (func (export "f64.mul") (param f64 f64) (result f64) (f64.mul (local.get 0) (local.get 1)))
+          (func (export "f64.div") (param f64 f64) (result f64) (f64.div (local.get 0) (local.get 1)))
+          (func (export "f64.min") (param f64 f64) (result f64) (f64.min (local.get 0) (local.get 1)))
+          (func (export "f64.max") (param f64 f64) (result f64) (f64.max (local.get 0) (local.get 1)))
+          (func (export "f64.copysign") (param f64 f64) (result f64) (f64.copysign (local.get 0) (local.get 1)))
+          (func (export "f64.abs") (param f64) (result f64) (f64.abs (local.get 0)))
+          (func (export "f64.neg") (param f64) (result f64) (f64.neg (local.get 0)))
+          (func (export "f64.ceil") (param f64) (result f64) (f64.ceil (local.get 0)))
+          (func (export "f64.floor") (param f64) (result f64) (f64.floor (local.get 0)))
+          (func (export "f64.trunc") (param f64) (result f64) (f64.trunc (local.get 0)))
+          (func (export "f64.nearest") (param f64) (result f64) (f64.nearest (local.get 0)))
+          (func (export "f64.sqrt") (param f64) (result f64) (f64.sqrt (local.get 0)))
+          (func (export "f64.eq") (param f64 f64) (result i32) (f64.eq (local.get 0) (local.get 1)))
+          (func (export "f64.ne") (param f64 f64) (result i32) (f64.ne (local.get 0) (local.get 1)))
+          (func (export "f64.lt") (param f64 f64) (result i32) (f64.lt (local.get 0) (local.get 1)))
+          (func (export "f64.gt") (param f64 f64) (result i32) (f64.gt (local.get 0) (local.get 1)))
+          (func (export "f64.le") (param f64 f64) (result i32) (f64.le (local.get 0) (local.get 1)))
+          (func (export "f64.ge") (param f64 f64) (result i32) (f64.ge (local.get 0) (local.get 1)))
+
+          (func (export "i32.trunc_f32_s") (param f32) (result i32) (i32.trunc_f32_s (local.get 0)))
+          (func (export "i32.trunc_f32_u") (param f32) (result i32) (i32.trunc_f32_u (local.get 0)))
+          (func (export "i32.trunc_f64_s") (param f64) (result i32) (i32.trunc_f64_s (local.get 0)))
+          (func (export "i32.trunc_f64_u") (param f64) (result i32) (i32.trunc_f64_u (local.get 0)))
+          (func (export "i64.trunc_f32_s") (param f32) (result i64) (i64.trunc_f32_s (local.get 0)))
+          (func (export "i64.trunc_f32_u") (param f32) (result i64) (i64.trunc_f32_u (local.get 0)))
+          (func (export "i64.trunc_f64_s") (param f64) (result i64) (i64.trunc_f64_s (local.get 0)))
+          (func (export "i64.trunc_f64_u") (param f64) (result i64) (i64.trunc_f64_u (local.get 0)))
+          (func (export "i32.trunc_sat_f32_s") (param f32) (result i32) (i32.trunc_sat_f32_s (local.get 0)))
+          (func (export "i32.trunc_sat_f32_u") (param f32) (result i32) (i32.trunc_sat_f32_u (local.get 0)))
+          (func (export "i32.trunc_sat_f64_s") (param f64) (result i32) (i32.trunc_sat_f64_s (local.get 0)))
+          (func (export "i32.trunc_sat_f64_u") (param f64) (result i32) (i32.trunc_sat_f64_u (local.get 0)))
+          (func (export "i64.trunc_sat_f32_s") (param f32) (result i64) (i64.trunc_sat_f32_s (local.get 0)))
+          (func (export "i64.trunc_sat_f32_u") (param f32) (result i64) (i64.trunc_sat_f32_u (local.get 0)))
+          (func (export "i64.trunc_sat_f64_s") (param f64) (result i64) (i64.trunc_sat_f64_s (local.get 0)))
+          (func (export "i64.trunc_sat_f64_u") (param f64) (result i64) (i64.trunc_sat_f64_u (local.get 0)))
+          (func (export "f32.convert_i32_s") (param i32) (result f32) (f32.convert_i32_s (local.get 0)))
+          (func (export "f32.convert_i32_u") (param i32) (result f32) (f32.convert_i32_u (local.get 0)))
+          (func (export "f32.convert_i64_s") (param i64) (result f32) (f32.convert_i64_s (local.get 0)))
+          (func (export "f32.convert_i64_u") (param i64) (result f32) (f32.convert_i64_u (local.get 0)))
+          (func (export "f64.convert_i32_s") (param i32) (result f64) (f64.convert_i32_s (local.get 0)))
+          (func (export "f64.convert_i32_u") (param i32) (result f64) (f64.convert_i32_u (local.get 0)))
+          (func (export "f64.convert_i64_s") (param i64) (result f64) (f64.convert_i64_s (local.get 0)))
+          (func (export "f64.convert_i64_u") (param i64) (result f64) (f64.convert_i64_u (local.get 0)))
+          (func (export "f32.demote_f64") (param f64) (result f32) (f32.demote_f64 (local.get 0)))
+          (func (export "f64.promote_f32") (param f32) (result f64) (f64.promote_f32 (local.get 0)))
+          (func (export "i32.reinterpret_f32") (param f32) (result i32) (i32.reinterpret_f32 (local.get 0)))
+          (func (export "i64.reinterpret_f64") (param f64) (result i64) (i64.reinterpret_f64 (local.get 0)))
+          (func (export "f32.reinterpret_i32") (param i32) (result f32) (f32.reinterpret_i32 (local.get 0)))
+          (func (export "f64.reinterpret_i64") (param i64) (result f64) (f64.reinterpret_i64 (local.get 0)))
+
+          (func $scale (param f64) (result f64) (f64.mul (local.get 0) (global.get $g)))
+          ;; Returns `(x + y * 1.5 + 0.0 - 0.25) * 2.0 + (x + y)`, or 0.0 if `y` is NaN, with floats in locals, on the
+          ;; operand stack, in the linear memory and in globals across calls to a Wasm function
+          ;; and to the import, which adds its parameters.
+          (func (export "across_calls") (param f32 f64) (result f64) (local f32 f64)
+            (local.set 2 (local.get 0))
+            (f64.store (i32.const 8) (local.get 1))
+            (f32.store (i32.const 4) (global.get $h))
+            (f64.add
+              (f64.promote_f32 (local.get 2))
+              (call $scale (f64.load (i32.const 8))))
+            (f64.add (local.get 3))
+            (f64.add (f64.promote_f32 (f32.load (i32.const 4))))
+            (global.set $g (f64.const 2.0))
+            (call $scale)
+            (global.set $g (f64.const 1.5))
+            (call $fhost (local.get 2) (local.get 1))
+            (f64.add)
+            ;; Returns 0.0 if `y` is NaN.
+            (select (f64.const 0.0) (f64.eq (local.get 1) (local.get 1)))
+            (local.tee 3))
+        )
+        "#
+    );
+
+    // Runs the given export to completion. The import adds its two parameters.
+    fn run(
+        instance: &mut Instance<&Module<Mmap>, Mmap, Mmap, Mmap>,
+        export: &str,
+        args: &[Value],
+    ) -> Result<Vec<Value>, Error> {
+        let mut outcome = instance.call(export, args);
+        loop {
+            outcome = match outcome? {
+                RunOutcome::Return(values) => return Ok(values),
+                RunOutcome::ImportCall { import: 0, args } => {
+                    let [Value::F32(x), Value::F64(y)] = args[..] else {
+                        panic!()
+                    };
+                    let sum = f64::from(f32::from_bits(x)) + f64::from_bits(y);
+                    instance.resume(Some(Value::F64(sum.to_bits())))
+                }
+                outcome => panic!("{outcome:?}"),
+            };
+        }
+    }
+
+    // Returns an interesting `f32` most of the time, or random bits.
+    fn pick_f32(rng: u64) -> f32 {
+        let special = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            1.5,
+            2.5,
+            -2.5,
+            -0.999,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+            f32::from_bits(0x7fa0_0001),
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::MAX,
+            f32::MIN,
+            2147483648.0,
+            2147483520.0,
+            -2147483648.0,
+            -2147483904.0,
+            4294967296.0,
+            4294967040.0,
+            9223372036854775808.0,
+            9223371487098961920.0,
+            -9223372036854775808.0,
+            -9223373136366403584.0,
+            18446744073709551616.0,
+            18446742974197923840.0,
+        ];
+        let idx = usize::try_from(rng % 64).unwrap_or_else(|_| unreachable!());
+        match special.get(idx) {
+            Some(v) => *v,
+            None if rng % 3 == 0 => {
+                f32::from_bits(u32::try_from(rng >> 32).unwrap_or_else(|_| unreachable!()))
+            }
+            // Value with a small exponent, likely to be in the range of the integer types.
+            None => {
+                let bits = u32::try_from(rng >> 32).unwrap_or_else(|_| unreachable!());
+                f32::from_bits((bits & 0x807f_ffff) | ((0x70 + (bits >> 24) % 0x30) << 23))
+            }
+        }
+    }
+
+    // Returns an interesting `f64` most of the time, or random bits.
+    fn pick_f64(rng: u64) -> f64 {
+        let special = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            1.5,
+            2.5,
+            -2.5,
+            -0.999,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+            f64::from_bits(0x7ff4_0000_0000_0001),
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::MIN,
+            2147483648.0,
+            2147483647.9,
+            -2147483648.9,
+            -2147483649.0,
+            4294967296.0,
+            4294967295.9,
+            9223372036854775808.0,
+            9223372036854774784.0,
+            -9223372036854775808.0,
+            -9223372036854777856.0,
+            18446744073709551616.0,
+            18446744073709549568.0,
+            1e300,
+            3.4028235677973366e38,
+        ];
+        let idx = usize::try_from(rng % 64).unwrap_or_else(|_| unreachable!());
+        match special.get(idx) {
+            Some(v) => *v,
+            None if rng % 3 == 0 => f64::from_bits(rng.rotate_left(17)),
+            // Value with a small exponent, likely to be in the range of the integer types.
+            None => {
+                let bits = rng.rotate_left(17);
+                f64::from_bits(
+                    (bits & 0x800f_ffff_ffff_ffff) | ((0x3f0 + (bits >> 52) % 0x50) << 52),
+                )
+            }
+        }
+    }
+
+    // Wasm's `min` if `is_min`, or `max`, which propagate NaNs and order `-0.0` before `0.0`.
+    fn wasm_min_max_f64(a: f64, b: f64, is_min: bool) -> f64 {
+        if a.is_nan() || b.is_nan() {
+            f64::NAN
+        } else if a == b {
+            // Only differs from `a` if they are zeroes of different signs.
+            if a.is_sign_negative() == is_min { a } else { b }
+        } else if (a < b) == is_min {
+            a
+        } else {
+            b
+        }
+    }
+
+    let module = Builder::new(&wasm, Mmap::read_write_exec())
+        .build()
+        .unwrap_or_else(|err| panic!("{err}"));
+    let mut instance = Instance::new(&module, Mmap::read_write(), Mmap::read_write())
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    let ops = [
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "min",
+        "max",
+        "copysign",
+        "abs",
+        "neg",
+        "ceil",
+        "floor",
+        "trunc",
+        "nearest",
+        "sqrt",
+        "eq",
+        "ne",
+        "lt",
+        "gt",
+        "le",
+        "ge",
+        "trunc_s",
+        "trunc_u",
+        "trunc_sat_s",
+        "trunc_sat_u",
+        "convert_s",
+        "convert_u",
+        "demote_promote",
+        "reinterpret",
+        "across_calls",
+    ];
+
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..50000 {
+        let mut randoms = [0u64; 4];
+        for random in &mut randoms {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *random = rng;
+        }
+        let op = ops[usize::try_from(randoms[0] % 29).unwrap_or_else(|_| unreachable!())];
+        let is_64 = randoms[0] & (1 << 40) != 0;
+        let int_is_64 = randoms[0] & (1 << 41) != 0;
+        let (x32, y32) = (pick_f32(randoms[1]), pick_f32(randoms[2]));
+        let (x64, y64) = (pick_f64(randoms[1]), pick_f64(randoms[2]));
+        let int = if randoms[0] & (1 << 42) != 0 {
+            randoms[3]
+        } else {
+            // Small integer, possibly negative.
+            (randoms[3] % 64).wrapping_sub(32)
+        };
+        let int32 = u32::try_from(int & 0xffff_ffff).unwrap_or_else(|_| unreachable!());
+
+        // Export to call, parameters, and expected result. Floating point results of
+        // arithmetic instructions are only compared bit by bit if they aren't NaNs, as their
+        // bits are non-deterministic.
+        let (export, args, expected): (String, Vec<Value>, Result<Value, Trap>) = match op {
+            "add" | "sub" | "mul" | "div" | "min" | "max" | "copysign" if is_64 => {
+                let v = match op {
+                    "add" => x64 + y64,
+                    "sub" => x64 - y64,
+                    "mul" => x64 * y64,
+                    "div" => x64 / y64,
+                    "min" => wasm_min_max_f64(x64, y64, true),
+                    "max" => wasm_min_max_f64(x64, y64, false),
+                    _ => x64.copysign(y64),
+                };
+                (
+                    format!("f64.{op}"),
+                    vec![Value::F64(x64.to_bits()), Value::F64(y64.to_bits())],
+                    Ok(Value::F64(v.to_bits())),
+                )
+            }
+            "add" | "sub" | "mul" | "div" | "min" | "max" | "copysign" => {
+                let v = match op {
+                    "add" => x32 + y32,
+                    "sub" => x32 - y32,
+                    "mul" => x32 * y32,
+                    "div" => x32 / y32,
+                    // Converting to `f64` and back is exact.
+                    #[allow(clippy::cast_possible_truncation)]
+                    "min" => wasm_min_max_f64(f64::from(x32), f64::from(y32), true) as f32,
+                    #[allow(clippy::cast_possible_truncation)]
+                    "max" => wasm_min_max_f64(f64::from(x32), f64::from(y32), false) as f32,
+                    _ => x32.copysign(y32),
+                };
+                (
+                    format!("f32.{op}"),
+                    vec![Value::F32(x32.to_bits()), Value::F32(y32.to_bits())],
+                    Ok(Value::F32(v.to_bits())),
+                )
+            }
+            "abs" | "neg" | "ceil" | "floor" | "trunc" | "nearest" | "sqrt" if is_64 => {
+                let v = match op {
+                    "abs" => x64.abs(),
+                    "neg" => -x64,
+                    "ceil" => x64.ceil(),
+                    "floor" => x64.floor(),
+                    "trunc" => x64.trunc(),
+                    "nearest" => x64.round_ties_even(),
+                    _ => x64.sqrt(),
+                };
+                (
+                    format!("f64.{op}"),
+                    vec![Value::F64(x64.to_bits())],
+                    Ok(Value::F64(v.to_bits())),
+                )
+            }
+            "abs" | "neg" | "ceil" | "floor" | "trunc" | "nearest" | "sqrt" => {
+                let v = match op {
+                    "abs" => x32.abs(),
+                    "neg" => -x32,
+                    "ceil" => x32.ceil(),
+                    "floor" => x32.floor(),
+                    "trunc" => x32.trunc(),
+                    "nearest" => x32.round_ties_even(),
+                    _ => x32.sqrt(),
+                };
+                (
+                    format!("f32.{op}"),
+                    vec![Value::F32(x32.to_bits())],
+                    Ok(Value::F32(v.to_bits())),
+                )
+            }
+            "eq" | "ne" | "lt" | "gt" | "le" | "ge" => {
+                // Makes equal operands likely.
+                let (y32, y64) = if randoms[3] % 4 == 0 {
+                    (x32, x64)
+                } else {
+                    (y32, y64)
+                };
+                let (wide_x, wide_y) = if is_64 {
+                    (x64, y64)
+                } else {
+                    (f64::from(x32), f64::from(y32))
+                };
+                let v = match op {
+                    "eq" => wide_x == wide_y,
+                    "ne" => wide_x != wide_y,
+                    "lt" => wide_x < wide_y,
+                    "gt" => wide_x > wide_y,
+                    "le" => wide_x <= wide_y,
+                    _ => wide_x >= wide_y,
+                };
+                let args = if is_64 {
+                    vec![Value::F64(x64.to_bits()), Value::F64(y64.to_bits())]
+                } else {
+                    vec![Value::F32(x32.to_bits()), Value::F32(y32.to_bits())]
+                };
+                (
+                    format!("f{}.{op}", if is_64 { 64 } else { 32 }),
+                    args,
+                    Ok(Value::I32(i32::from(v))),
+                )
+            }
+            "trunc_s" | "trunc_u" | "trunc_sat_s" | "trunc_sat_u" => {
+                let signed = op.ends_with('s');
+                let saturating = op.contains("sat");
+                // Every `f32` converts exactly to `f64`.
+                let wide = if is_64 { x64 } else { f64::from(x32) };
+                let (min, max_excl) = match (int_is_64, signed) {
+                    (false, true) => (-2147483648.0, 2147483648.0),
+                    (false, false) => (0.0, 4294967296.0),
+                    (true, true) => (-9223372036854775808.0, 9223372036854775808.0),
+                    (true, false) => (0.0, 18446744073709551616.0),
+                };
+                // Rust's `as` saturates and converts NaNs to 0, like the saturating Wasm
+                // conversions.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let v = match (int_is_64, signed) {
+                    (false, true) => Value::I32(wide as i32),
+                    (false, false) => Value::I32((wide as u32).cast_signed()),
+                    (true, true) => Value::I64(wide as i64),
+                    (true, false) => Value::I64((wide as u64).cast_signed()),
+                };
+                let expected = if saturating {
+                    Ok(v)
+                } else if wide.is_nan() {
+                    Err(Trap::InvalidConversionToInteger)
+                } else if wide.trunc() < min || wide.trunc() >= max_excl {
+                    Err(Trap::IntegerOverflow)
+                } else {
+                    Ok(v)
+                };
+                let export = format!(
+                    "i{}.trunc_{}f{}_{}",
+                    if int_is_64 { 64 } else { 32 },
+                    if saturating { "sat_" } else { "" },
+                    if is_64 { 64 } else { 32 },
+                    if signed { 's' } else { 'u' },
+                );
+                let arg = if is_64 {
+                    Value::F64(x64.to_bits())
+                } else {
+                    Value::F32(x32.to_bits())
+                };
+                (export, vec![arg], expected)
+            }
+            "convert_s" | "convert_u" => {
+                let signed = op.ends_with('s');
+                // Rust's `as` rounds to the nearest, ties to even, like Wasm.
+                #[allow(clippy::cast_precision_loss)]
+                let v = match (is_64, int_is_64, signed) {
+                    (false, false, true) => Value::F32((int32.cast_signed() as f32).to_bits()),
+                    (false, false, false) => Value::F32((int32 as f32).to_bits()),
+                    (false, true, true) => Value::F32((int.cast_signed() as f32).to_bits()),
+                    (false, true, false) => Value::F32((int as f32).to_bits()),
+                    (true, false, true) => Value::F64(f64::from(int32.cast_signed()).to_bits()),
+                    (true, false, false) => Value::F64(f64::from(int32).to_bits()),
+                    (true, true, true) => Value::F64((int.cast_signed() as f64).to_bits()),
+                    (true, true, false) => Value::F64((int as f64).to_bits()),
+                };
+                let arg = if int_is_64 {
+                    Value::I64(int.cast_signed())
+                } else {
+                    Value::I32(int32.cast_signed())
+                };
+                let export = format!(
+                    "f{}.convert_i{}_{}",
+                    if is_64 { 64 } else { 32 },
+                    if int_is_64 { 64 } else { 32 },
+                    if signed { 's' } else { 'u' },
+                );
+                (export, vec![arg], Ok(v))
+            }
+            "demote_promote" if is_64 => {
+                #[allow(clippy::cast_possible_truncation)]
+                let v = x64 as f32;
+                (
+                    String::from("f32.demote_f64"),
+                    vec![Value::F64(x64.to_bits())],
+                    Ok(Value::F32(v.to_bits())),
+                )
+            }
+            "demote_promote" => (
+                String::from("f64.promote_f32"),
+                vec![Value::F32(x32.to_bits())],
+                Ok(Value::F64(f64::from(x32).to_bits())),
+            ),
+            "reinterpret" => match (is_64, int_is_64) {
+                (false, false) => (
+                    String::from("i32.reinterpret_f32"),
+                    vec![Value::F32(x32.to_bits())],
+                    Ok(Value::I32(x32.to_bits().cast_signed())),
+                ),
+                (true, false) => (
+                    String::from("i64.reinterpret_f64"),
+                    vec![Value::F64(x64.to_bits())],
+                    Ok(Value::I64(x64.to_bits().cast_signed())),
+                ),
+                (false, true) => (
+                    String::from("f32.reinterpret_i32"),
+                    vec![Value::I32(int32.cast_signed())],
+                    Ok(Value::F32(int32)),
+                ),
+                (true, true) => (
+                    String::from("f64.reinterpret_i64"),
+                    vec![Value::I64(int.cast_signed())],
+                    Ok(Value::F64(int)),
+                ),
+            },
+            _ => {
+                let x = f64::from(x32);
+                let first = (x + y64 * 1.5 + 0.0 + -0.25) * 2.0;
+                let v = if y64.is_nan() { 0.0 } else { first + (x + y64) };
+                (
+                    String::from("across_calls"),
+                    vec![Value::F32(x32.to_bits()), Value::F64(y64.to_bits())],
+                    Ok(Value::F64(v.to_bits())),
+                )
+            }
+        };
+
+        // Instructions that never modify the bits of NaNs.
+        let exact = matches!(op, "abs" | "neg" | "copysign" | "reinterpret");
+        match (run(&mut instance, &export, &args), expected) {
+            (Ok(values), Ok(expected)) => {
+                let [value] = values[..] else {
+                    panic!("{export} {args:?} {values:?}")
+                };
+                let matches = match (value, expected) {
+                    (Value::F32(a), Value::F32(b)) if !exact => {
+                        a == b || (f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan())
+                    }
+                    (Value::F64(a), Value::F64(b)) if !exact => {
+                        a == b || (f64::from_bits(a).is_nan() && f64::from_bits(b).is_nan())
+                    }
+                    _ => value == expected,
+                };
+                assert!(
+                    matches,
+                    "{export} {args:?}: got {value:?}, expected {expected:?}"
+                );
+            }
+            (Err(Error::Trap(trap)), Err(expected)) => {
+                assert_eq!(trap, expected, "{export} {args:?}")
+            }
+            (result, expected) => {
+                panic!("{export} {args:?}: got {result:?}, expected {expected:?}")
+            }
+        }
+    }
+}
