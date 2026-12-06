@@ -1,21 +1,21 @@
 message =
-    udp-ipv4-message /
     udp-ipv6-message /
+    udp-ipv4-message /
     [ next-incoming-request, next-incoming-response ]
 
 ; When sent as a notification, asks for a UDP datagram to be sent.
 ; When returned in response to `next-incoming-request`, a UDP datagram that has been received.
-udp-ipv4-message = [
+udp-ipv6-message = [
     local-port: 0..65535,
-    remote-address: bytes .size 4,
+    remote-address: bytes .size 16,
     remote-port: 0..65535,
     payload: bytes,
 ]
 
-; Same as `udp-ipv4-message`, but for IPv6.
-udp-ipv6-message = [
+; See `udp-ipv6-message`.
+udp-ipv4-message = [
     local-port: 0..65535,
-    remote-address: bytes .size 16,
+    remote-address: bytes .size 4,
     remote-port: 0..65535,
     payload: bytes,
 ]
@@ -25,4 +25,4 @@ next-incoming-request = [
     local-port: 0..65535,
 ]
 
-next-incoming-response = udp-ipv4-message / udp-ipv6-message
+next-incoming-response = udp-ipv6-message / udp-ipv4-message
