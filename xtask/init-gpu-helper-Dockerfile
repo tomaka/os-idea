@@ -15,8 +15,9 @@ RUN apk add --no-cache \
     pax-utils \
     rustup
 
-# `init-gpu-helper` uses `core::mem::DropGuard`, which the Rust packaged by Alpine doesn't have.
-RUN rustup-init -y --profile minimal --default-toolchain nightly
+# `init-gpu-helper` uses `core::mem::DropGuard`, which is more recent than the Rust packaged by
+# Alpine.
+RUN rustup-init -y --profile minimal --default-toolchain stable
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 # Not every Mesa driver and firmware family is necessarily packaged separately by Alpine.
