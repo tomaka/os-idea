@@ -197,6 +197,9 @@ pub fn run(config: Config) -> ! {
             {
                 println!("Invalid notification on the test interface");
             }
+            // The `test` interface doesn't keep any state about its users.
+            executor::RunOutcome::NativeUserConnected { .. }
+            | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.
             executor::RunOutcome::NativeRequest { .. }
             | executor::RunOutcome::NativeNotification { .. } => unreachable!(),
