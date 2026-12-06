@@ -94,3 +94,185 @@ pub fn gpus_by_preference() -> Vec<Gpu> {
 
     gpus.into_iter().map(|(_, gpu)| gpu).collect::<Vec<_>>()
 }
+
+mod helper_protocol {
+    interface_bindings::interface_bindings_definitions_only!("../init-gpu-helper/protocol.cddl");
+}
+
+/// `init-gpu-helper` process responsible for one GPU. The process is restarted if it crashes.
+///
+/// The helper is a dynamically-linked executable stored at `/boot/gpu/init-gpu-helper`, and its
+/// dynamic loader and shared libraries, including the Vulkan drivers, are in `/boot/gpu/lib`.
+/// The dynamic loader is executed directly, so that the path to the dynamic loader written in
+/// the executable doesn't need to exist.
+pub struct GpuHelper {
+    /// GPU the helper is responsible for.
+    gpu: Gpu,
+    /// The running process and the socket connected to it, or `None` if the helper has been
+    /// given up on.
+    process: Option<(std::process::Child, std::os::unix::net::UnixDatagram)>,
+    /// Number of times the process has been restarted.
+    num_restarts: u32,
+}
+
+impl GpuHelper {
+    /// Starts the helper responsible for the given GPU.
+    ///
+    /// If starting the process fails, the error is printed and the returned helper is given up
+    /// on.
+    pub fn spawn(gpu: Gpu) -> Self {
+        let mut helper = GpuHelper {
+            gpu,
+            process: None,
+            num_restarts: 0,
+        };
+        helper.process = helper.start_process();
+        helper
+    }
+
+    /// Returns the file descriptor of the socket connected to the process, which becomes
+    /// readable when [`GpuHelper::process_events`] should be called. Returns `None` if the
+    /// helper has been given up on.
+    #[inline]
+    pub fn socket_fd(&self) -> Option<std::os::fd::RawFd> {
+        self.process
+            .as_ref()
+            .map(|(_, socket)| std::os::fd::AsRawFd::as_raw_fd(socket))
+    }
+
+    /// Processes the messages sent by the process, and restarts the process if it has exited.
+    /// Never blocks.
+    pub fn process_events(&mut self) {
+        let mut buffer = alloc::vec![0u8; 65536];
+        loop {
+            let Some((child, socket)) = &mut self.process else {
+                return;
+            };
+
+            match socket.recv(&mut buffer) {
+                Ok(0) => {}
+                Ok(len) => {
+                    match helper_protocol::protocol::PhysicalDevicesNotification::decode(
+                        &buffer[..len],
+                    ) {
+                        Ok(notification) => {
+                            for device in notification.devices {
+                                println!(
+                                    "GPU {}: {} with {} (PCI ID {:04x}:{:04x})",
+                                    self.gpu
+                                        .pci_address
+                                        .as_deref()
+                                        .unwrap_or("(no PCI address)"),
+                                    device.name,
+                                    notification.driver,
+                                    device.vendor_id,
+                                    device.device_id
+                                );
+                            }
+                        }
+                        Err(err) => println!("Invalid message from init-gpu-helper: {err:?}"),
+                    }
+                    continue;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => println!("Failed to receive from init-gpu-helper: {err}"),
+            }
+
+            // The socket has been closed or has failed, meaning that the process has exited or
+            // is about to.
+            let status = child.wait();
+            println!(
+                "init-gpu-helper for GPU {} has exited: {status:?}",
+                self.gpu
+                    .pci_address
+                    .as_deref()
+                    .unwrap_or("(no PCI address)")
+            );
+            // Exit code 1 means that no driver supports the GPU, in which case restarting is
+            // pointless. Also give up after too many crashes.
+            // TODO: answer the pending requests with a device-lost error once requests exist
+            let unsupported = status.is_ok_and(|status| status.code() == Some(1));
+            if unsupported || self.num_restarts >= 5 {
+                self.process = None;
+                return;
+            }
+            self.num_restarts += 1;
+            self.process = self.start_process();
+        }
+    }
+
+    /// Starts the process. Returns `None` and prints the error if it fails.
+    fn start_process(&self) -> Option<(std::process::Child, std::os::unix::net::UnixDatagram)> {
+        // `fds[0]` is kept by `init`, and `fds[1]` is passed to the process.
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid writable buffer of two file descriptors.
+        if let Err(err) = unsafe {
+            syscalls::syscall!(
+                syscalls::Sysno::socketpair,
+                1usize,               // AF_UNIX
+                5usize | 0o2_000_000, // SOCK_SEQPACKET | SOCK_CLOEXEC
+                0usize,
+                fds.as_mut_ptr()
+            )
+        } {
+            println!("Failed to create socket for init-gpu-helper: {err}");
+            return None;
+        }
+        // SAFETY: the file descriptors have just been created and are owned by nothing else.
+        let (ours, theirs) = unsafe {
+            (
+                <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[0]),
+                <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fds[1]),
+            )
+        };
+        let theirs_raw = std::os::fd::AsRawFd::as_raw_fd(&theirs);
+
+        let mut command = std::process::Command::new("/boot/gpu/lib/ld-musl-x86_64.so.1");
+        command
+            .args([
+                "--library-path",
+                "/boot/gpu/lib",
+                "/boot/gpu/init-gpu-helper",
+            ])
+            .env_clear()
+            // There is no writable directory where the driver could store its shader cache.
+            .env("MESA_SHADER_CACHE_DISABLE", "true")
+            .stdin(std::process::Stdio::null());
+        if let Some(pci_address) = &self.gpu.pci_address {
+            command.args(["--pci-address", pci_address]);
+        }
+        command.args(self.gpu.icds);
+        // SAFETY: the closure only performs system calls that are async-signal-safe.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
+                // Make the socket available as file descriptor 3, without `FD_CLOEXEC`.
+                // `dup2` clears `FD_CLOEXEC` on the new file descriptor, but does nothing if
+                // both file descriptors are equal.
+                let result = if theirs_raw == 3 {
+                    syscalls::syscall!(syscalls::Sysno::fcntl, 3usize, 2usize, 0usize) // F_SETFD
+                } else {
+                    syscalls::syscall!(syscalls::Sysno::dup2, theirs_raw, 3usize)
+                };
+                result
+                    .map(|_| ())
+                    .map_err(|err| std::io::Error::from_raw_os_error(err.into_raw()))
+            })
+        };
+
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                println!("Failed to start init-gpu-helper: {err}");
+                return None;
+            }
+        };
+        drop(theirs);
+
+        let socket = std::os::unix::net::UnixDatagram::from(ours);
+        if let Err(err) = socket.set_nonblocking(true) {
+            println!("Failed to configure socket of init-gpu-helper: {err}");
+        }
+        Some((child, socket))
+    }
+}

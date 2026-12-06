@@ -8,6 +8,17 @@ mod timer_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
 }
 
+/// Mirror of the `pollfd` structure of the `poll` system call.
+#[repr(C)]
+struct PollFd {
+    /// File descriptor to watch.
+    fd: i32,
+    /// Events to watch for.
+    events: i16,
+    /// Events that have happened, written by the kernel.
+    revents: i16,
+}
+
 /// Configuration passed to [`run`].
 pub struct Config {
     /// Secret key of the program.
@@ -108,14 +119,17 @@ pub fn run(config: Config) -> ! {
         std::path::Path::new("/boot/modules"),
         std::path::Path::new("/boot/firmware"),
     );
-    let gpus = gpu::gpus_by_preference();
-    for gpu in &gpus {
-        println!(
-            "GPU {}: Vulkan drivers {:?}",
-            gpu.pci_address.as_deref().unwrap_or("(no PCI address)"),
-            gpu.icds
-        );
-    }
+    let mut gpu_helpers = gpu::gpus_by_preference()
+        .into_iter()
+        .map(|gpu| {
+            println!(
+                "GPU {}: Vulkan drivers {:?}",
+                gpu.pci_address.as_deref().unwrap_or("(no PCI address)"),
+                gpu.icds
+            );
+            gpu::GpuHelper::spawn(gpu)
+        })
+        .collect::<Vec<_>>();
 
     let available_programs = scan_available_programs_unordered(std::path::Path::new("/boot"))
         .collect::<hashbrown::HashSet<_, fnv::FnvBuildHasher>>();
@@ -208,13 +222,48 @@ pub fn run(config: Config) -> ! {
 
         match executor.run() {
             executor::RunOutcome::Ran => {}
-            executor::RunOutcome::Idle => match timers.first_key_value() {
-                Some(((deadline, _), _)) => {
-                    std::thread::sleep(deadline.saturating_duration_since(now))
+            executor::RunOutcome::Idle => {
+                // Sleep until the next timer deadline or until a GPU helper has something to
+                // report.
+                // TODO: also check the GPU helpers when the executor is busy
+                let timeout_ms = match timers.first_key_value() {
+                    Some(((deadline, _), _)) => usize::try_from(
+                        deadline
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .saturating_add(1)
+                            .min(i32::MAX.unsigned_abs().into()),
+                    )
+                    .unwrap_or_else(|_| unreachable!()),
+                    // Negative value as an `int`, which means no timeout.
+                    None => usize::MAX,
+                };
+                let mut poll_fds = gpu_helpers
+                    .iter()
+                    .filter_map(|helper| helper.socket_fd())
+                    .map(|fd| PollFd {
+                        fd,
+                        events: 0x1, // POLLIN
+                        revents: 0,
+                    })
+                    .collect::<Vec<_>>();
+                // SAFETY: `poll_fds` is a valid array of `pollfd` structures of the given
+                // length.
+                if let Err(err) = unsafe {
+                    syscalls::syscall!(
+                        syscalls::Sysno::poll,
+                        poll_fds.as_mut_ptr(),
+                        poll_fds.len(),
+                        timeout_ms
+                    )
+                } && err != syscalls::Errno::EINTR
+                {
+                    println!("poll failed: {err}");
                 }
-                // As PID 1, exiting would make the kernel panic. Pause forever instead.
-                None => std::thread::park(),
-            },
+                for helper in &mut gpu_helpers {
+                    helper.process_events();
+                }
+            }
             executor::RunOutcome::NativeRequest {
                 interface,
                 sender,
