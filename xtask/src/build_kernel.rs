@@ -20,11 +20,13 @@ use std::{
 /// (the kernel source archive, the Dockerfile, and this source file which contains the kernel
 /// configuration).
 ///
-/// Returns the path to the `bzImage`.
+/// The kernel modules are installed in `target/kernel/modules`, which contains `modules.dep`,
+/// `modules.alias`, and the `.ko` files at the paths listed in `modules.dep`. They can only be
+/// loaded by the `bzImage` built alongside them.
 pub fn build_kernel(
     multi: &indicatif::MultiProgress,
     project_root: impl AsRef<Path>,
-) -> Result<PathBuf, io::Error> {
+) -> Result<KernelBuildOutput, io::Error> {
     let project_root = project_root.as_ref();
     let bar = multi.add(indicatif::ProgressBar::new_spinner());
     bar.set_style(
@@ -37,6 +39,7 @@ pub fn build_kernel(
     let kernel_tar = project_root.join("xtask").join("linux-7.0.tar.gz");
     let artifacts = out_dir.join("build-artifacts.tar.gz");
     let bzimage = out_dir.join("bzImage");
+    let modules = out_dir.join("modules");
 
     let inputs = [
         kernel_tar.clone(),
@@ -46,9 +49,11 @@ pub fn build_kernel(
             .join("src")
             .join("build_kernel.rs"),
     ];
-    if is_up_to_date(&bzimage, &inputs)? {
+    // The modules are extracted before the `bzImage`, so their presence doesn't need to be
+    // compared with the inputs.
+    if modules.is_dir() && is_up_to_date(&bzimage, &inputs)? {
         bar.finish_with_message("up to date");
-        return Ok(bzimage);
+        return Ok(KernelBuildOutput { bzimage, modules });
     }
 
     fs::create_dir_all(&out_dir)?;
@@ -59,7 +64,13 @@ pub fn build_kernel(
 
         // TODO: better image tag? don't use a tag at all?
         bar.set_message("building Docker image");
-        build_image(&bar, &docker, "kernel-builder:latest".to_string()).await?;
+        build_image(
+            &bar,
+            &docker,
+            include_bytes!("../kernel-builder-Dockerfile"),
+            "kernel-builder:latest".to_string(),
+        )
+        .await?;
         bar.set_message("building kernel");
         actually_build_kernel(
             &bar,
@@ -71,6 +82,51 @@ pub fn build_kernel(
         .await
     })?;
 
+    // Extract the modules. The archive contains them under
+    // `modules-install/lib/modules/<kernel release>/`, and the kernel release component is
+    // removed.
+    bar.set_message("extracting modules");
+    let modules_tmp = out_dir.join("modules.tmp");
+    if modules_tmp.exists() {
+        fs::remove_dir_all(&modules_tmp)?;
+    }
+    fs::create_dir_all(&modules_tmp)?;
+    {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(io::BufReader::new(
+            fs::File::open(&artifacts)?,
+        )));
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry.path()?.into_owned();
+            let Ok(relative) = path.strip_prefix("modules-install/lib/modules") else {
+                continue;
+            };
+            // Skip the kernel release component.
+            let relative = relative.components().skip(1).collect::<PathBuf>();
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            let destination = modules_tmp.join(&relative);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            entry.unpack(&destination)?;
+        }
+    }
+    if !modules_tmp.join("modules.dep").is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "modules.dep not found in the kernel build artifacts",
+        ));
+    }
+    if modules.exists() {
+        fs::remove_dir_all(&modules)?;
+    }
+    fs::rename(&modules_tmp, &modules)?;
+
     // The `bzImage` acts as the stamp file and is thus written last, atomically, so that an
     // interrupted build never leaves an up-to-date-looking `bzImage`.
     bar.set_message("extracting bzImage");
@@ -79,11 +135,19 @@ pub fn build_kernel(
     fs::rename(&tmp, &bzimage)?;
     bar.finish_with_message("done");
 
-    Ok(bzimage)
+    Ok(KernelBuildOutput { bzimage, modules })
+}
+
+/// Outcome of [`build_kernel`].
+pub struct KernelBuildOutput {
+    /// Path to the `bzImage`.
+    pub bzimage: PathBuf,
+    /// Path to the directory containing the kernel modules. See [`build_kernel`].
+    pub modules: PathBuf,
 }
 
 /// Returns `true` if `output` exists and is at least as recent as all of the `inputs`.
-fn is_up_to_date(output: &Path, inputs: &[PathBuf]) -> Result<bool, io::Error> {
+pub fn is_up_to_date(output: &Path, inputs: &[PathBuf]) -> Result<bool, io::Error> {
     let output_mtime = match fs::metadata(output) {
         Ok(m) => m.modified()?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -101,23 +165,21 @@ fn is_up_to_date(output: &Path, inputs: &[PathBuf]) -> Result<bool, io::Error> {
     Ok(output_mtime >= newest_input)
 }
 
-/// Builds the Docker image used to build the Linux kernel, and gives it the given image tag.
+/// Builds a Docker image from the given Dockerfile, and gives it the given image tag.
 ///
-/// Assumes that we are within tokio, which we are because this is a private function not
-/// called from outside this module.
+/// Must be called from within a tokio runtime.
 ///
-/// The output of the build is passed through `multi`, and each line is also shown as the
-/// message of `bar`.
-async fn build_image(
+/// Each line of the output of the build is shown as the message of `bar`.
+pub async fn build_image(
     bar: &indicatif::ProgressBar,
     docker: &bollard::Docker,
+    dockerfile_content: &[u8],
     image_tag: String,
 ) -> Result<(), io::Error> {
     let mut header = tar::Header::new_gnu();
     header.set_size(0);
     header.set_cksum();
 
-    let dockerfile_content = include_bytes!("../kernel-builder-Dockerfile");
     let mut header = tar::Header::new_gnu();
     header.set_size(dockerfile_content.len() as u64);
     header.set_mode(0o644);
@@ -216,8 +278,14 @@ async fn actually_build_kernel(
                         ./scripts/config --file /root/build/.config --enable BUILTIN_DTB && \
                         ./scripts/config --file /root/build/.config --enable CMDLINE_BOOL && \
                         ./scripts/config --file /root/build/.config --set-str CMDLINE "initrd=\initramfs.cpio.gz console=ttyS0 sysctl.debug.exception-trace=0" && \
+                        ./scripts/config --file /root/build/.config --enable MODULES --disable MODULE_COMPRESS && \
+                        ./scripts/config --file /root/build/.config --enable FW_LOADER_COMPRESS --enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD && \
+                        ./scripts/config --file /root/build/.config --enable DRM --enable VIRTIO_MENU --enable VIRTIO_PCI --enable DRM_VIRTIO_GPU && \
+                        ./scripts/config --file /root/build/.config --module DRM_AMDGPU --module DRM_I915 --module DRM_XE --module DRM_NOUVEAU && \
                         make O=/root/build olddefconfig && \
                         make O=/root/build -j4 && \
+                        rm -rf /root/build/modules-install && \
+                        make O=/root/build INSTALL_MOD_PATH=/root/build/modules-install INSTALL_MOD_STRIP=1 modules_install && \
                         echo "Compressing build artifacts" && \
                         tar -czf /root/artifactz.tar.gz -C /root/build --transform 's|^\./||' . && \
                         mv /root/artifactz.tar.gz /root/build-out/{build_artifacts_file}"#,

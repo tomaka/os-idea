@@ -1,0 +1,17 @@
+; Messages sent between `init` and `init-gpu-helper` over the socket that `init` passes to the
+; helper as file descriptor 3. This is an implementation detail of `init` and not a Redshirt
+; interface, so it can change at any time.
+message = physical-devices-notification
+
+; Sent once by the helper to `init` after it has loaded the Vulkan driver. Lists the physical
+; devices of the driver that correspond to the GPU the helper is responsible for.
+physical-devices-notification = [
+    driver: tstr,
+    devices: [ * physical-device ],
+]
+
+physical-device = [
+    name: tstr,
+    vendor-id: uint,
+    device-id: uint,
+]

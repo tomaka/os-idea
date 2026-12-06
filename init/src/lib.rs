@@ -1,6 +1,23 @@
 extern crate alloc;
 
 mod alloc_mmap;
+mod gpu;
+mod kernel_modules;
+
+mod timer_interface {
+    interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
+}
+
+/// Mirror of the `pollfd` structure of the `poll` system call.
+#[repr(C)]
+struct PollFd {
+    /// File descriptor to watch.
+    fd: i32,
+    /// Events to watch for.
+    events: i16,
+    /// Events that have happened, written by the kernel.
+    revents: i16,
+}
 
 // TODO: the `test` interface is temporary, and should eventually be removed
 mod test_interface {
@@ -21,8 +38,8 @@ pub struct Config {
 pub fn run(config: Config) -> ! {
     // The programs are stored on the boot partition, which is mounted read-only at `/boot`.
     // In order to find it, mount `sysfs` and `devtmpfs`, then look for the block device whose
-    // GPT partition name is `boot`.
-    for directory in ["/sys", "/boot"] {
+    // GPT partition name is `boot`. `/proc` is needed in order to configure the kernel.
+    for directory in ["/sys", "/proc", "/boot"] {
         match std::fs::create_dir(directory) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -42,6 +59,19 @@ pub fn run(config: Config) -> ! {
         )
     } {
         println!("Failed to mount /sys: {err}");
+    }
+    // SAFETY: see above.
+    if let Err(err) = unsafe {
+        syscalls::syscall!(
+            syscalls::Sysno::mount,
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            0usize,
+            0usize
+        )
+    } {
+        println!("Failed to mount /proc: {err}");
     }
     // SAFETY: see above.
     if let Err(err) = unsafe {
@@ -90,6 +120,22 @@ pub fn run(config: Config) -> ! {
         None => println!("Boot partition not found"),
     }
 
+    kernel_modules::load_gpu_modules(
+        std::path::Path::new("/boot/modules"),
+        std::path::Path::new("/boot/firmware"),
+    );
+    let mut gpu_helpers = gpu::gpus_by_preference()
+        .into_iter()
+        .map(|gpu| {
+            println!(
+                "GPU {}: Vulkan drivers {:?}",
+                gpu.pci_address.as_deref().unwrap_or("(no PCI address)"),
+                gpu.icds
+            );
+            gpu::GpuHelper::spawn(gpu)
+        })
+        .collect::<Vec<_>>();
+
     let available_programs = scan_available_programs_unordered(std::path::Path::new("/boot"))
         .collect::<hashbrown::HashSet<_, fnv::FnvBuildHasher>>();
 
@@ -100,6 +146,12 @@ pub fn run(config: Config) -> ! {
     // `init` itself is the handler of the interfaces implemented natively.
     let executor = {
         let mut executor_builder = executor::ExecutorBuilder::new();
+        executor_builder
+            .register_native_interface(
+                timer_interface::timer::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
         // TODO: the `test` interface is temporary, and should eventually be removed
         executor_builder
             .register_native_interface(
@@ -165,14 +217,92 @@ pub fn run(config: Config) -> ! {
         }
     }
 
-    // Run the instances until none of them is ready, answering the requests sent on the
-    // interfaces implemented natively.
-    // TODO: once an interface implemented natively can answer later, sleep instead of exiting
-    // the loop when the executor is idle
+    // Requests sent on the timer interface and not answered yet, indexed by the moment when
+    // they must be answered. The `u64` is a counter that makes keys unique.
+    let mut timers =
+        alloc::collections::BTreeMap::<(std::time::Instant, u64), ([u8; 32], u32)>::new();
+    let mut next_timer_key = 0u64;
+
+    // Event loop. Runs the instances that are ready, answers the requests sent on the
+    // interfaces implemented natively, and sleeps when nothing is ready.
     loop {
+        let now = std::time::Instant::now();
+        while let Some(entry) = timers.first_entry() {
+            if entry.key().0 > now {
+                break;
+            }
+            let (requester, id) = entry.remove();
+            let mut response = Vec::new();
+            timer_interface::timer::WakeUpInResponse {}
+                .encode_into(|bytes| response.extend_from_slice(bytes));
+            executor.respond_native(&timer_interface::timer::HASH, &requester, id, response);
+        }
+
         match executor.run() {
             executor::RunOutcome::Ran => {}
-            executor::RunOutcome::Idle => break,
+            executor::RunOutcome::Idle => {
+                // Sleep until the next timer deadline or until a GPU helper has something to
+                // report.
+                // TODO: also check the GPU helpers when the executor is busy
+                let timeout_ms = match timers.first_key_value() {
+                    Some(((deadline, _), _)) => usize::try_from(
+                        deadline
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .saturating_add(1)
+                            .min(i32::MAX.unsigned_abs().into()),
+                    )
+                    .unwrap_or_else(|_| unreachable!()),
+                    // Negative value as an `int`, which means no timeout.
+                    None => usize::MAX,
+                };
+                let mut poll_fds = gpu_helpers
+                    .iter()
+                    .filter_map(|helper| helper.socket_fd())
+                    .map(|fd| PollFd {
+                        fd,
+                        events: 0x1, // POLLIN
+                        revents: 0,
+                    })
+                    .collect::<Vec<_>>();
+                // SAFETY: `poll_fds` is a valid array of `pollfd` structures of the given
+                // length.
+                if let Err(err) = unsafe {
+                    syscalls::syscall!(
+                        syscalls::Sysno::poll,
+                        poll_fds.as_mut_ptr(),
+                        poll_fds.len(),
+                        timeout_ms
+                    )
+                } && err != syscalls::Errno::EINTR
+                {
+                    println!("poll failed: {err}");
+                }
+                for helper in &mut gpu_helpers {
+                    helper.process_events();
+                }
+            }
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
+            } if interface == timer_interface::timer::HASH => {
+                match timer_interface::timer::WakeUpInRequest::decode(&message) {
+                    Ok(timer_interface::timer::WakeUpInRequest(nanoseconds)) => {
+                        // A deadline too far in the future to be represented is never reached,
+                        // and the request is thus never answered.
+                        if let Some(deadline) =
+                            now.checked_add(core::time::Duration::from_nanos(nanoseconds))
+                        {
+                            timers.insert((deadline, next_timer_key), (sender, id));
+                            next_timer_key = next_timer_key.wrapping_add(1);
+                        }
+                    }
+                    // TODO: kill the sender?
+                    Err(err) => println!("Invalid timer request: {err:?}"),
+                }
+            }
             // TODO: the `test` interface is temporary, and should eventually be removed
             executor::RunOutcome::NativeRequest {
                 interface,
@@ -197,18 +327,22 @@ pub fn run(config: Config) -> ! {
             {
                 println!("Invalid notification on the test interface");
             }
-            // The `test` interface doesn't keep any state about its users.
+            // The `timer` interface doesn't have any notification.
+            // TODO: kill the sender?
+            executor::RunOutcome::NativeNotification { interface, .. }
+                if interface == timer_interface::timer::HASH =>
+            {
+                println!("Invalid notification on the timer interface");
+            }
+            // Neither the `test` nor the `timer` interface needs to track its users. The timers
+            // of a terminated user are left in place, as the executor discards responses sent
+            // to instances that no longer exist.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.
             executor::RunOutcome::NativeRequest { .. }
             | executor::RunOutcome::NativeNotification { .. } => unreachable!(),
         }
-    }
-
-    // As PID 1, exiting would make the kernel panic. Pause forever instead.
-    loop {
-        std::thread::park();
     }
 }
 
