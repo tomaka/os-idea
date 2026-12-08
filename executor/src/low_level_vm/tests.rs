@@ -108,10 +108,13 @@ fn random_operations() {
         }
     }
 
-    let module = Builder::new(&wasm, Mmap::read_write_exec())
-        .build()
+    let module = Mmap::read_write_exec()
+        .with_jit_write_access(|alloc| Builder::new(&wasm, alloc).build())
         .unwrap_or_else(|err| panic!("{err}"));
-    let mut instance = Instance::new(&module, Mmap::read_write(), Mmap::read_write())
+    // Wasm stack of 1 MiB.
+    let mut stack = Vec::with_capacity_in(131_072, Mmap::read_write());
+    stack.resize(131_072, 0u64);
+    let mut instance = Instance::new(&module, stack.into_boxed_slice(), Mmap::read_write())
         .unwrap_or_else(|err| panic!("{err}"));
 
     // Expected content of the linear memory.
@@ -141,7 +144,7 @@ fn random_operations() {
                 );
             }
             1 => {
-                // Deep enough to grow the Wasm stack many times.
+                // Deep enough to use a large part of the Wasm stack.
                 let n = i32::try_from(a % 10000).unwrap_or_else(|_| unreachable!());
                 let result = run(&mut instance, "sum_with_host", &[Value::I32(n)]);
                 assert_eq!(
@@ -562,10 +565,13 @@ fn random_float_operations() {
         }
     }
 
-    let module = Builder::new(&wasm, Mmap::read_write_exec())
-        .build()
+    let module = Mmap::read_write_exec()
+        .with_jit_write_access(|alloc| Builder::new(&wasm, alloc).build())
         .unwrap_or_else(|err| panic!("{err}"));
-    let mut instance = Instance::new(&module, Mmap::read_write(), Mmap::read_write())
+    // Wasm stack of 1 MiB.
+    let mut stack = Vec::with_capacity_in(131_072, Mmap::read_write());
+    stack.resize(131_072, 0u64);
+    let mut instance = Instance::new(&module, stack.into_boxed_slice(), Mmap::read_write())
         .unwrap_or_else(|err| panic!("{err}"));
 
     let ops = [

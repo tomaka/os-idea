@@ -16,5 +16,10 @@ target-lexicon = { version = "0.13.5", default-features = false }
 wasmparser = { version = "0.249.0", default-features = false, features = ["validate", "features"] }
 
 [dev-dependencies]
-syscalls = { version = "0.8.1", default-features = false }
 wat-to-wasm = { path = "../wat-to-wasm" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+syscalls = { version = "0.8.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = { version = "0.2.186", default-features = false }

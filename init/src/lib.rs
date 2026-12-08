@@ -206,10 +206,13 @@ pub fn run(config: Config) -> ! {
         let public_key =
             x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(private_key));
 
+        // Wasm stack of 1 MiB.
+        let mut stack = Vec::with_capacity_in(131_072, alloc_mmap::Mmap::read_write());
+        stack.resize(131_072, 0u64);
         let instance = executor::InstanceBuilder::new(
             &module,
             public_key.to_bytes(),
-            alloc_mmap::Mmap::read_write(),
+            stack.into_boxed_slice(),
             alloc_mmap::Mmap::read_write(),
         );
         if let Err(err) = instance.build(&executor) {

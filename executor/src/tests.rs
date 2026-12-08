@@ -44,7 +44,9 @@ fn native_interfaces_random() {
         "#
     );
 
-    let Ok(module) = ModuleBuilder::new(&wasm, Mmap::read_write_exec()).build() else {
+    let Ok(module) = Mmap::read_write_exec()
+        .with_jit_write_access(|alloc| ModuleBuilder::new(&wasm, alloc).build())
+    else {
         panic!()
     };
 
@@ -73,18 +75,26 @@ fn native_interfaces_random() {
 
         // The public keys of the handlers of native interfaces can't be used by instances.
         assert!(matches!(
-            InstanceBuilder::new(&module, [0xbb; 32], Mmap::read_write(), Mmap::read_write())
-                .build(&executor),
+            InstanceBuilder::new(
+                &module,
+                [0xbb; 32],
+                Box::new_in([0u64; 16384], Mmap::read_write()),
+                Mmap::read_write()
+            )
+            .build(&executor),
             Err(InstanceBuilderError::DuplicatePublicKey)
         ));
 
         let num_instances = 1 + usize::try_from(rng_state % 16).unwrap_or_else(|_| unreachable!());
         for index in 0..num_instances {
             let public_key = [u8::try_from(index).unwrap_or_else(|_| unreachable!()); 32];
-            let Ok(()) =
-                InstanceBuilder::new(&module, public_key, Mmap::read_write(), Mmap::read_write())
-                    .build(&executor)
-            else {
+            let Ok(()) = InstanceBuilder::new(
+                &module,
+                public_key,
+                Box::new_in([0u64; 16384], Mmap::read_write()),
+                Mmap::read_write(),
+            )
+            .build(&executor) else {
                 panic!()
             };
         }
@@ -279,7 +289,8 @@ fn interface_users_random() {
         "#
     );
 
-    let Ok(handler_module) = ModuleBuilder::new(&handler_wasm, Mmap::read_write_exec()).build()
+    let Ok(handler_module) = Mmap::read_write_exec()
+        .with_jit_write_access(|alloc| ModuleBuilder::new(&handler_wasm, alloc).build())
     else {
         panic!()
     };
@@ -289,7 +300,9 @@ fn interface_users_random() {
         &user_killer_wasm[..],
     ]
     .map(|wasm| {
-        let Ok(module) = ModuleBuilder::new(wasm, Mmap::read_write_exec()).build() else {
+        let Ok(module) = Mmap::read_write_exec()
+            .with_jit_write_access(|alloc| ModuleBuilder::new(wasm, alloc).build())
+        else {
             panic!()
         };
         module
@@ -312,7 +325,7 @@ fn interface_users_random() {
         let Ok(()) = InstanceBuilder::new(
             &handler_module,
             [0x80; 32],
-            Mmap::read_write(),
+            Box::new_in([0u64; 16384], Mmap::read_write()),
             Mmap::read_write(),
         )
         .build(&executor) else {
@@ -334,7 +347,7 @@ fn interface_users_random() {
             let mut instance = InstanceBuilder::new(
                 &user_modules[kind],
                 public_key,
-                Mmap::read_write(),
+                Box::new_in([0u64; 16384], Mmap::read_write()),
                 Mmap::read_write(),
             );
             instance.register_interface_handler([5; 32], [0x80; 32]);
