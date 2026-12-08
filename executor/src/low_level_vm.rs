@@ -30,8 +30,8 @@
 //! # Execution model
 //!
 //! The Wasm code never stores anything on the native stack across calls between Wasm
-//! functions. Instead, each instance owns a *Wasm stack*, which is a buffer allocated with the
-//! allocator passed by the user, and in which each active Wasm function has a frame.
+//! functions. Instead, each instance owns a *Wasm stack*, which is a fixed-size buffer passed by
+//! the user, and in which each active Wasm function has a frame.
 //!
 //! Each compiled Wasm function has the signature `fn(vmctx, resume_idx)` and uses the `tail`
 //! calling convention. A `resume_idx` of 0 starts the function from the beginning, and a
@@ -54,19 +54,19 @@
 //! - The Wasm code executes `memory.grow`. The host gets a [`RunOutcome::MemoryGrow`], can
 //!   grow the memory with [`Instance::grow_memory`], and can later continue the execution with
 //!   [`Instance::resume`].
-//! - The frame of a Wasm function doesn't fit in the Wasm stack. The host grows the Wasm stack,
-//!   or reports a [`Trap::StackOverflow`] if it has reached its maximum size, then continues the
-//!   execution.
-//! - The Wasm code traps. All traps are explicit checks in the compiled code, and no signal
+//! - The Wasm code traps, including when the frame of a Wasm function doesn't fit in the Wasm
+//!   stack. All traps are explicit checks in the compiled code, and no signal
 //!   handler is involved.
 //!
 //! In each case, the code to call in order to continue the execution and its resume index are
 //! written to the `resume_fn` and `resume_idx` fields of the [`VmCtx`].
 //!
 //! The memory of the compiled code, of the Wasm stacks, and of the linear memories is
-//! obtained from implementations of [`Allocator`] passed by the user. [`Instance::grow_memory`]
+//! obtained from implementations of [`Allocator`] passed by the user. The Wasm stack is
+//! passed as an already-allocated `Box<[u64], TStackAlloc>`. [`Instance::grow_memory`]
 //! calls [`Allocator::grow_zeroed`] on the allocator of the linear memory of the instance.
 
+use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 use core::{
     alloc::{Allocator, Layout},
     fmt,
@@ -75,7 +75,6 @@ use core::{
     ptr::{self, NonNull},
     slice,
 };
-use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
 
 use arrayvec::ArrayVec;
 use cranelift_codegen::{
@@ -107,10 +106,6 @@ const NAMESPACE_WASM_FUNC: u32 = 0;
 /// [`build_entry_trampoline`] and [`build_exit_function`].
 const NAMESPACE_HOST: u32 = 1;
 
-/// Maximum size in bytes of the Wasm stack of each instance.
-const MAX_STACK_SIZE: u64 = 1024 * 1024;
-/// Size in bytes of the Wasm stack of each instance when it is first allocated.
-const INITIAL_STACK_SIZE: u64 = 4096;
 /// Alignment of the allocations of the linear memory of each instance.
 const MEMORY_ALIGN: usize = 16;
 
@@ -131,8 +126,8 @@ const IMPORT_IDX_MEMORY_GROW: u32 = u32::MAX;
 const STATUS_FINISHED: u32 = 0;
 /// The Wasm code calls an import or executes `memory.grow`, depending on `import_idx`.
 const STATUS_YIELDED: u32 = 1;
-/// The Wasm stack must be grown to at least `stack_needed` bytes.
-const STATUS_NEED_STACK: u32 = 2;
+/// The frame of a Wasm function doesn't fit in the Wasm stack.
+const STATUS_TRAP_STACK_OVERFLOW: u32 = 2;
 const STATUS_TRAP_UNREACHABLE: u32 = 3;
 const STATUS_TRAP_OUT_OF_BOUNDS: u32 = 4;
 const STATUS_TRAP_DIVISION_BY_ZERO: u32 = 5;
@@ -199,7 +194,7 @@ pub enum Trap {
     DivisionByZero,
     /// The result of a signed integer division doesn't fit in its type.
     IntegerOverflow,
-    /// The Wasm stack of the instance has reached its maximum size.
+    /// The Wasm stack of the instance is too small.
     StackOverflow,
     /// The index passed to `call_indirect` is out of the bounds of the table.
     TableOutOfBounds,
@@ -273,16 +268,12 @@ struct VmCtx {
     /// Address of each compiled function, indexed by function index. Points to the
     /// `func_addrs` field of the [`Module`].
     func_addrs: *const u64,
-    /// Wasm stack. Points to the `stack` field of the [`Instance`]. Can change whenever the
-    /// execution goes back to the host.
+    /// Wasm stack. Points to the `stack` field of the [`Instance`].
     stack_base: *mut u64,
     /// Size in bytes of the Wasm stack.
     stack_len: u64,
     /// Offset in bytes within the Wasm stack of the frame of the function being executed.
     fp: u64,
-    /// Size in bytes that the Wasm stack must have, written by the compiled code before
-    /// returning [`STATUS_NEED_STACK`].
-    stack_needed: u64,
     /// Address of the code to call in order to continue the execution, written by the compiled
     /// code before returning to the host, except when it returns [`STATUS_FINISHED`] or a trap.
     resume_fn: u64,
@@ -1196,7 +1187,8 @@ fn import_wasm_func(builder: &mut FunctionBuilder, func_idx: u32) -> ir::FuncRef
 
 /// An instantiated module, with its own memory, globals, and Wasm stack.
 ///
-/// The Wasm stack is allocated with `TStackAlloc`, and the linear memory with `TMemAlloc`.
+/// The Wasm stack has been allocated with `TStackAlloc`, and the linear memory is allocated with
+/// `TMemAlloc`.
 pub struct Instance<
     TModule: AsRef<Module<TCodeAlloc>>,
     TCodeAlloc: Allocator,
@@ -1208,10 +1200,8 @@ pub struct Instance<
     /// pointer.
     vmctx: *mut VmCtx,
     state: InstanceState,
-    /// Wasm stack, pointed to by the `stack_base` field of `vmctx`. All its slots are
-    /// initialized, in other words its length is the size of the Wasm stack. Its size in bytes
-    /// is never larger than [`MAX_STACK_SIZE`].
-    stack: Vec<u64, TStackAlloc>,
+    /// Wasm stack, pointed to by the `stack_base` field of `vmctx`. Its size never changes.
+    stack: Box<[u64], TStackAlloc>,
     /// Allocator of the linear memory.
     memory_allocator: TMemAlloc,
     // These fields are accessed through raw pointers in `vmctx`.
@@ -1236,17 +1226,18 @@ impl<
     TMemAlloc: Allocator,
 > Instance<TModule, TCodeAlloc, TStackAlloc, TMemAlloc>
 {
-    /// Instantiates the given module. Its Wasm stack is allocated with `stack_allocator`, and
-    /// its linear memory with `memory_allocator`.
+    /// Instantiates the given module. `stack` is used as its Wasm stack, and its linear memory
+    /// is allocated with `memory_allocator`.
     ///
-    /// The Wasm stack is allocated at the first call to [`Instance::call`], and grows as
-    /// needed, up to a fixed maximum size.
+    /// The size of the Wasm stack never changes. When the frames of the Wasm functions being
+    /// executed don't fit in it, the execution traps with [`Trap::StackOverflow`]. The initial
+    /// content of `stack` is irrelevant.
     ///
     /// The linear memory is allocated with [`Allocator::allocate_zeroed`], and
     /// [`Instance::grow_memory`] calls [`Allocator::grow_zeroed`].
     pub fn new(
         module: TModule,
-        stack_allocator: TStackAlloc,
+        mut stack: Box<[u64], TStackAlloc>,
         memory_allocator: TMemAlloc,
     ) -> Result<Self, Error> {
         let module_ref = module.as_ref();
@@ -1287,7 +1278,6 @@ impl<
             .collect::<Vec<u64>>();
 
         let mut values = vec![0u64; module_ref.values_len];
-        let mut stack = Vec::new_in(stack_allocator);
 
         let vmctx = Box::into_raw(Box::new(VmCtx {
             mem_base: memory,
@@ -1298,9 +1288,9 @@ impl<
             tables: module_ref.table_infos.as_ptr(),
             func_addrs: module_ref.func_addrs.as_ptr(),
             stack_base: stack.as_mut_ptr(),
-            stack_len: 0,
+            // The size in bytes of a slice always fits in an `isize`.
+            stack_len: u64::try_from(stack.len() * 8).unwrap_or_else(|_| unreachable!()),
             fp: 0,
-            stack_needed: 0,
             resume_fn: 0,
             resume_idx: 0,
             status: STATUS_FINISHED,
@@ -1355,7 +1345,8 @@ impl<
     ///
     /// If the execution of a previous call is suspended, it is discarded.
     ///
-    /// Returns [`Error::Allocation`] if allocating the Wasm stack fails.
+    /// Returns [`Trap::StackOverflow`] if the Wasm stack is too small to hold even the header of
+    /// the frame of the called function.
     pub fn call(&mut self, export: &str, args: &[Value]) -> Result<RunOutcome, Error> {
         let module = self.module.as_ref();
         let (func_idx, offset) = *module.exports.get(export).ok_or(Error::NoSuchExport)?;
@@ -1366,10 +1357,12 @@ impl<
 
         // The frame of the called function starts at the beginning of the Wasm stack. Its
         // header makes the function return to the exit function.
-        self.grow_stack(FRAME_HEADER_SLOTS * 8)?;
-        self.stack[0] = exit_fn;
-        self.stack[1] = 0;
-        self.stack[2] = 0;
+        let [header_exit_fn, header_resume_idx, header_caller_fp, ..] = &mut self.stack[..] else {
+            return Err(Error::Trap(Trap::StackOverflow));
+        };
+        *header_exit_fn = exit_fn;
+        *header_resume_idx = 0;
+        *header_caller_fp = 0;
         // SAFETY: the Wasm code isn't running, as `self` is borrowed mutably.
         unsafe {
             (*self.vmctx).fp = 0;
@@ -1462,100 +1455,59 @@ impl<
             )
         };
 
-        loop {
-            // SAFETY: `resume_fn` and `resume_idx` designate a location where the execution
-            // can continue, as they have been written either by `Instance::call` or by the
-            // compiled code before it returned to the host with a status other than finished
-            // or a trap. `self.state` tracks whether this is the case.
-            // The Wasm stack and the `VmCtx` outlive the execution.
-            let status = unsafe {
-                entry(vmctx, (*vmctx).resume_fn, (*vmctx).resume_idx);
-                (*vmctx).status
-            };
+        // SAFETY: `resume_fn` and `resume_idx` designate a location where the execution
+        // can continue, as they have been written either by `Instance::call` or by the
+        // compiled code before it returned to the host with a status other than finished
+        // or a trap. `self.state` tracks whether this is the case.
+        // The Wasm stack and the `VmCtx` outlive the execution.
+        let status = unsafe {
+            entry(vmctx, (*vmctx).resume_fn, (*vmctx).resume_idx);
+            (*vmctx).status
+        };
 
-            let trap = match status {
-                STATUS_FINISHED => {
-                    self.state = InstanceState::Idle;
-                    return Ok(RunOutcome::Return(self.read_values(
-                        &self.module.as_ref().funcs[export_func as usize].results,
-                    )));
-                }
-                STATUS_YIELDED if unsafe { (*vmctx).import_idx } == IMPORT_IDX_MEMORY_GROW => {
-                    self.state = InstanceState::SuspendedMemoryGrow { export_func };
-                    // The compiled code has written the zero-extended delta to the first slot
-                    // of the values buffer, which always has at least one slot.
-                    let raw_delta = unsafe { (*vmctx).values.read() };
-                    return Ok(RunOutcome::MemoryGrow {
-                        delta: u32::try_from(raw_delta).unwrap_or_else(|_| unreachable!()),
-                    });
-                }
-                STATUS_YIELDED => {
-                    let import = unsafe { (*vmctx).import_idx };
-                    self.state = InstanceState::Suspended {
-                        export_func,
-                        import,
-                    };
-                    return Ok(RunOutcome::ImportCall {
-                        import,
-                        // `Builder::build` checks that all imports have at most four
-                        // parameters.
-                        args: self.read_values(&self.module.as_ref().funcs[import as usize].params),
-                    });
-                }
-                STATUS_NEED_STACK => match self.grow_stack(unsafe { (*vmctx).stack_needed }) {
-                    Ok(()) => continue,
-                    Err(err) => {
-                        self.state = InstanceState::Idle;
-                        return Err(err);
-                    }
-                },
-                STATUS_TRAP_UNREACHABLE => Trap::Unreachable,
-                STATUS_TRAP_OUT_OF_BOUNDS => Trap::OutOfBounds,
-                STATUS_TRAP_DIVISION_BY_ZERO => Trap::DivisionByZero,
-                STATUS_TRAP_INTEGER_OVERFLOW => Trap::IntegerOverflow,
-                STATUS_TRAP_TABLE_OUT_OF_BOUNDS => Trap::TableOutOfBounds,
-                STATUS_TRAP_INDIRECT_CALL_TO_NULL => Trap::IndirectCallToNull,
-                STATUS_TRAP_BAD_SIGNATURE => Trap::BadSignature,
-                STATUS_TRAP_INVALID_CONVERSION => Trap::InvalidConversionToInteger,
-                // The compiled code only writes the values above.
-                _ => unreachable!(),
-            };
-            self.state = InstanceState::Idle;
-            return Err(Error::Trap(trap));
-        }
-    }
-
-    /// Grows the Wasm stack so that its size is at least `needed` bytes, and updates the
-    /// [`VmCtx`] accordingly. Does nothing if it is already large enough.
-    ///
-    /// Returns [`Trap::StackOverflow`] if `needed` is larger than [`MAX_STACK_SIZE`], and
-    /// [`Error::Allocation`] if the allocation fails.
-    fn grow_stack(&mut self, needed: u64) -> Result<(), Error> {
-        if needed > MAX_STACK_SIZE {
-            return Err(Error::Trap(Trap::StackOverflow));
-        }
-        // Both values fit in a `usize`, as they are at most `MAX_STACK_SIZE`.
-        let needed_slots = usize::try_from(needed.div_ceil(8)).unwrap_or_else(|_| unreachable!());
-        if needed_slots <= self.stack.len() {
-            return Ok(());
-        }
-        let max_slots = usize::try_from(MAX_STACK_SIZE / 8).unwrap_or_else(|_| unreachable!());
-        let initial_slots =
-            usize::try_from(INITIAL_STACK_SIZE / 8).unwrap_or_else(|_| unreachable!());
-        let new_len = needed_slots
-            .max(self.stack.len().saturating_mul(2))
-            .max(initial_slots)
-            .min(max_slots);
-        self.stack
-            .try_reserve_exact(new_len - self.stack.len())
-            .map_err(|_| Error::Allocation)?;
-        self.stack.resize(new_len, 0);
-        // SAFETY: the Wasm code isn't running, as `self` is borrowed mutably.
-        unsafe {
-            (*self.vmctx).stack_base = self.stack.as_mut_ptr();
-            (*self.vmctx).stack_len = u64::try_from(new_len * 8).unwrap_or_else(|_| unreachable!());
-        }
-        Ok(())
+        let trap = match status {
+            STATUS_FINISHED => {
+                self.state = InstanceState::Idle;
+                return Ok(RunOutcome::Return(self.read_values(
+                    &self.module.as_ref().funcs[export_func as usize].results,
+                )));
+            }
+            STATUS_YIELDED if unsafe { (*vmctx).import_idx } == IMPORT_IDX_MEMORY_GROW => {
+                self.state = InstanceState::SuspendedMemoryGrow { export_func };
+                // The compiled code has written the zero-extended delta to the first slot
+                // of the values buffer, which always has at least one slot.
+                let raw_delta = unsafe { (*vmctx).values.read() };
+                return Ok(RunOutcome::MemoryGrow {
+                    delta: u32::try_from(raw_delta).unwrap_or_else(|_| unreachable!()),
+                });
+            }
+            STATUS_YIELDED => {
+                let import = unsafe { (*vmctx).import_idx };
+                self.state = InstanceState::Suspended {
+                    export_func,
+                    import,
+                };
+                return Ok(RunOutcome::ImportCall {
+                    import,
+                    // `Builder::build` checks that all imports have at most four
+                    // parameters.
+                    args: self.read_values(&self.module.as_ref().funcs[import as usize].params),
+                });
+            }
+            STATUS_TRAP_STACK_OVERFLOW => Trap::StackOverflow,
+            STATUS_TRAP_UNREACHABLE => Trap::Unreachable,
+            STATUS_TRAP_OUT_OF_BOUNDS => Trap::OutOfBounds,
+            STATUS_TRAP_DIVISION_BY_ZERO => Trap::DivisionByZero,
+            STATUS_TRAP_INTEGER_OVERFLOW => Trap::IntegerOverflow,
+            STATUS_TRAP_TABLE_OUT_OF_BOUNDS => Trap::TableOutOfBounds,
+            STATUS_TRAP_INDIRECT_CALL_TO_NULL => Trap::IndirectCallToNull,
+            STATUS_TRAP_BAD_SIGNATURE => Trap::BadSignature,
+            STATUS_TRAP_INVALID_CONVERSION => Trap::InvalidConversionToInteger,
+            // The compiled code only writes the values above.
+            _ => unreachable!(),
+        };
+        self.state = InstanceState::Idle;
+        Err(Error::Trap(trap))
     }
 
     /// Writes the given values to the buffer shared with the Wasm code, after checking that
@@ -1758,7 +1710,7 @@ impl<'a> Translator<'a> {
         self.load_frame();
 
         // Check that the frame of the function, plus the header of the frame of a callee, fit
-        // in the Wasm stack. If not, ask the host to grow it, then start again.
+        // in the Wasm stack. If not, trap.
         // TODO: functions that don't call any Wasm function (leaf functions) don't need this
         // check, as their header has been written by the caller, which has already checked
         // that it fits, and they don't save anything in their frame
@@ -1776,21 +1728,7 @@ impl<'a> Translator<'a> {
             .builder
             .ins()
             .icmp(IntCC::UnsignedGreaterThan, needed, stack_len);
-        let need_stack = self.builder.create_block();
-        let body = self.builder.create_block();
-        self.builder.set_cold_block(need_stack);
-        self.builder
-            .ins()
-            .brif(too_small, need_stack, &[], body, &[]);
-        self.builder.switch_to_block(need_stack);
-        self.builder.ins().store(
-            MemFlagsData::trusted(),
-            needed,
-            self.vmctx,
-            offset_of!(VmCtx, stack_needed) as i32,
-        );
-        self.yield_to_host(STATUS_NEED_STACK, 0);
-        self.builder.switch_to_block(body);
+        self.trap_if(too_small, STATUS_TRAP_STACK_OVERFLOW);
 
         // Parameters, passed through the values buffer.
         let funcs = self.funcs;

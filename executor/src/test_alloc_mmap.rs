@@ -1,4 +1,6 @@
 //! Allocator that obtains memory directly from the kernel through `mmap`. Only used in tests.
+//!
+//! Supports Linux and macOS.
 
 #![cfg(test)]
 
@@ -15,6 +17,9 @@ use core::{
 ///
 /// Note that the [`Allocator::shrink`] function is very slow as it is expected to be
 /// never called.
+///
+/// On macOS, executable allocations are mapped with `MAP_JIT`, and must only be written within
+/// [`Mmap::with_jit_write_access`].
 #[derive(Clone, Copy)]
 pub struct Mmap {
     /// Protection flags passed to `mmap`.
@@ -25,8 +30,11 @@ impl Mmap {
     const PROT_READ: usize = 0x1;
     const PROT_WRITE: usize = 0x2;
     const PROT_EXEC: usize = 0x4;
+    #[cfg(target_os = "linux")]
     const MAP_PRIVATE: usize = 0x02;
+    #[cfg(target_os = "linux")]
     const MAP_ANONYMOUS: usize = 0x20;
+    #[cfg(target_os = "linux")]
     const MREMAP_MAYMOVE: usize = 0x1;
     const PAGE_SIZE: usize = 4096;
 
@@ -39,16 +47,39 @@ impl Mmap {
     }
 
     /// Returns an allocator whose allocations are readable, writable, and executable.
+    ///
+    /// On macOS, the allocations must only be written within [`Mmap::with_jit_write_access`].
     // TODO: memory that is both writable and executable is a security weakness; add a way to
     // switch allocations from writable to executable once their content has been written
-    // TODO: this only works on Linux; macOS on Apple Silicon refuses memory that is both
-    // writable and executable unless it is mapped with `MAP_JIT`, and requires toggling
-    // between writable and executable with `pthread_jit_write_protect_np`
     #[inline]
     pub fn read_write_exec() -> Self {
         Mmap {
             prot: Self::PROT_READ | Self::PROT_WRITE | Self::PROT_EXEC,
         }
+    }
+
+    /// Calls `f` with `self` as parameter and returns its output. While `f` runs, the current
+    /// thread can write to the executable allocations, but can't execute them.
+    ///
+    /// On macOS, memory that is both writable and executable must be mapped with `MAP_JIT`,
+    /// and each thread can either write to it or execute it, but not both at the same time.
+    /// This function makes it writable for the current thread with
+    /// `pthread_jit_write_protect_np`, calls `f`, then makes it executable again. On other
+    /// platforms, it simply calls `f`.
+    pub fn with_jit_write_access<T>(self, f: impl FnOnce(Self) -> T) -> T {
+        // SAFETY: this function only changes the permissions of the `MAP_JIT` mappings for
+        // the current thread.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::pthread_jit_write_protect_np(0)
+        };
+        let output = f(self);
+        // SAFETY: same as above.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::pthread_jit_write_protect_np(1)
+        };
+        output
     }
 }
 
@@ -69,6 +100,7 @@ unsafe impl Allocator for Mmap {
 
         // SAFETY: an anonymous mapping at an address chosen by the kernel doesn't affect any
         // existing memory.
+        #[cfg(target_os = "linux")]
         let addr = unsafe {
             syscalls::syscall!(
                 syscalls::Sysno::mmap,
@@ -81,6 +113,32 @@ unsafe impl Allocator for Mmap {
             )
         }
         .map_err(|_| AllocError)?;
+
+        // SAFETY: an anonymous mapping at an address chosen by the kernel doesn't affect any
+        // existing memory.
+        #[cfg(target_os = "macos")]
+        let addr = {
+            let jit_flag = if self.prot & Self::PROT_EXEC != 0 {
+                libc::MAP_JIT
+            } else {
+                0
+            };
+            let prot = libc::c_int::try_from(self.prot).unwrap_or_else(|_| unreachable!());
+            let addr = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    layout.size(),
+                    prot,
+                    libc::MAP_PRIVATE | libc::MAP_ANON | jit_flag,
+                    -1,
+                    0,
+                )
+            };
+            if addr == libc::MAP_FAILED {
+                return Err(AllocError);
+            }
+            addr.expose_provenance()
+        };
 
         let ptr = NonNull::new(ptr::with_exposed_provenance_mut::<u8>(addr)).ok_or(AllocError)?;
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
@@ -99,6 +157,7 @@ unsafe impl Allocator for Mmap {
 
         // SAFETY: the caller guarantees that `ptr` and `layout` designate a mapping that we
         // have returned in `allocate`.
+        #[cfg(target_os = "linux")]
         unsafe {
             let _ = syscalls::syscall!(
                 syscalls::Sysno::munmap,
@@ -106,8 +165,17 @@ unsafe impl Allocator for Mmap {
                 layout.size()
             );
         }
+        // SAFETY: same as above.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            libc::munmap(ptr.as_ptr().cast(), layout.size());
+        }
     }
 
+    // macOS doesn't have `mremap`, and uses the default implementations of `grow`,
+    // `grow_zeroed`, and `shrink`, which allocate a new mapping and copy the content.
+
+    #[cfg(target_os = "linux")]
     unsafe fn grow(
         &self,
         ptr: NonNull<u8>,
@@ -142,6 +210,7 @@ unsafe impl Allocator for Mmap {
         Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()))
     }
 
+    #[cfg(target_os = "linux")]
     #[inline]
     unsafe fn grow_zeroed(
         &self,
@@ -157,6 +226,7 @@ unsafe impl Allocator for Mmap {
         unsafe { self.grow(ptr, old_layout, new_layout) }
     }
 
+    #[cfg(target_os = "linux")]
     unsafe fn shrink(
         &self,
         ptr: NonNull<u8>,

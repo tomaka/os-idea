@@ -1040,8 +1040,8 @@ pub struct InstanceBuilder<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAl
     /// [`InstanceBuilder::register_interface_handler`], in order of registration. Might contain
     /// duplicate interfaces, which are reported by [`InstanceBuilder::build`].
     interface_handlers: Vec<([u8; 32], [u8; 32])>,
-    /// Allocator of the Wasm stack of the instance.
-    stack_allocator: TStackAlloc,
+    /// Wasm stack of the instance.
+    stack: Box<[u64], TStackAlloc>,
     /// Allocator of the linear memory of the instance.
     memory_allocator: TMemAlloc,
 }
@@ -1052,23 +1052,23 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// Initializes a new builder for an instance of the given module, whose public key is
     /// `public_key`.
     ///
-    /// The Wasm stack of the instance is allocated with `stack_allocator`, and its linear
-    /// memory with `memory_allocator`. See [`low_level_vm::Instance::new`] for the constraints
-    /// on these allocators.
+    /// `stack` is used as the Wasm stack of the instance, and its linear memory is allocated
+    /// with `memory_allocator`. The size of `stack` never changes, and the instance traps if
+    /// the Wasm stack overflows. See [`low_level_vm::Instance::new`] for more details.
     ///
     /// Initially, no interface has a handler.
     #[inline]
     pub fn new(
         module: &Module<TCodeAlloc>,
         public_key: [u8; 32],
-        stack_allocator: TStackAlloc,
+        stack: Box<[u64], TStackAlloc>,
         memory_allocator: TMemAlloc,
     ) -> Self {
         InstanceBuilder {
             module: module.clone(),
             public_key,
             interface_handlers: Vec::new(),
-            stack_allocator,
+            stack,
             memory_allocator,
         }
     }
@@ -1152,12 +1152,8 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             }
         }
 
-        let vm = low_level_vm::Instance::new(
-            self.module.inner,
-            self.stack_allocator,
-            self.memory_allocator,
-        )
-        .map_err(InstanceBuilderError::Vm)?;
+        let vm = low_level_vm::Instance::new(self.module.inner, self.stack, self.memory_allocator)
+            .map_err(InstanceBuilderError::Vm)?;
 
         let mailbox = Arc::new(Mailbox {
             queue: crossbeam_queue::SegQueue::new(),
