@@ -1,0 +1,97 @@
+; Gives access to UDP networking. Any number of programs can use this interface. Each program
+; binds the local ports it wants to use, and only receives datagrams sent to these ports.
+;
+; Every message and every response starts with a tag that identifies its type. Tags are unique
+; across the whole interface.
+
+message =
+    [ bind-request, bind-response ] /
+    [ bind-any-request, bind-any-response ] /
+    unbind-notification /
+    udp-ipv6-message /
+    udp-ipv4-message /
+    [ next-incoming-request, next-incoming-response ] /
+    [ next-incoming-on-port-request, next-incoming-on-port-response ]
+
+; Reserves the given local port for the sender, for both IPv4 and IPv6. Once bound, the port is
+; owned by the sender until it is unbound or the sender terminates.
+bind-request = [
+    tag: 0,
+    local-port: 1..65535,
+]
+
+bind-response = [
+    tag: 1,
+    ; `true` if the port is now bound. `false` if it is already in use, by this sender or by
+    ; anyone else.
+    success: bool,
+]
+
+; Reserves a local port chosen by the handler, for both IPv4 and IPv6. See `bind-request`.
+bind-any-request = [
+    tag: 2,
+]
+
+bind-any-response = bound-any / no-port-available
+
+; The port that is now owned by the sender.
+bound-any = [
+    tag: 3,
+    local-port: 1..65535,
+]
+
+; Every local port is in use.
+no-port-available = [
+    tag: 4,
+]
+
+; Releases a port previously bound by the sender. Does nothing if the sender doesn't own this
+; port. Requests waiting for a datagram on this port are answered with `port-not-bound`.
+unbind-notification = [
+    tag: 5,
+    local-port: 1..65535,
+]
+
+; When sent as a notification, asks for a UDP datagram to be sent from `local-port`, which must
+; be bound by the sender. Silently dropped otherwise, or if it can't be sent.
+; When returned in response to `next-incoming-request` or `next-incoming-on-port-request`, a UDP
+; datagram that has been received on `local-port`.
+; A `remote-port` of 0 is invalid when sending, and the datagram is dropped. It can appear in
+; received datagrams, if the remote sent from port 0.
+udp-ipv6-message = [
+    tag: 6,
+    local-port: 1..65535,
+    remote-address: bytes .size 16,
+    remote-port: 0..65535,
+    payload: bytes,
+]
+
+; See `udp-ipv6-message`.
+udp-ipv4-message = [
+    tag: 7,
+    local-port: 1..65535,
+    remote-address: bytes .size 4,
+    remote-port: 0..65535,
+    payload: bytes,
+]
+
+; Waits for the next UDP datagram received on any of the ports bound by the sender. A datagram
+; is delivered to a `next-incoming-on-port-request` for its port in priority.
+next-incoming-request = [
+    tag: 8,
+]
+
+next-incoming-response = udp-ipv6-message / udp-ipv4-message
+
+; Waits for the next UDP datagram received on the given port, which must be bound by the sender.
+next-incoming-on-port-request = [
+    tag: 9,
+    local-port: 1..65535,
+]
+
+next-incoming-on-port-response = udp-ipv6-message / udp-ipv4-message / port-not-bound
+
+; The port isn't bound by the sender, or has been unbound while the request was pending.
+port-not-bound = [
+    tag: 10,
+]
