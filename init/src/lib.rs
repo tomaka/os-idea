@@ -3,6 +3,7 @@ extern crate alloc;
 mod alloc_mmap;
 mod gpu;
 mod kernel_modules;
+pub mod udp;
 
 mod timer_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
@@ -86,6 +87,62 @@ pub fn run(config: Config) -> ! {
     } {
         println!("Failed to mount /dev: {err}");
     }
+    // Bring the loopback network interface up. It is down by default, in which case even
+    // datagrams sent to `::1` or `127.0.0.1` aren't delivered.
+    {
+        // SAFETY: creating a socket doesn't affect the memory of this program.
+        let socket = match unsafe {
+            syscalls::syscall!(
+                syscalls::Sysno::socket,
+                10usize,            // AF_INET6
+                2usize | 0o2000000, // SOCK_DGRAM | SOCK_CLOEXEC
+                0usize
+            )
+        } {
+            Ok(fd) => {
+                let fd = i32::try_from(fd).unwrap_or_else(|_| unreachable!());
+                // SAFETY: `fd` is a newly-created file descriptor that nothing else owns.
+                unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }
+            }
+            Err(err) => panic!("Failed to create a socket to configure `lo`: {err}"),
+        };
+        // Mirror of the `ifreq` structure, where the union is the `ifr_flags` field.
+        #[repr(C)]
+        struct IfReq {
+            name: [u8; 16],
+            flags: i16,
+            padding: [u8; 22],
+        }
+        let mut request = IfReq {
+            name: *b"lo\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            flags: 0,
+            padding: [0; 22],
+        };
+        // SAFETY: `request` is a valid `ifreq` structure.
+        if let Err(err) = unsafe {
+            syscalls::syscall!(
+                syscalls::Sysno::ioctl,
+                std::os::fd::AsRawFd::as_raw_fd(&socket),
+                0x8913usize, // SIOCGIFFLAGS
+                &raw mut request
+            )
+        } {
+            panic!("Failed to get the flags of `lo`: {err}");
+        }
+        request.flags |= 0x1; // IFF_UP
+        // SAFETY: `request` is a valid `ifreq` structure.
+        if let Err(err) = unsafe {
+            syscalls::syscall!(
+                syscalls::Sysno::ioctl,
+                std::os::fd::AsRawFd::as_raw_fd(&socket),
+                0x8914usize, // SIOCSIFFLAGS
+                &raw const request
+            )
+        } {
+            panic!("Failed to bring `lo` up: {err}");
+        }
+    }
+
     let boot_device = std::fs::read_dir("/sys/class/block")
         .into_iter()
         .flatten()
@@ -149,6 +206,12 @@ pub fn run(config: Config) -> ! {
         executor_builder
             .register_native_interface(
                 timer_interface::timer::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
+        executor_builder
+            .register_native_interface(
+                udp::bindings::udp::HASH,
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
             .unwrap_or_else(|_| unreachable!());
@@ -226,6 +289,8 @@ pub fn run(config: Config) -> ! {
         alloc::collections::BTreeMap::<(std::time::Instant, u64), ([u8; 32], u32)>::new();
     let mut next_timer_key = 0u64;
 
+    let mut udp = udp::Udp::new();
+
     // Event loop. Runs the instances that are ready, answers the requests sent on the
     // interfaces implemented natively, and sleeps when nothing is ready.
     loop {
@@ -242,9 +307,54 @@ pub fn run(config: Config) -> ! {
         }
 
         match executor.run() {
-            executor::RunOutcome::Ran => {}
+            executor::RunOutcome::Ran => {
+                // Check, without waiting, whether the UDP sockets that requests are waiting for
+                // have received datagrams, as the executor might never be idle.
+                let udp_ports = udp
+                    .sockets_to_poll_unordered()
+                    .map(|(port, _)| port)
+                    .collect::<Vec<_>>();
+                if !udp_ports.is_empty() {
+                    let mut poll_fds = udp
+                        .sockets_to_poll_unordered()
+                        .map(|(_, fd)| PollFd {
+                            fd,
+                            events: 0x1, // POLLIN
+                            revents: 0,
+                        })
+                        .collect::<Vec<_>>();
+                    // SAFETY: `poll_fds` is a valid array of `pollfd` structures of the given
+                    // length.
+                    if let Err(err) = unsafe {
+                        syscalls::syscall!(
+                            syscalls::Sysno::poll,
+                            poll_fds.as_mut_ptr(),
+                            poll_fds.len(),
+                            0usize
+                        )
+                    } && err != syscalls::Errno::EINTR
+                    {
+                        println!("poll failed: {err}");
+                    }
+                    // `poll_fds` is in the same order as `udp_ports`.
+                    for (port, poll_fd) in udp_ports.into_iter().zip(&poll_fds) {
+                        if poll_fd.revents == 0 {
+                            continue;
+                        }
+                        if let Some(response) = udp.on_readable(port) {
+                            executor.respond_native(
+                                &udp::bindings::udp::HASH,
+                                &response.requester,
+                                response.id,
+                                response.message,
+                            );
+                        }
+                    }
+                }
+            }
             executor::RunOutcome::Idle => {
-                // Sleep until the next timer deadline or until a GPU helper has something to
+                // Sleep until the next timer deadline, until a UDP socket that a request is
+                // waiting for has received a datagram, or until a GPU helper has something to
                 // report.
                 // TODO: also check the GPU helpers when the executor is busy
                 let timeout_ms = match timers.first_key_value() {
@@ -259,9 +369,14 @@ pub fn run(config: Config) -> ! {
                     // Negative value as an `int`, which means no timeout.
                     None => usize::MAX,
                 };
-                let mut poll_fds = gpu_helpers
-                    .iter()
-                    .filter_map(|helper| helper.socket_fd())
+                let udp_ports = udp
+                    .sockets_to_poll_unordered()
+                    .map(|(port, _)| port)
+                    .collect::<Vec<_>>();
+                let mut poll_fds = udp
+                    .sockets_to_poll_unordered()
+                    .map(|(_, fd)| fd)
+                    .chain(gpu_helpers.iter().filter_map(|helper| helper.socket_fd()))
                     .map(|fd| PollFd {
                         fd,
                         events: 0x1, // POLLIN
@@ -281,9 +396,69 @@ pub fn run(config: Config) -> ! {
                 {
                     println!("poll failed: {err}");
                 }
+                // The UDP sockets are at the start of `poll_fds`, in the same order as
+                // `udp_ports`.
+                for (port, poll_fd) in udp_ports.into_iter().zip(&poll_fds) {
+                    if poll_fd.revents == 0 {
+                        continue;
+                    }
+                    if let Some(response) = udp.on_readable(port) {
+                        executor.respond_native(
+                            &udp::bindings::udp::HASH,
+                            &response.requester,
+                            response.id,
+                            response.message,
+                        );
+                    }
+                }
                 for helper in &mut gpu_helpers {
                     helper.process_events();
                 }
+            }
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
+            } if interface == udp::bindings::udp::HASH => {
+                match udp.request(sender, id, &message) {
+                    Ok(Some(response)) => {
+                        executor.respond_native(&udp::bindings::udp::HASH, &sender, id, response);
+                    }
+                    Ok(None) => {}
+                    // TODO: kill the sender?
+                    Err(udp::InvalidMessage) => println!("Invalid udp request"),
+                }
+            }
+            executor::RunOutcome::NativeNotification {
+                interface,
+                sender,
+                message,
+            } if interface == udp::bindings::udp::HASH => {
+                match udp.notification(sender, &message) {
+                    Ok(responses) => {
+                        for response in responses {
+                            executor.respond_native(
+                                &udp::bindings::udp::HASH,
+                                &response.requester,
+                                response.id,
+                                response.message,
+                            );
+                        }
+                    }
+                    // TODO: kill the sender?
+                    Err(udp::InvalidMessage) => println!("Invalid udp notification"),
+                }
+            }
+            executor::RunOutcome::NativeUserConnected { interface, user }
+                if interface == udp::bindings::udp::HASH =>
+            {
+                udp.user_connected(user);
+            }
+            executor::RunOutcome::NativeUserTerminated { interface, user }
+                if interface == udp::bindings::udp::HASH =>
+            {
+                udp.user_terminated(&user);
             }
             executor::RunOutcome::NativeRequest {
                 interface,
