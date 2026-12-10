@@ -30,7 +30,8 @@ use quote::quote;
 ///
 /// - One Rust type per rule of the document, whose name is the PascalCase version of the name of
 ///   the rule. Types that contain byte strings or text strings borrow them, and thus have a
-///   lifetime parameter.
+///   lifetime parameter. Integer literals used as types, for example `tag: 3`, are represented
+///   as `()`, and decoding fails if the value isn't the expected one.
 /// - One `emit_foo(request: &Foo)` function per message of the interface, where `foo` is the
 ///   name of the request or notification. If the message expects a response, the function
 ///   returns that response. The function CBOR-encodes its parameter and passes a pointer to and
@@ -1537,8 +1538,41 @@ impl<'d> Generator<'d> {
                     })
                 }
             }
-            // FIXME: support literal values as types
-            Type2::Value(_) => Err(String::from("literal values as types aren't supported")),
+            // Integer literals are represented as `()`, as they can only have one value.
+            Type2::Value(Value::Integer(literal)) => {
+                let (decode, encode) = if let Ok(literal) = u64::try_from(*literal) {
+                    let literal = proc_macro2::Literal::u64_suffixed(literal);
+                    (
+                        quote!(decoder.uint()? != #literal),
+                        quote!(encoder.uint(#literal);),
+                    )
+                } else if let Ok(literal) = i64::try_from(*literal) {
+                    let literal = proc_macro2::Literal::i64_suffixed(literal);
+                    (
+                        quote!(decoder.int()? != #literal),
+                        quote!(encoder.int(#literal);),
+                    )
+                } else {
+                    return Err(format!("integer literal {literal} is too large"));
+                };
+                Ok(TypeExpr {
+                    ty: quote!(()),
+                    has_lifetime: false,
+                    decode: quote! {
+                        if #decode {
+                            return Err(DecodeError::InvalidValue);
+                        }
+                    },
+                    encode: quote! {
+                        let () = value;
+                        #encode
+                    },
+                })
+            }
+            // FIXME: support the other literal values as types
+            Type2::Value(_) => Err(String::from(
+                "literal values other than integers as types aren't supported",
+            )),
             // FIXME: support unwrapping (`~`)
             Type2::Unwrap { .. } => Err(String::from("unwrapping (`~`) isn't supported")),
             // FIXME: support choices from groups (`&`)

@@ -17,3 +17,8 @@ values-response = uint / tstr / [ 2*3 bool ]
 ; These names used to collide with the generated implementation details.
 decoder = uint
 encoder = [ decoder ]
+
+; Integer literals as types, used for example as tags.
+tagged = tagged-uint / tagged-nint
+tagged-uint = [ tag: 3, value: uint ]
+tagged-nint = [ tag: -2 ]

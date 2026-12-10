@@ -443,3 +443,38 @@ fn implementation_names_are_free() {
         Ok(decoding::Encoder(decoding::Decoder(5)))
     );
 }
+
+#[test]
+fn integer_literals() {
+    let mut encoded = Vec::new();
+    decoding::Tagged::TaggedUint(decoding::TaggedUint { tag: (), value: 5 })
+        .encode_into(|bytes| encoded.extend_from_slice(bytes));
+    assert_eq!(encoded, b"\x82\x03\x05");
+    assert_eq!(
+        decoding::Tagged::decode(&encoded),
+        Ok(decoding::Tagged::TaggedUint(decoding::TaggedUint {
+            tag: (),
+            value: 5
+        }))
+    );
+
+    let mut encoded = Vec::new();
+    decoding::Tagged::TaggedNint(decoding::TaggedNint { tag: () })
+        .encode_into(|bytes| encoded.extend_from_slice(bytes));
+    assert_eq!(encoded, b"\x81\x21");
+    assert_eq!(
+        decoding::Tagged::decode(&encoded),
+        Ok(decoding::Tagged::TaggedNint(decoding::TaggedNint {
+            tag: ()
+        }))
+    );
+
+    assert_eq!(
+        decoding::TaggedUint::decode(b"\x82\x04\x05"),
+        Err(decoding::DecodeError::InvalidValue)
+    );
+    assert_eq!(
+        decoding::Tagged::decode(b"\x81\x22"),
+        Err(decoding::DecodeError::NoMatchingChoice)
+    );
+}
