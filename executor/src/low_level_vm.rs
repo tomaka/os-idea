@@ -15,7 +15,8 @@
 //!   point arithmetic and conversions, including the non-trapping float-to-int conversions.
 //!   NaNs aren't canonicalized, which Wasm allows: the bits of a NaN produced by an arithmetic
 //!   instruction depend on the architecture.
-//! - At most one linear memory, with explicit bounds checks.
+//! - At most one linear memory, with explicit bounds checks, including `memory.copy` and
+//!   `memory.fill` but not the other bulk memory instructions.
 //! - Any number of non-imported `funcref` tables, initialized by active element segments and
 //!   only accessible through `call_indirect`. As no instruction can modify them, their content
 //!   is shared between all the instances of a module.
@@ -2125,6 +2126,22 @@ impl<'a> Translator<'a> {
         self.builder.ins().iadd_imm_u(ptr, memarg.offset as i64)
     }
 
+    /// Bounds-checks the range of `len` bytes, where `len` is an `i64`, starting at the given
+    /// Wasm address, and returns the native address of the start of the range.
+    fn mem_range(&mut self, addr: ir::Value, len: ir::Value) -> ir::Value {
+        let addr = self.builder.ins().uextend(types::I64, addr);
+        let mem_len = self.vmctx_load(offset_of!(VmCtx, mem_len));
+        // Can't overflow, as `addr` and `len` both fit in 32 bits.
+        let end = self.builder.ins().iadd(addr, len);
+        let oob = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, end, mem_len);
+        self.trap_if(oob, STATUS_TRAP_OUT_OF_BOUNDS);
+        let base = self.vmctx_load(offset_of!(VmCtx, mem_base));
+        self.builder.ins().iadd(base, addr)
+    }
+
     fn load(
         &mut self,
         memarg: &wasmparser::MemArg,
@@ -2607,6 +2624,107 @@ impl<'a> Translator<'a> {
                     .ins()
                     .load(i32t, MemFlagsData::trusted(), values, 0);
                 self.stack.push(result);
+            }
+            Operator::MemoryFill { .. } => {
+                let len = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let val = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let dst = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let len = self.builder.ins().uextend(i64t, len);
+                let dst = self.mem_range(dst, len);
+                let end = self.builder.ins().iadd(dst, len);
+
+                // Writes one byte at a time, from `dst` to `end`.
+                let header = self.create_block_with_params(&[i64t]);
+                let body = self.builder.create_block();
+                let done = self.builder.create_block();
+                self.builder.ins().jump(header, &[BlockArg::Value(dst)]);
+                self.builder.switch_to_block(header);
+                let ptr = self.builder.block_params(header)[0];
+                let finished = self.builder.ins().icmp(IntCC::Equal, ptr, end);
+                self.builder.ins().brif(finished, done, &[], body, &[]);
+                self.builder.switch_to_block(body);
+                self.builder.ins().istore8(MemFlagsData::new(), val, ptr, 0);
+                let next = self.builder.ins().iadd_imm_u(ptr, 1);
+                self.builder.ins().jump(header, &[BlockArg::Value(next)]);
+                self.builder.switch_to_block(done);
+            }
+            Operator::MemoryCopy { .. } => {
+                let len = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let src = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let dst = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let len = self.builder.ins().uextend(i64t, len);
+                // Both ranges are checked before anything is written, as required by the
+                // specification.
+                let dst = self.mem_range(dst, len);
+                let src = self.mem_range(src, len);
+
+                // Copies one byte at a time. The two ranges might overlap, in which case
+                // copying forwards is correct only if the destination is before the source,
+                // and copying backwards is correct only if it is after.
+                let forward_header = self.create_block_with_params(&[i64t]);
+                let forward_body = self.builder.create_block();
+                let backward_header = self.create_block_with_params(&[i64t]);
+                let backward_body = self.builder.create_block();
+                let done = self.builder.create_block();
+                let zero = self.builder.ins().iconst(i64t, 0);
+                let backward = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, dst, src);
+                self.builder.ins().brif(
+                    backward,
+                    backward_header,
+                    &[BlockArg::Value(len)],
+                    forward_header,
+                    &[BlockArg::Value(zero)],
+                );
+
+                // Forwards, the block parameter is the offset of the next byte to copy.
+                self.builder.switch_to_block(forward_header);
+                let offset = self.builder.block_params(forward_header)[0];
+                let finished = self.builder.ins().icmp(IntCC::Equal, offset, len);
+                self.builder
+                    .ins()
+                    .brif(finished, done, &[], forward_body, &[]);
+                self.builder.switch_to_block(forward_body);
+                let src_ptr = self.builder.ins().iadd(src, offset);
+                let byte = self
+                    .builder
+                    .ins()
+                    .uload8(i32t, MemFlagsData::new(), src_ptr, 0);
+                let dst_ptr = self.builder.ins().iadd(dst, offset);
+                self.builder
+                    .ins()
+                    .istore8(MemFlagsData::new(), byte, dst_ptr, 0);
+                let next = self.builder.ins().iadd_imm_u(offset, 1);
+                self.builder
+                    .ins()
+                    .jump(forward_header, &[BlockArg::Value(next)]);
+
+                // Backwards, the block parameter is the offset right after the next byte to
+                // copy.
+                self.builder.switch_to_block(backward_header);
+                let offset = self.builder.block_params(backward_header)[0];
+                let finished = self.builder.ins().icmp_imm_u(IntCC::Equal, offset, 0);
+                self.builder
+                    .ins()
+                    .brif(finished, done, &[], backward_body, &[]);
+                self.builder.switch_to_block(backward_body);
+                let next = self.builder.ins().iadd_imm_u(offset, -1);
+                let src_ptr = self.builder.ins().iadd(src, next);
+                let byte = self
+                    .builder
+                    .ins()
+                    .uload8(i32t, MemFlagsData::new(), src_ptr, 0);
+                let dst_ptr = self.builder.ins().iadd(dst, next);
+                self.builder
+                    .ins()
+                    .istore8(MemFlagsData::new(), byte, dst_ptr, 0);
+                self.builder
+                    .ins()
+                    .jump(backward_header, &[BlockArg::Value(next)]);
+
+                self.builder.switch_to_block(done);
             }
 
             Operator::I32Const { value } => {

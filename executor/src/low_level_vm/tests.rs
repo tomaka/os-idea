@@ -53,6 +53,10 @@ fn random_operations() {
           (func (export "store") (param i32 i32) (i32.store (local.get 0) (local.get 1)))
           (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
           (func (export "size") (result i32) (memory.size))
+          (func (export "copy") (param i32 i32 i32)
+            (memory.copy (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "fill") (param i32 i32 i32)
+            (memory.fill (local.get 0) (local.get 1) (local.get 2)))
 
           (func (export "unreachable") (unreachable))
           (func (export "bad_sig") (result i32)
@@ -305,6 +309,50 @@ fn random_operations() {
                         RunOutcome::Return(vec![Value::I32(b_i32.wrapping_add(1))])
                     );
                 }
+            }
+            9 | 10 => {
+                // Ranges that are in bounds most of the time, and that often overlap.
+                let mem_len = u32::try_from(memory.len()).unwrap_or_else(|_| unreachable!());
+                let dst = a % (mem_len + 8);
+                let len = match b % 16 {
+                    0 => b >> 4,
+                    _ => (b >> 4) % 300,
+                };
+                let src = (dst + (b >> 12) % 64).saturating_sub(32);
+                let fill = (b >> 18) % 2 == 0;
+                let byte = (b >> 24).cast_signed();
+                let (export, second) = if fill {
+                    ("fill", byte)
+                } else {
+                    ("copy", src.cast_signed())
+                };
+                let result = run(
+                    &mut instance,
+                    export,
+                    &[
+                        Value::I32(dst.cast_signed()),
+                        Value::I32(second),
+                        Value::I32(len.cast_signed()),
+                    ],
+                );
+                let [dst, src, len] =
+                    [dst, src, len].map(|n| usize::try_from(n).unwrap_or_else(|_| unreachable!()));
+                let in_bounds = dst + len <= memory.len() && (fill || src + len <= memory.len());
+                match result {
+                    Ok(values) => {
+                        assert!(in_bounds);
+                        assert!(values.is_empty());
+                        if fill {
+                            memory[dst..][..len]
+                                .fill(u8::try_from(b >> 24).unwrap_or_else(|_| unreachable!()));
+                        } else {
+                            memory.copy_within(src..src + len, dst);
+                        }
+                    }
+                    Err(Error::Trap(Trap::OutOfBounds)) => assert!(!in_bounds),
+                    Err(err) => panic!("{err}"),
+                }
+                assert_eq!(instance.memory(), &memory[..]);
             }
             _ => {
                 let n = a % 200;

@@ -2224,6 +2224,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "wasi-to-redshirt",
  "x25519-dalek",
 ]
 
