@@ -5,6 +5,10 @@ mod gpu;
 mod kernel_modules;
 pub mod udp;
 
+mod realtime_clock_interface {
+    interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
+}
+
 mod timer_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
 }
@@ -23,6 +27,20 @@ struct PollFd {
 // TODO: the `test` interface is temporary, and should eventually be removed
 mod test_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/test.cddl");
+}
+
+/// Mirror of the `timex` structure of the `adjtimex` system call, on 64-bit platforms.
+#[repr(C)]
+#[derive(Default)]
+struct Timex {
+    /// Which fields to apply.
+    modes: u32,
+    /// Fields that aren't used by this program, from `offset` to `status`.
+    _unused1: [i64; 5],
+    /// When `modes` contains `ADJ_TAI`, the offset in seconds between TAI and UTC.
+    constant: i64,
+    /// Fields that aren't used by this program, from `precision` to the end of the structure.
+    _unused2: [i64; 19],
 }
 
 /// Configuration passed to [`run`].
@@ -200,12 +218,34 @@ pub fn run(config: Config) -> ! {
 
     println!("Hello world");
 
+    // The kernel considers the offset between TAI and UTC to be 0 until it is set, for example
+    // by an NTP client. Set it to its current value, in order for `CLOCK_TAI` to be accurate.
+    // TODO: this is only correct as long as no new leap second is announced
+    let mut timex = Timex {
+        modes: 0x80, // ADJ_TAI
+        constant: 37,
+        ..Timex::default()
+    };
+    // SAFETY: `timex` is a valid `timex` structure, and `adjtimex` doesn't keep the pointer.
+    if let Err(err) = unsafe { syscalls::syscall!(syscalls::Sysno::adjtimex, &raw mut timex) } {
+        println!("Failed to set the TAI offset: {err}");
+    }
+
+    // Moment considered as 0 by the monotonic clock of the `timer` interface.
+    let monotonic_origin = std::time::Instant::now();
+
     // `init` itself is the handler of the interfaces implemented natively.
     let executor = {
         let mut executor_builder = executor::ExecutorBuilder::new();
         executor_builder
             .register_native_interface(
                 timer_interface::timer::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
+        executor_builder
+            .register_native_interface(
+                realtime_clock_interface::realtime_clock::HASH,
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
             .unwrap_or_else(|_| unreachable!());
@@ -301,7 +341,7 @@ pub fn run(config: Config) -> ! {
             }
             let (requester, id) = entry.remove();
             let mut response = Vec::new();
-            timer_interface::timer::WakeUpInResponse {}
+            timer_interface::timer::WakeUpInResponse { tag: () }
                 .encode_into(|bytes| response.extend_from_slice(bytes));
             executor.respond_native(&timer_interface::timer::HASH, &requester, id, response);
         }
@@ -466,19 +506,85 @@ pub fn run(config: Config) -> ! {
                 id,
                 message,
             } if interface == timer_interface::timer::HASH => {
-                match timer_interface::timer::WakeUpInRequest::decode(&message) {
-                    Ok(timer_interface::timer::WakeUpInRequest(nanoseconds)) => {
-                        // A deadline too far in the future to be represented is never reached,
-                        // and the request is thus never answered.
-                        if let Some(deadline) =
-                            now.checked_add(core::time::Duration::from_nanos(nanoseconds))
-                        {
-                            timers.insert((deadline, next_timer_key), (sender, id));
-                            next_timer_key = next_timer_key.wrapping_add(1);
+                if let Ok(timer_interface::timer::WakeUpInRequest {
+                    tag: (),
+                    nanoseconds,
+                }) = timer_interface::timer::WakeUpInRequest::decode(&message)
+                {
+                    // A deadline too far in the future to be represented is never reached, and
+                    // the request is thus never answered.
+                    if let Some(deadline) =
+                        now.checked_add(core::time::Duration::from_nanos(nanoseconds))
+                    {
+                        timers.insert((deadline, next_timer_key), (sender, id));
+                        next_timer_key = next_timer_key.wrapping_add(1);
+                    }
+                } else if let Ok(timer_interface::timer::MonotonicNowRequest { tag: () }) =
+                    timer_interface::timer::MonotonicNowRequest::decode(&message)
+                {
+                    // Saturates after more than 500 years of uptime.
+                    let nanoseconds = u64::try_from(
+                        std::time::Instant::now()
+                            .saturating_duration_since(monotonic_origin)
+                            .as_nanos(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    let mut response = Vec::new();
+                    timer_interface::timer::MonotonicNowResponse {
+                        tag: (),
+                        nanoseconds,
+                    }
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                    executor.respond_native(&timer_interface::timer::HASH, &sender, id, response);
+                } else {
+                    // TODO: kill the sender?
+                    println!("Invalid timer request");
+                }
+            }
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
+            } if interface == realtime_clock_interface::realtime_clock::HASH => {
+                match realtime_clock_interface::realtime_clock::RealtimeNowRequest::decode(&message)
+                {
+                    Ok(realtime_clock_interface::realtime_clock::RealtimeNowRequest {
+                        tag: (),
+                    }) => {
+                        // Mirror of the `timespec` structure: seconds and nanoseconds.
+                        let mut timespec = [0i64; 2];
+                        // SAFETY: `timespec` is a valid `timespec` structure. 11 is `CLOCK_TAI`.
+                        if let Err(err) = unsafe {
+                            syscalls::syscall!(
+                                syscalls::Sysno::clock_gettime,
+                                11usize,
+                                timespec.as_mut_ptr()
+                            )
+                        } {
+                            println!("clock_gettime failed: {err}");
                         }
+                        // Times before 1970 are reported as 0.
+                        let [seconds, nanoseconds] = timespec;
+                        let nanoseconds = u64::try_from(seconds)
+                            .unwrap_or(0)
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(u64::try_from(nanoseconds).unwrap_or(0));
+                        let mut response = Vec::new();
+                        realtime_clock_interface::realtime_clock::RealtimeNowResponse {
+                            tag: (),
+                            nanoseconds,
+                        }
+                        .encode_into(|bytes| response.extend_from_slice(bytes));
+                        executor.respond_native(
+                            &realtime_clock_interface::realtime_clock::HASH,
+                            &sender,
+                            id,
+                            response,
+                        );
                     }
                     // TODO: kill the sender?
-                    Err(err) => println!("Invalid timer request: {err:?}"),
+                    Err(err) => println!("Invalid realtime-clock request: {err:?}"),
                 }
             }
             // TODO: the `test` interface is temporary, and should eventually be removed
@@ -512,9 +618,16 @@ pub fn run(config: Config) -> ! {
             {
                 println!("Invalid notification on the timer interface");
             }
-            // Neither the `test` nor the `timer` interface needs to track its users. The timers
-            // of a terminated user are left in place, as the executor discards responses sent
-            // to instances that no longer exist.
+            // The `realtime-clock` interface doesn't have any notification.
+            // TODO: kill the sender?
+            executor::RunOutcome::NativeNotification { interface, .. }
+                if interface == realtime_clock_interface::realtime_clock::HASH =>
+            {
+                println!("Invalid notification on the realtime-clock interface");
+            }
+            // None of the `test`, `timer`, and `realtime-clock` interfaces needs to track its
+            // users. The timers of a terminated user are left in place, as the executor discards
+            // responses sent to instances that no longer exist.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.

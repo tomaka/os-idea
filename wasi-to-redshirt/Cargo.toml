@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+interface-bindings = { path = "../interface-bindings" }
 wasm-encoder = { version = "0.263.0", default-features = false, features = ["wasmparser"] }
 wasmparser = { version = "0.263.0", default-features = false, features = ["features", "validate"] }
 
