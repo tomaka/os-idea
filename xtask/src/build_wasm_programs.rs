@@ -4,11 +4,15 @@ use std::{fs, path::Path, path::PathBuf, process};
 /// Builds the Wasm programs of the `wasm-programs` workspace, and returns the BLAKE3 hash of
 /// each program alongside the path to its binary, in no particular order.
 ///
-/// The programs are built for the `wasm32v1-none` target.
+/// The programs are built for the `wasm32-wasip1` target, then passed through
+/// [`wasi_to_redshirt::rewrite`] so that they use Redshirt interfaces instead of WASI. The
+/// returned paths and hashes are the ones of the rewritten binaries, which are written to the
+/// `target/redshirt` directory of the workspace.
 ///
 /// # Panic
 ///
-/// Panics if the build fails or if reading a resulting binary fails.
+/// Panics if the build fails, if reading a resulting binary fails, if rewriting it fails, or
+/// if writing the rewritten binary fails.
 pub fn build_wasm_programs_unordered(
     multi: &indicatif::MultiProgress,
     project_root: &Path,
@@ -28,24 +32,36 @@ pub fn build_wasm_programs_unordered(
         process::Command::new(env!("CARGO"))
             .current_dir(&workspace_dir)
             .args(["build", "--release", "--workspace"])
-            .args(["--target", "wasm32v1-none"]),
+            .args(["--target", "wasm32-wasip1"]),
     );
     if !status.success() {
         bar.abandon_with_message("failed");
         panic!("cargo build of the Wasm programs failed");
     }
 
+    let output_dir = workspace_dir.join("target").join("redshirt");
+    fs::create_dir_all(&output_dir)
+        .unwrap_or_else(|err| panic!("failed to create {}: {err}", output_dir.display()));
+
     // TODO: list the members of the workspace instead of hardcoding them?
     let programs = ["test", "udp-test"]
         .into_iter()
         .map(|program_name| {
-            let path = workspace_dir
+            let wasi_path = workspace_dir
                 .join("target")
-                .join("wasm32v1-none")
+                .join("wasm32-wasip1")
                 .join("release")
                 .join(format!("{program_name}.wasm"));
-            let wasm = fs::read(&path)
-                .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+            let wasi_wasm = fs::read(&wasi_path)
+                .unwrap_or_else(|err| panic!("failed to read {}: {err}", wasi_path.display()));
+            bar.set_message(format!("converting {program_name} from WASI"));
+            let wasm = wasi_to_redshirt::rewrite(&wasi_wasm, &[program_name], &[])
+                .unwrap_or_else(|err| {
+                    panic!("failed to convert {} from WASI: {err}", wasi_path.display())
+                });
+            let path = output_dir.join(format!("{program_name}.wasm"));
+            fs::write(&path, &wasm)
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
             (*blake3::hash(&wasm).as_bytes(), path)
         })
         .collect::<Vec<_>>();
