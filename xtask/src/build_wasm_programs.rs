@@ -55,8 +55,8 @@ pub fn build_wasm_programs_unordered(
             let wasi_wasm = fs::read(&wasi_path)
                 .unwrap_or_else(|err| panic!("failed to read {}: {err}", wasi_path.display()));
             bar.set_message(format!("converting {program_name} from WASI"));
-            let wasm = wasi_to_redshirt::rewrite(&wasi_wasm, &[program_name], &[])
-                .unwrap_or_else(|err| {
+            let wasm =
+                wasi_to_redshirt::rewrite(&wasi_wasm, &[program_name], &[]).unwrap_or_else(|err| {
                     panic!("failed to convert {} from WASI: {err}", wasi_path.display())
                 });
             let path = output_dir.join(format!("{program_name}.wasm"));

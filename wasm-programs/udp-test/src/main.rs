@@ -7,8 +7,10 @@ interface_bindings::interface_bindings!("../../interfaces/test.cddl");
 interface_bindings::interface_bindings!("../../interfaces/udp.cddl");
 
 fn main() {
-    let udp::BindAnyResponse::BoundAny(udp::BoundAny { tag: (), local_port }) =
-        udp::emit_bind_any_request(&udp::BindAnyRequest { tag: () })
+    let udp::BindAnyResponse::BoundAny(udp::BoundAny {
+        tag: (),
+        local_port,
+    }) = udp::emit_bind_any_request(&udp::BindAnyRequest { tag: () })
     else {
         test::emit_hello_request(&test::HelloRequest("udp-test: no port available"));
         return;
@@ -30,24 +32,26 @@ fn main() {
     });
 
     for _ in 0..2 {
-        let message = match udp::emit_next_incoming_on_port_request(
-            &udp::NextIncomingOnPortRequest { tag: (), local_port },
-        ) {
-            udp::NextIncomingOnPortResponse::UdpIpv6Message(message) => format!(
-                "udp-test: received {:?} from IPv6 port {}",
-                core::str::from_utf8(message.payload),
-                message.remote_port
-            ),
-            udp::NextIncomingOnPortResponse::UdpIpv4Message(message) => format!(
-                "udp-test: received {:?} from IPv4 {:?} port {}",
-                core::str::from_utf8(message.payload),
-                message.remote_address,
-                message.remote_port
-            ),
-            udp::NextIncomingOnPortResponse::PortNotBound(_) => {
-                String::from("udp-test: port not bound")
-            }
-        };
+        let message =
+            match udp::emit_next_incoming_on_port_request(&udp::NextIncomingOnPortRequest {
+                tag: (),
+                local_port,
+            }) {
+                udp::NextIncomingOnPortResponse::UdpIpv6Message(message) => format!(
+                    "udp-test: received {:?} from IPv6 port {}",
+                    core::str::from_utf8(message.payload),
+                    message.remote_port
+                ),
+                udp::NextIncomingOnPortResponse::UdpIpv4Message(message) => format!(
+                    "udp-test: received {:?} from IPv4 {:?} port {}",
+                    core::str::from_utf8(message.payload),
+                    message.remote_address,
+                    message.remote_port
+                ),
+                udp::NextIncomingOnPortResponse::PortNotBound(_) => {
+                    String::from("udp-test: port not bound")
+                }
+            };
         test::emit_hello_request(&test::HelloRequest(&message));
     }
 }
