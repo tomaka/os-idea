@@ -1723,6 +1723,7 @@ name = "wasi-to-redshirt"
 version = "0.1.0"
 dependencies = [
  "arbitrary",
+ "interface-bindings",
  "wasm-encoder 0.263.0",
  "wasm-smith",
  "wasmi",

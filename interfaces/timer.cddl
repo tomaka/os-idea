@@ -1,9 +1,30 @@
-message =
-    [ wake-up-in-request, wake-up-in-response ]
+; Gives access to the monotonic clock, and makes it possible to wait for some time to elapse.
+;
+; Every message and every response starts with a tag that identifies its type. Tags are unique
+; across the whole interface.
 
+message =
+    [ wake-up-in-request, wake-up-in-response ] /
+    [ monotonic-now-request, monotonic-now-response ]
+
+; Answered once at least `nanoseconds` have elapsed on the monotonic clock.
 wake-up-in-request = [
-    uint        ; Nanoseconds
+    tag: 0,
+    nanoseconds: uint,
 ]
 
-wake-up-in-response = {
-}
+wake-up-in-response = [
+    tag: 1,
+]
+
+; Asks for the current value of the monotonic clock.
+monotonic-now-request = [
+    tag: 2,
+]
+
+monotonic-now-response = [
+    tag: 3,
+    ; Nanoseconds elapsed since an arbitrary moment that is the same for all the programs and
+    ; never changes while the system runs. Never goes backwards.
+    nanoseconds: uint,
+]

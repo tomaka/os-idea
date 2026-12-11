@@ -1,0 +1,21 @@
+; Gives access to the current date and time.
+;
+; Every message and every response starts with a tag that identifies its type. Tags are unique
+; across the whole interface.
+
+message =
+    [ realtime-now-request, realtime-now-response ]
+
+; Asks for the current TAI time.
+realtime-now-request = [
+    tag: 0,
+]
+
+realtime-now-response = [
+    tag: 1,
+    ; Nanoseconds since 1970-01-01 00:00:00 TAI. Leap seconds are counted, meaning that this is
+    ; the UTC time plus the offset between TAI and UTC (37 seconds since 2017), similar to the
+    ; `CLOCK_TAI` clock of Linux. Can jump forwards or backwards if the system clock is
+    ; adjusted.
+    nanoseconds: uint,
+]

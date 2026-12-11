@@ -26,10 +26,12 @@
 //!
 //! - The functions imported by the original module that aren't WASI functions, in the same
 //!   order as in the original module.
+//! - The functions imported in order to use Redshirt interfaces, if any (see below).
 //! - The functions defined by the original module, in the same order as in the original
 //!   module.
 //! - The functions that replace the WASI functions, in the same order as their imports in the
 //!   original module.
+//! - Helper functions used by the functions that replace the WASI functions, if any.
 //!
 //! All the references to a function (calls, exports, element segments, names in the `name`
 //! custom section, etc.) are updated accordingly.
@@ -52,8 +54,31 @@
 //! - `proc_exit`, `proc_raise`, and `wasi:cli/exit.exit|exit-with-code` trap, which ends the
 //!   program. The exit code is lost.
 //!
+//! The following WASI functions are implemented using the `timer` and `realtime-clock`
+//! Redshirt interfaces:
+//!
+//! - `clock_time_get` reads the realtime clock with `realtime-clock` and the monotonic clock
+//!   with `timer`. It returns `ENOTSUP` for the CPU time clocks and `EINVAL` for unknown
+//!   clocks.
+//! - `poll_oneoff` supports clock subscriptions, whose absolute timeouts are converted to
+//!   relative timeouts by reading the clock, and waits for the shortest timeout with `timer`.
+//!   Subscriptions to file descriptors immediately produce an event with the error `EBADF`.
+//! - `wasi:clocks/monotonic-clock.now` and `wasi:clocks/wall-clock.now` read the clock with
+//!   `timer` and `realtime-clock`.
+//!
+//! The `realtime-clock` interface reports the TAI time, which is converted to the UTC-based
+//! time that WASI expects by subtracting 37 seconds.
+//!
+//! If the module imports `clock_time_get` or `poll_oneoff`, the rewritten module uses both
+//! interfaces. If it only imports `wasi:clocks/monotonic-clock.now` or
+//! `wasi:clocks/wall-clock.now`, it only uses `timer` or `realtime-clock`. Using an interface
+//! means importing the `request` function of the Wasm module `interface-<hex>` corresponding to
+//! that interface, and `interface.wait_for_message`, and adding a mutable `i32` global after
+//! the globals of the module. Requests and responses are written to a 64 kiB buffer that is
+//! allocated by growing the memory of the module by one page the first time it is needed.
+//!
 //! If the signature of one of the functions above isn't the one expected, if the module
-//! doesn't have a 32-bit linear memory while the function needs to write to memory, or if
+//! doesn't have a 32-bit linear memory while the function needs to access memory, or if
 //! `cabi_realloc` is required but isn't exported with the expected signature, the body of the
 //! replacement function consists in an `unreachable` instruction. The body of the functions
 //! replacing all the other WASI functions also currently consists in an `unreachable`
@@ -75,6 +100,14 @@ extern crate alloc;
 use alloc::{borrow::ToOwned as _, string::String, vec, vec::Vec};
 use core::{convert::Infallible, fmt};
 use wasm_encoder::reencode::{self, Reencode};
+
+mod realtime_clock_interface {
+    interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
+}
+
+mod timer_interface {
+    interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
+}
 
 /// Rewrites the given Wasm module that uses WASI so that it uses Redshirt interfaces instead.
 ///
@@ -133,6 +166,8 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     let mut first_memory_is_64 = None;
     // Function index of the export named `cabi_realloc`.
     let mut cabi_realloc_export = None;
+    // Number of globals of the module, imported or defined.
+    let mut num_globals = 0u32;
     for payload in wasmparser::Parser::new(0).parse_all(wasm) {
         match payload.map_err(Error::InvalidWasm)? {
             wasmparser::Payload::ImportSection(section) => {
@@ -149,8 +184,20 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                         ) => {
                             function_imports_are_wasi.push(true);
                             functions_types_indices.push(type_index);
+                            // The functions of WASI preview 0 that are implemented have the
+                            // same ABI as their equivalent in WASI preview 1, except for the
+                            // layout of the structures of `poll_oneoff`.
+                            let normalized_module = if import.module == "wasi_unstable" {
+                                "wasi_snapshot_preview1"
+                            } else {
+                                import
+                                    .module
+                                    .split_once('@')
+                                    .map_or(import.module, |(module, _)| module)
+                            };
                             wasi_imports.push(WasiImport {
                                 module: import.module,
+                                normalized_module,
                                 name: import.name,
                                 type_index,
                             });
@@ -165,6 +212,9 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                         }
                         (wasmparser::TypeRef::Memory(ty), false) => {
                             first_memory_is_64.get_or_insert(ty.memory64);
+                        }
+                        (wasmparser::TypeRef::Global(_), false) => {
+                            num_globals += 1;
                         }
                         (_, true) => {
                             return Err(Error::NonFunctionWasiImport {
@@ -192,6 +242,9 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                     functions_types_indices.push(type_index.map_err(Error::InvalidWasm)?);
                 }
             }
+            wasmparser::Payload::GlobalSection(section) => {
+                num_globals += section.count();
+            }
             wasmparser::Payload::MemorySection(section) => {
                 for memory in section {
                     first_memory_is_64.get_or_insert(memory.map_err(Error::InvalidWasm)?.memory64);
@@ -216,8 +269,63 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
         }
     }
 
-    // The validator guarantees that the number of functions is way below `u32::MAX`, so
-    // none of the additions below can overflow.
+    // Determine which Redshirt interfaces the replacement functions use. The patterns below
+    // must match the ones used when generating the replacement functions. All these functions
+    // need a 32-bit linear memory, as messages are written to and read from it.
+    let has_memory32 = first_memory_is_64 == Some(false);
+    let mut uses_timer = false;
+    let mut uses_realtime_clock = false;
+    for import in wasi_imports.iter().filter(|_| has_memory32) {
+        // The module has been validated, so all the type indices are in range, and the types
+        // of functions are function types.
+        let func_type = usize::try_from(import.type_index)
+            .ok()
+            .and_then(|type_index| func_types.get(type_index))
+            .and_then(Option::as_ref)
+            .unwrap_or_else(|| unreachable!());
+        match (
+            import.normalized_module,
+            import.name,
+            func_type.params(),
+            func_type.results(),
+        ) {
+            (
+                "wasi_snapshot_preview1",
+                "clock_time_get",
+                [
+                    wasmparser::ValType::I32,
+                    wasmparser::ValType::I64,
+                    wasmparser::ValType::I32,
+                ],
+                [wasmparser::ValType::I32],
+            )
+            | (
+                "wasi_snapshot_preview1",
+                "poll_oneoff",
+                [
+                    wasmparser::ValType::I32,
+                    wasmparser::ValType::I32,
+                    wasmparser::ValType::I32,
+                    wasmparser::ValType::I32,
+                ],
+                [wasmparser::ValType::I32],
+            ) => {
+                uses_timer = true;
+                uses_realtime_clock = true;
+            }
+            ("wasi:clocks/monotonic-clock", "now", [], [wasmparser::ValType::I64]) => {
+                uses_timer = true;
+            }
+            ("wasi:clocks/wall-clock", "now", [wasmparser::ValType::I32], []) => {
+                uses_realtime_clock = true;
+            }
+            _ => {}
+        }
+    }
+    let uses_interfaces = uses_timer || uses_realtime_clock;
+
+    // The validator guarantees that the number of functions and types is way below
+    // `u32::MAX`, so none of the additions below can overflow.
     let num_kept_imports = u32::try_from(
         function_imports_are_wasi
             .iter()
@@ -229,8 +337,14 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
         function_imports_are_wasi.len()
             + usize::try_from(num_defined_functions).unwrap_or_else(|_| unreachable!()),
     );
+    // The imports added to the rewritten module are placed after the kept imports.
+    let wait_for_message_import = num_kept_imports;
+    let timer_request_import = wait_for_message_import + u32::from(uses_interfaces);
+    let realtime_clock_request_import = timer_request_import + u32::from(uses_timer);
+    let num_added_imports =
+        realtime_clock_request_import + u32::from(uses_realtime_clock) - num_kept_imports;
     let mut next_kept_import = 0;
-    let mut next_replacement = num_kept_imports + num_defined_functions;
+    let mut next_replacement = num_kept_imports + num_added_imports + num_defined_functions;
     for is_wasi in function_imports_are_wasi {
         if is_wasi {
             function_indices.push(next_replacement);
@@ -240,10 +354,35 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
             next_kept_import += 1;
         }
     }
-    function_indices.extend((0..num_defined_functions).map(|index| num_kept_imports + index));
+    function_indices.extend(
+        (0..num_defined_functions).map(|index| num_kept_imports + num_added_imports + index),
+    );
+
+    // Helper functions, placed after the replacement functions. They are only added if
+    // `uses_interfaces` is `true`. `monotonic_now_function` and `wake_up_in_function` are
+    // only added if `uses_timer` is `true`, and `realtime_now_function` only if
+    // `uses_realtime_clock` is `true`.
+    let scratch_function = next_replacement;
+    let wait_response_function = scratch_function + 1;
+    let read_uint_function = scratch_function + 2;
+    let monotonic_now_function = scratch_function + 3;
+    let wake_up_in_function = scratch_function + 4;
+    let realtime_now_function = scratch_function + 3 + 2 * u32::from(uses_timer);
+
+    // Types added to the rewritten module, placed after the existing ones.
+    let num_types = u32::try_from(func_types.len()).unwrap_or_else(|_| unreachable!());
+    let request_type = num_types;
+    let wait_for_message_type = num_types + 1;
+    let void_to_i32_type = num_types + 2;
+    let i32_to_i64_type = num_types + 3;
+    let void_to_i64_type = num_types + 4;
+    let i64_to_void_type = num_types + 5;
+
+    // Index of the global that holds the address of the scratch buffer, added after the
+    // existing globals.
+    let scratch_global = num_globals;
 
     // Generate the body of each replacement function.
-    let has_memory32 = first_memory_is_64 == Some(false);
     // The module has been validated, so all the function and type indices are in range, and
     // the types of functions are function types.
     let cabi_realloc = cabi_realloc_export
@@ -316,28 +455,36 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
             .and_then(Option::as_ref)
             .unwrap_or_else(|| unreachable!());
 
-        // Name of the WASI module, without the version for WASI preview 2 and later. The
-        // functions of WASI preview 0 that are implemented below have the same ABI as their
-        // equivalent in WASI preview 1.
-        let module = if import.module == "wasi_unstable" {
-            "wasi_snapshot_preview1"
-        } else {
-            import
-                .module
-                .split_once('@')
-                .map_or(import.module, |(module, _)| module)
-        };
+        let module = import.normalized_module;
 
-        // The functions of `wasi:cli/environment` use two locals. The other functions don't
-        // use any local beyond their parameters.
-        let mut function = wasm_encoder::Function::new_with_locals_types(core::iter::repeat_n(
-            wasm_encoder::ValType::I32,
-            if module == "wasi:cli/environment" {
-                2
-            } else {
-                0
-            },
-        ));
+        // Locals used by the functions beyond their parameters.
+        let mut function = wasm_encoder::Function::new_with_locals_types(
+            match (module, import.name) {
+                ("wasi:cli/environment", _) => {
+                    &[wasm_encoder::ValType::I32, wasm_encoder::ValType::I32][..]
+                }
+                ("wasi:clocks/wall-clock", "now") => &[wasm_encoder::ValType::I64][..],
+                // See the implementation of `poll_oneoff` below.
+                ("wasi_snapshot_preview1", "poll_oneoff") => &[
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I64,
+                    wasm_encoder::ValType::I64,
+                    wasm_encoder::ValType::I64,
+                    wasm_encoder::ValType::I64,
+                    wasm_encoder::ValType::I64,
+                ][..],
+                _ => &[][..],
+            }
+            .iter()
+            .copied(),
+        );
         let mut instructions = function.instructions();
 
         // Each WASI function is matched here, in order to make it possible to give it a real
@@ -610,13 +757,263 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                 // TODO: report the exit code?
                 instructions.unreachable();
             }
-            ("wasi_snapshot_preview1", "clock_time_get" | "poll_oneoff", ..) => {
-                // TODO: implement using the Redshirt timer interface
-                instructions.unreachable();
+            (
+                "wasi_snapshot_preview1",
+                "clock_time_get",
+                [
+                    wasmparser::ValType::I32,
+                    wasmparser::ValType::I64,
+                    wasmparser::ValType::I32,
+                ],
+                [wasmparser::ValType::I32],
+                true,
+                _,
+            ) => {
+                // Clocks 0 and 1 are the realtime and monotonic clocks, whose value is written
+                // and for which success is returned. The precision is ignored. Clocks 2 and 3
+                // are the process and thread CPU time clocks, for which `ENOTSUP` (58) is
+                // returned. `EINVAL` (28) is returned for the other clocks.
+                instructions
+                    .local_get(0)
+                    .i32_const(2)
+                    .i32_lt_u()
+                    .if_(wasm_encoder::BlockType::Result(wasm_encoder::ValType::I32))
+                    .local_get(2)
+                    .local_get(0)
+                    .if_(wasm_encoder::BlockType::Result(wasm_encoder::ValType::I64))
+                    .call(monotonic_now_function)
+                    .else_()
+                    .call(realtime_now_function)
+                    .end()
+                    .i64_store(mem_arg(0))
+                    .i32_const(0)
+                    .else_()
+                    .local_get(0)
+                    .i32_const(4)
+                    .i32_lt_u()
+                    .if_(wasm_encoder::BlockType::Result(wasm_encoder::ValType::I32))
+                    .i32_const(58)
+                    .else_()
+                    .i32_const(28)
+                    .end()
+                    .end();
             }
-            ("wasi:clocks/monotonic-clock" | "wasi:clocks/wall-clock", ..) => {
-                // TODO: implement using the Redshirt timer interface
-                instructions.unreachable();
+            (
+                "wasi_snapshot_preview1",
+                "poll_oneoff",
+                [
+                    wasmparser::ValType::I32,
+                    wasmparser::ValType::I32,
+                    wasmparser::ValType::I32,
+                    wasmparser::ValType::I32,
+                ],
+                [wasmparser::ValType::I32],
+                true,
+                _,
+            ) => {
+                // The parameters are a pointer to the subscriptions (local 0), a pointer to
+                // where to write the events (local 1), the number of subscriptions (local 2),
+                // and a pointer to where to write the number of events (local 3).
+                //
+                // The locals are: index of the current subscription (local 4), pointer to the
+                // current subscription (local 5), number of events written (local 6), tag of
+                // the current subscription (local 7), clock of the current subscription
+                // (local 8), pointer to the event being written (local 9), whether locals 15
+                // and 16 have been read (locals 10 and 11), the shortest timeout (local 12),
+                // timeout of the current subscription (local 13), current time of the clock of
+                // the current subscription (local 14), and current time of the realtime and
+                // monotonic clocks (locals 15 and 16).
+                //
+                // A first pass over the subscriptions calculates the shortest timeout, and
+                // writes an event for each subscription that is ready immediately: file
+                // descriptors, which aren't supported, and invalid clocks. If no event has
+                // been written, the function waits for the shortest timeout. A second pass
+                // then writes an event for each clock subscription whose timeout has elapsed.
+                // Clock subscriptions with a relative timeout are thus all considered as
+                // starting at the same moment.
+                //
+                // The subscriptions of WASI preview 0 have an additional 8 bytes field before
+                // the clock.
+                let (subscription_size, clock_offset, timeout_offset, flags_offset) =
+                    if import.module == "wasi_unstable" {
+                        (56, 24, 32, 48)
+                    } else {
+                        (48, 16, 24, 40)
+                    };
+
+                // `EINVAL` (28) is returned if there is no subscription.
+                instructions
+                    .local_get(2)
+                    .i32_eqz()
+                    .if_(wasm_encoder::BlockType::Empty)
+                    .i32_const(28)
+                    .return_()
+                    .end()
+                    .i64_const(-1)
+                    .local_set(12);
+
+                // First pass.
+                instructions
+                    .i32_const(0)
+                    .local_set(4)
+                    .block(wasm_encoder::BlockType::Empty)
+                    .loop_(wasm_encoder::BlockType::Empty)
+                    .local_get(4)
+                    .local_get(2)
+                    .i32_ge_u()
+                    .br_if(1)
+                    .local_get(0)
+                    .local_get(4)
+                    .i32_const(subscription_size)
+                    .i32_mul()
+                    .i32_add()
+                    .local_set(5)
+                    .local_get(5)
+                    .i32_load8_u(mem_arg(8))
+                    .local_set(7)
+                    .local_get(7)
+                    .i32_eqz()
+                    .if_(wasm_encoder::BlockType::Empty)
+                    .local_get(5)
+                    .i32_load(mem_arg(clock_offset))
+                    .local_set(8)
+                    .local_get(8)
+                    .i32_const(2)
+                    .i32_ge_u()
+                    .if_(wasm_encoder::BlockType::Empty);
+                write_poll_event(&mut instructions, None);
+                instructions.else_();
+                write_poll_relative_timeout(
+                    &mut instructions,
+                    timeout_offset,
+                    flags_offset,
+                    monotonic_now_function,
+                    realtime_now_function,
+                );
+                instructions
+                    .local_get(13)
+                    .local_get(12)
+                    .local_get(13)
+                    .local_get(12)
+                    .i64_lt_u()
+                    .select()
+                    .local_set(12)
+                    .end()
+                    .else_()
+                    // Unknown subscription types make the function return `EINVAL` (28).
+                    .local_get(7)
+                    .i32_const(3)
+                    .i32_ge_u()
+                    .if_(wasm_encoder::BlockType::Empty)
+                    .i32_const(28)
+                    .return_()
+                    .end();
+                // File descriptors aren't supported, and `EBADF` (8) is reported.
+                write_poll_event(&mut instructions, Some(8));
+                instructions
+                    .end()
+                    .local_get(4)
+                    .i32_const(1)
+                    .i32_add()
+                    .local_set(4)
+                    .br(0)
+                    .end()
+                    .end();
+
+                // Wait for the shortest timeout, or, if an event has already been written,
+                // only report the clocks whose timeout is 0.
+                instructions
+                    .local_get(6)
+                    .i32_eqz()
+                    .if_(wasm_encoder::BlockType::Empty)
+                    .local_get(12)
+                    .call(wake_up_in_function)
+                    .else_()
+                    .i64_const(0)
+                    .local_set(12)
+                    .end();
+
+                // Second pass.
+                instructions
+                    .i32_const(0)
+                    .local_set(4)
+                    .block(wasm_encoder::BlockType::Empty)
+                    .loop_(wasm_encoder::BlockType::Empty)
+                    .local_get(4)
+                    .local_get(2)
+                    .i32_ge_u()
+                    .br_if(1)
+                    .local_get(0)
+                    .local_get(4)
+                    .i32_const(subscription_size)
+                    .i32_mul()
+                    .i32_add()
+                    .local_set(5)
+                    .local_get(5)
+                    .i32_load8_u(mem_arg(8))
+                    .local_set(7)
+                    .local_get(7)
+                    .i32_eqz()
+                    .if_(wasm_encoder::BlockType::Empty)
+                    .local_get(5)
+                    .i32_load(mem_arg(clock_offset))
+                    .local_set(8)
+                    .local_get(8)
+                    .i32_const(2)
+                    .i32_lt_u()
+                    .if_(wasm_encoder::BlockType::Empty);
+                write_poll_relative_timeout(
+                    &mut instructions,
+                    timeout_offset,
+                    flags_offset,
+                    monotonic_now_function,
+                    realtime_now_function,
+                );
+                instructions
+                    .local_get(13)
+                    .local_get(12)
+                    .i64_le_u()
+                    .if_(wasm_encoder::BlockType::Empty);
+                write_poll_event(&mut instructions, Some(0));
+                instructions
+                    .end()
+                    .end()
+                    .end()
+                    .local_get(4)
+                    .i32_const(1)
+                    .i32_add()
+                    .local_set(4)
+                    .br(0)
+                    .end()
+                    .end();
+
+                // Write the number of events and return success.
+                instructions
+                    .local_get(3)
+                    .local_get(6)
+                    .i32_store(mem_arg(0))
+                    .i32_const(0);
+            }
+            ("wasi:clocks/monotonic-clock", "now", [], [wasmparser::ValType::I64], true, _) => {
+                instructions.call(monotonic_now_function);
+            }
+            ("wasi:clocks/wall-clock", "now", [wasmparser::ValType::I32], [], true, _) => {
+                // Writes a `datetime`, which consists in `seconds: u64` at offset 0 and
+                // `nanoseconds: u32` at offset 8. Local 1 holds the time in nanoseconds.
+                instructions
+                    .call(realtime_now_function)
+                    .local_set(1)
+                    .local_get(0)
+                    .local_get(1)
+                    .i64_const(1_000_000_000)
+                    .i64_div_u()
+                    .i64_store(mem_arg(0))
+                    .local_get(0)
+                    .local_get(1)
+                    .i64_const(1_000_000_000)
+                    .i64_rem_u()
+                    .i32_wrap_i64()
+                    .i32_store(mem_arg(8));
             }
             _ => {
                 // TODO: implement using the appropriate Redshirt interfaces
@@ -628,9 +1025,375 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
         replacement_functions.push(function);
     }
 
+    // Generate the functions, types, and imports that the replacement functions use in order
+    // to send requests on Redshirt interfaces.
+    //
+    // Requests are sent with the identifier 0. As WASI programs are single-threaded, and as
+    // only the replacement functions send requests, only one request is ever in progress.
+    //
+    // Requests are written to and responses read from a 64 kiB scratch buffer, allocated at the
+    // end of the linear memory the first time it is needed. Requests are written at the start
+    // of the buffer, and messages are received at offset 16.
+    let mut added_types = Vec::new();
+    let mut added_imports = Vec::new();
+    let mut helper_functions = Vec::new();
+    if uses_interfaces {
+        added_types.extend([
+            // `request`.
+            wasm_encoder::FuncType::new(
+                [
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                ],
+                [],
+            ),
+            // `wait_for_message`.
+            wasm_encoder::FuncType::new(
+                [wasm_encoder::ValType::I32, wasm_encoder::ValType::I32],
+                [wasm_encoder::ValType::I32],
+            ),
+            wasm_encoder::FuncType::new([], [wasm_encoder::ValType::I32]),
+            wasm_encoder::FuncType::new([wasm_encoder::ValType::I32], [wasm_encoder::ValType::I64]),
+            wasm_encoder::FuncType::new([], [wasm_encoder::ValType::I64]),
+            wasm_encoder::FuncType::new([wasm_encoder::ValType::I64], []),
+        ]);
+
+        added_imports.push((
+            String::from("interface"),
+            "wait_for_message",
+            wait_for_message_type,
+        ));
+        if uses_timer {
+            added_imports.push((
+                interface_module_name(&timer_interface::timer::HASH),
+                "request",
+                request_type,
+            ));
+        }
+        if uses_realtime_clock {
+            added_imports.push((
+                interface_module_name(&realtime_clock_interface::realtime_clock::HASH),
+                "request",
+                request_type,
+            ));
+        }
+
+        // Returns the address of the scratch buffer, allocating it if necessary. The global
+        // holds `-1` if the buffer hasn't been allocated yet, which can't be the address of
+        // a page.
+        // FIXME: the program's memory allocator must cope with the memory being grown by
+        // someone else, which isn't great; find a mechanism that doesn't modify the layout of
+        // the memory of the program
+        let mut function = wasm_encoder::Function::new([]);
+        function
+            .instructions()
+            .global_get(scratch_global)
+            .i32_const(-1)
+            .i32_eq()
+            .if_(wasm_encoder::BlockType::Empty)
+            .i32_const(1)
+            .memory_grow(0)
+            .global_set(scratch_global)
+            .global_get(scratch_global)
+            .i32_const(-1)
+            .i32_eq()
+            .if_(wasm_encoder::BlockType::Empty)
+            .unreachable()
+            .end()
+            .global_get(scratch_global)
+            .i32_const(16)
+            .i32_shl()
+            .global_set(scratch_global)
+            .end()
+            .global_get(scratch_global)
+            .end();
+        helper_functions.push((void_to_i32_type, function));
+
+        // Waits for the response to the request with the identifier 0, and returns the
+        // address of the response in the scratch buffer. Local 0 holds the address of the
+        // scratch buffer, local 1 the length of the received message, and local 2 the
+        // additional information of the head of the response.
+        //
+        // Received messages consist in the public key of the sender, always encoded in 34
+        // bytes, the kind of message, always encoded in one byte, the identifier of the request
+        // as a CBOR `uint` (encoded as the single byte 0 if it is 0), and the message as a
+        // CBOR byte string. Other messages than responses to the request with the
+        // identifier 0 can't normally be received, as the program doesn't implement any
+        // interface, but are ignored anyway.
+        let mut function = wasm_encoder::Function::new_with_locals_types([
+            wasm_encoder::ValType::I32,
+            wasm_encoder::ValType::I32,
+            wasm_encoder::ValType::I32,
+        ]);
+        function
+            .instructions()
+            .call(scratch_function)
+            .local_set(0)
+            .loop_(wasm_encoder::BlockType::Empty)
+            .local_get(0)
+            .i32_const(16)
+            .i32_add()
+            .i32_const(65520)
+            .call(wait_for_message_import)
+            .local_set(1)
+            // A message larger than the buffer would be returned again and again.
+            .local_get(1)
+            .i32_const(65520)
+            .i32_gt_u()
+            .if_(wasm_encoder::BlockType::Empty)
+            .unreachable()
+            .end()
+            // Kind 2 is a response.
+            .local_get(0)
+            .i32_load8_u(mem_arg(16 + 34))
+            .i32_const(2)
+            .i32_ne()
+            .local_get(0)
+            .i32_load8_u(mem_arg(16 + 35))
+            .i32_const(0)
+            .i32_ne()
+            .i32_or()
+            .br_if(0)
+            .end()
+            // Skip the head of the byte string. Its argument, if not in the additional
+            // information, is 1, 2, or 4 bytes.
+            .local_get(0)
+            .i32_load8_u(mem_arg(16 + 36))
+            .i32_const(0x1f)
+            .i32_and()
+            .local_set(2)
+            .local_get(0)
+            .i32_const(16 + 36 + 1)
+            .i32_add()
+            .local_get(2)
+            .i32_const(24)
+            .i32_ge_u()
+            .if_(wasm_encoder::BlockType::Result(wasm_encoder::ValType::I32))
+            .i32_const(1)
+            .local_get(2)
+            .i32_const(24)
+            .i32_sub()
+            .i32_shl()
+            .else_()
+            .i32_const(0)
+            .end()
+            .i32_add()
+            .end();
+        helper_functions.push((void_to_i32_type, function));
+
+        // Decodes the CBOR `uint` found at the address passed as parameter (local 0). Traps if
+        // it isn't a valid `uint`. Local 1 holds the head of the item then its additional
+        // information, local 2 the number of bytes of the argument left to read, and local 3
+        // the value.
+        let mut function = wasm_encoder::Function::new_with_locals_types([
+            wasm_encoder::ValType::I32,
+            wasm_encoder::ValType::I32,
+            wasm_encoder::ValType::I64,
+        ]);
+        function
+            .instructions()
+            .local_get(0)
+            .i32_load8_u(mem_arg(0))
+            .local_tee(1)
+            .i32_const(5)
+            .i32_shr_u()
+            .local_get(1)
+            .i32_const(0x1f)
+            .i32_and()
+            .local_tee(1)
+            .i32_const(27)
+            .i32_gt_u()
+            .i32_or()
+            .if_(wasm_encoder::BlockType::Empty)
+            .unreachable()
+            .end()
+            .local_get(1)
+            .i32_const(24)
+            .i32_lt_u()
+            .if_(wasm_encoder::BlockType::Empty)
+            .local_get(1)
+            .i64_extend_i32_u()
+            .return_()
+            .end()
+            .i32_const(1)
+            .local_get(1)
+            .i32_const(24)
+            .i32_sub()
+            .i32_shl()
+            .local_set(2)
+            .loop_(wasm_encoder::BlockType::Empty)
+            .local_get(3)
+            .i64_const(8)
+            .i64_shl()
+            .local_get(0)
+            .i32_const(1)
+            .i32_add()
+            .local_tee(0)
+            .i64_load8_u(mem_arg(0))
+            .i64_or()
+            .local_set(3)
+            .local_get(2)
+            .i32_const(1)
+            .i32_sub()
+            .local_tee(2)
+            .br_if(0)
+            .end()
+            .local_get(3)
+            .end();
+        helper_functions.push((i32_to_i64_type, function));
+
+        // Functions that send a request asking for the current time and return the time
+        // found in the response.
+        for (is_realtime, request_import, request, response) in [
+            (
+                false,
+                timer_request_import,
+                {
+                    let mut request = Vec::new();
+                    timer_interface::timer::MonotonicNowRequest { tag: () }
+                        .encode_into(|bytes| request.extend_from_slice(bytes));
+                    request
+                },
+                {
+                    let mut response = Vec::new();
+                    timer_interface::timer::MonotonicNowResponse {
+                        tag: (),
+                        nanoseconds: 0,
+                    }
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                    response
+                },
+            ),
+            (
+                true,
+                realtime_clock_request_import,
+                {
+                    let mut request = Vec::new();
+                    realtime_clock_interface::realtime_clock::RealtimeNowRequest { tag: () }
+                        .encode_into(|bytes| request.extend_from_slice(bytes));
+                    request
+                },
+                {
+                    let mut response = Vec::new();
+                    realtime_clock_interface::realtime_clock::RealtimeNowResponse {
+                        tag: (),
+                        nanoseconds: 0,
+                    }
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                    response
+                },
+            ),
+        ]
+        .into_iter()
+        .filter(|(is_realtime, ..)| {
+            if *is_realtime {
+                uses_realtime_clock
+            } else {
+                uses_timer
+            }
+        }) {
+            // The response ends with the time, which is 0 in `response` and is thus encoded
+            // in the last byte. Local 0 holds the address of the scratch buffer, then the
+            // address of the response, and local 1 the time.
+            let Some((_, response_prefix)) = response.split_last() else {
+                unreachable!()
+            };
+            let mut function = wasm_encoder::Function::new_with_locals_types([
+                wasm_encoder::ValType::I32,
+                wasm_encoder::ValType::I64,
+            ]);
+            let mut instructions = function.instructions();
+            instructions.call(scratch_function).local_set(0);
+            write_bytes(&mut instructions, 0, 0, &request);
+            instructions
+                .i32_const(0)
+                .local_get(0)
+                .i32_const(i32::try_from(request.len()).unwrap_or_else(|_| unreachable!()))
+                .call(request_import)
+                .call(wait_response_function)
+                .local_set(0);
+            check_bytes(&mut instructions, 0, response_prefix);
+            instructions
+                .local_get(0)
+                .i32_const(i32::try_from(response_prefix.len()).unwrap_or_else(|_| unreachable!()))
+                .i32_add()
+                .call(read_uint_function);
+            if is_realtime {
+                // Convert the TAI time into the UTC time that WASI expects, by subtracting the
+                // offset between TAI and UTC, which is 37 seconds.
+                // TODO: this is only correct as long as no new leap second is announced
+                instructions
+                    .local_tee(1)
+                    .i64_const(37_000_000_000)
+                    .i64_sub()
+                    .i64_const(0)
+                    .local_get(1)
+                    .i64_const(37_000_000_000)
+                    .i64_ge_u()
+                    .select();
+            }
+            instructions.end();
+            helper_functions.push((void_to_i64_type, function));
+
+            // `wake_up_in_function` follows `monotonic_now_function`.
+            if is_realtime {
+                continue;
+            }
+
+            // Sends a request asking to wait for the number of nanoseconds passed as parameter
+            // (local 0), and waits for the response. Local 1 holds the address of the scratch
+            // buffer, then the address of the response. The request ends with the number of
+            // nanoseconds, which is `u64::MAX` in `request` and is thus encoded with its
+            // argument in the last 8 bytes, in big endian.
+            let mut request = Vec::new();
+            timer_interface::timer::WakeUpInRequest {
+                tag: (),
+                nanoseconds: u64::MAX,
+            }
+            .encode_into(|bytes| request.extend_from_slice(bytes));
+            let Some(request_prefix) = request.get(..request.len() - 8) else {
+                unreachable!()
+            };
+            let mut response = Vec::new();
+            timer_interface::timer::WakeUpInResponse { tag: () }
+                .encode_into(|bytes| response.extend_from_slice(bytes));
+            let mut function =
+                wasm_encoder::Function::new_with_locals_types([wasm_encoder::ValType::I32]);
+            let mut instructions = function.instructions();
+            instructions.call(scratch_function).local_set(1);
+            write_bytes(&mut instructions, 1, 0, request_prefix);
+            for (index, offset) in (0..8u64).zip(request_prefix.len()..) {
+                instructions
+                    .local_get(1)
+                    .local_get(0)
+                    .i64_const(i64::try_from(56 - 8 * index).unwrap_or_else(|_| unreachable!()))
+                    .i64_shr_u()
+                    .i64_store8(mem_arg(
+                        u64::try_from(offset).unwrap_or_else(|_| unreachable!()),
+                    ));
+            }
+            instructions
+                .i32_const(0)
+                .local_get(1)
+                .i32_const(i32::try_from(request.len()).unwrap_or_else(|_| unreachable!()))
+                .call(timer_request_import)
+                .call(wait_response_function)
+                .local_set(1);
+            check_bytes(&mut instructions, 1, &response);
+            instructions.end();
+            helper_functions.push((i64_to_void_type, function));
+        }
+    }
+
     let mut rewriter = Rewriter {
         wasi_imports,
         replacement_functions,
+        added_types,
+        added_imports,
+        helper_functions,
+        add_scratch_global: uses_interfaces,
+        global_section_emitted: false,
         function_indices,
         main_export: start_export.filter(|_| !has_main_export),
         function_section_emitted: false,
@@ -697,6 +1460,9 @@ impl core::error::Error for Error {
 struct WasiImport<'a> {
     /// Wasm module name of the import, such as `wasi_snapshot_preview1`.
     module: &'a str,
+    /// Same as [`WasiImport::module`], but without the version for WASI preview 2 and later,
+    /// and with `wasi_unstable` replaced with `wasi_snapshot_preview1`.
+    normalized_module: &'a str,
     /// Name of the import, such as `fd_write`.
     name: &'a str,
     /// Index of the type of the function, which is the same in the original and the
@@ -711,6 +1477,18 @@ struct Rewriter<'a> {
     wasi_imports: Vec<WasiImport<'a>>,
     /// Body of the function that replaces each element of [`Rewriter::wasi_imports`].
     replacement_functions: Vec<wasm_encoder::Function>,
+    /// Types to add after the types of the original module.
+    added_types: Vec<wasm_encoder::FuncType>,
+    /// Function imports to add after the imports of the original module, as Wasm module name,
+    /// name, and type index.
+    added_imports: Vec<(String, &'static str, u32)>,
+    /// Functions to add after the replacement functions, as type index and body.
+    helper_functions: Vec<(u32, wasm_encoder::Function)>,
+    /// If `true`, a mutable `i32` global initialized to `-1` must be added after the globals of
+    /// the original module.
+    add_scratch_global: bool,
+    /// `true` if the global section of the rewritten module has been written.
+    global_section_emitted: bool,
     /// For each function index of the original module, the corresponding function index in
     /// the rewritten module.
     function_indices: Vec<u32>,
@@ -752,6 +1530,45 @@ impl Reencode for Rewriter<'_> {
             }
             self.parse_import(imports, import)?;
         }
+        for (module, name, type_index) in &self.added_imports {
+            imports.import(
+                module,
+                name,
+                wasm_encoder::EntityType::Function(*type_index),
+            );
+        }
+        Ok(())
+    }
+
+    fn parse_type_section(
+        &mut self,
+        types: &mut wasm_encoder::TypeSection,
+        section: wasmparser::TypeSectionReader<'_>,
+    ) -> Result<(), reencode::Error> {
+        reencode::utils::parse_type_section(self, types, section)?;
+        for func_type in &self.added_types {
+            types.ty().func_type(func_type);
+        }
+        Ok(())
+    }
+
+    fn parse_global_section(
+        &mut self,
+        globals: &mut wasm_encoder::GlobalSection,
+        section: wasmparser::GlobalSectionReader<'_>,
+    ) -> Result<(), reencode::Error> {
+        reencode::utils::parse_global_section(self, globals, section)?;
+        if self.add_scratch_global {
+            globals.global(
+                wasm_encoder::GlobalType {
+                    val_type: wasm_encoder::ValType::I32,
+                    mutable: true,
+                    shared: false,
+                },
+                &wasm_encoder::ConstExpr::i32_const(-1),
+            );
+        }
+        self.global_section_emitted = true;
         Ok(())
     }
 
@@ -764,6 +1581,9 @@ impl Reencode for Rewriter<'_> {
         for import in &self.wasi_imports {
             functions.function(import.type_index);
         }
+        for (type_index, _) in &self.helper_functions {
+            functions.function(*type_index);
+        }
         self.function_section_emitted = true;
         Ok(())
     }
@@ -775,6 +1595,9 @@ impl Reencode for Rewriter<'_> {
     ) -> Result<(), reencode::Error> {
         reencode::utils::parse_code_section(self, code, section)?;
         for function in &self.replacement_functions {
+            code.function(function);
+        }
+        for (_, function) in &self.helper_functions {
             code.function(function);
         }
         self.code_section_emitted = true;
@@ -833,8 +1656,39 @@ impl Reencode for Rewriter<'_> {
             for import in &self.wasi_imports {
                 functions.function(import.type_index);
             }
+            for (type_index, _) in &self.helper_functions {
+                functions.function(*type_index);
+            }
             module.section(&functions);
             self.function_section_emitted = true;
+        }
+
+        if self.add_scratch_global
+            && !self.global_section_emitted
+            && !matches!(
+                before,
+                Some(
+                    wasm_encoder::SectionId::Type
+                        | wasm_encoder::SectionId::Import
+                        | wasm_encoder::SectionId::Function
+                        | wasm_encoder::SectionId::Table
+                        | wasm_encoder::SectionId::Memory
+                        | wasm_encoder::SectionId::Tag
+                        | wasm_encoder::SectionId::Global
+                )
+            )
+        {
+            let mut globals = wasm_encoder::GlobalSection::new();
+            globals.global(
+                wasm_encoder::GlobalType {
+                    val_type: wasm_encoder::ValType::I32,
+                    mutable: true,
+                    shared: false,
+                },
+                &wasm_encoder::ConstExpr::i32_const(-1),
+            );
+            module.section(&globals);
+            self.global_section_emitted = true;
         }
 
         if !self.code_section_emitted
@@ -842,6 +1696,9 @@ impl Reencode for Rewriter<'_> {
         {
             let mut code = wasm_encoder::CodeSection::new();
             for function in &self.replacement_functions {
+                code.function(function);
+            }
+            for (_, function) in &self.helper_functions {
                 code.function(function);
             }
             module.section(&code);
@@ -889,6 +1746,161 @@ fn write_bytes(
             });
         chunk_offset += 1;
     }
+}
+
+/// Returns the name of the Wasm module from which to import the functions that send messages on
+/// the interface with the given hash.
+fn interface_module_name(hash: &[u8; 32]) -> String {
+    let mut name = String::from("interface-");
+    for byte in hash {
+        for nibble in [byte >> 4, byte & 0xf] {
+            name.push(char::from_digit(u32::from(nibble), 16).unwrap_or_else(|| unreachable!()));
+        }
+    }
+    name
+}
+
+/// Returns the [`wasm_encoder::MemArg`] of an access to the linear memory 0 with the given
+/// offset and no alignment hint.
+fn mem_arg(offset: u64) -> wasm_encoder::MemArg {
+    wasm_encoder::MemArg {
+        offset,
+        align: 0,
+        target: wasm_encoder::MemArgTarget::Memory(0),
+        ordering: None,
+    }
+}
+
+/// Appends to `instructions` instructions that trap if the linear memory 0, at the address
+/// found in the local whose index is `base_local`, doesn't start with `bytes`.
+fn check_bytes(
+    instructions: &mut wasm_encoder::InstructionSink<'_>,
+    base_local: u32,
+    bytes: &[u8],
+) {
+    instructions.i32_const(0);
+    for (offset, byte) in (0u64..).zip(bytes) {
+        instructions
+            .local_get(base_local)
+            .i32_load8_u(mem_arg(offset))
+            .i32_const(i32::from(*byte))
+            .i32_ne()
+            .i32_or();
+    }
+    instructions
+        .if_(wasm_encoder::BlockType::Empty)
+        .unreachable()
+        .end();
+}
+
+/// Appends to `instructions` instructions that write an event in the implementation of
+/// `poll_oneoff`, using the locals described there. The error code of the event is `error`,
+/// or, if `None`, `ENOTSUP` (58) if the clock of the subscription is a CPU time clock and
+/// `EINVAL` (28) otherwise.
+fn write_poll_event(instructions: &mut wasm_encoder::InstructionSink<'_>, error: Option<i32>) {
+    // An event consists in the user data of the subscription (`u64`) at offset 0, the error
+    // code (`u16`) at offset 8, the type of the event (`u8`, the same as the tag of the
+    // subscription) at offset 10, and the size and flags of the file descriptor events,
+    // which are always 0 here, at offsets 16 and 24. The padding is filled with zeroes.
+    instructions
+        .local_get(1)
+        .local_get(6)
+        .i32_const(32)
+        .i32_mul()
+        .i32_add()
+        .local_tee(9)
+        .local_get(5)
+        .i64_load(mem_arg(0))
+        .i64_store(mem_arg(0))
+        .local_get(9);
+    match error {
+        Some(error) => {
+            instructions.i32_const(error);
+        }
+        None => {
+            instructions
+                .i32_const(58)
+                .i32_const(28)
+                .local_get(8)
+                .i32_const(4)
+                .i32_lt_u()
+                .select();
+        }
+    }
+    instructions
+        .local_get(7)
+        .i32_const(16)
+        .i32_shl()
+        .i32_or()
+        .i64_extend_i32_u()
+        .i64_store(mem_arg(8))
+        .local_get(9)
+        .i64_const(0)
+        .i64_store(mem_arg(16))
+        .local_get(9)
+        .i64_const(0)
+        .i64_store(mem_arg(24))
+        .local_get(6)
+        .i32_const(1)
+        .i32_add()
+        .local_set(6);
+}
+
+/// Appends to `instructions` instructions that calculate, in the implementation of
+/// `poll_oneoff`, the timeout of the current clock subscription relative to now, using the
+/// locals described there. Absolute timeouts are converted using the current time of the
+/// clock, which is read only once per call to `poll_oneoff`.
+fn write_poll_relative_timeout(
+    instructions: &mut wasm_encoder::InstructionSink<'_>,
+    timeout_offset: u64,
+    flags_offset: u64,
+    monotonic_now_function: u32,
+    realtime_now_function: u32,
+) {
+    // Bit 0 of the flags indicates an absolute timeout. Clock 1 is the monotonic clock, and
+    // clock 0 the realtime clock.
+    instructions
+        .local_get(5)
+        .i64_load(mem_arg(timeout_offset))
+        .local_set(13)
+        .local_get(5)
+        .i32_load16_u(mem_arg(flags_offset))
+        .i32_const(1)
+        .i32_and()
+        .if_(wasm_encoder::BlockType::Empty)
+        .local_get(8)
+        .if_(wasm_encoder::BlockType::Result(wasm_encoder::ValType::I64))
+        .local_get(11)
+        .i32_eqz()
+        .if_(wasm_encoder::BlockType::Empty)
+        .call(monotonic_now_function)
+        .local_set(16)
+        .i32_const(1)
+        .local_set(11)
+        .end()
+        .local_get(16)
+        .else_()
+        .local_get(10)
+        .i32_eqz()
+        .if_(wasm_encoder::BlockType::Empty)
+        .call(realtime_now_function)
+        .local_set(15)
+        .i32_const(1)
+        .local_set(10)
+        .end()
+        .local_get(15)
+        .end()
+        .local_set(14)
+        .local_get(13)
+        .local_get(14)
+        .i64_sub()
+        .i64_const(0)
+        .local_get(13)
+        .local_get(14)
+        .i64_gt_u()
+        .select()
+        .local_set(13)
+        .end();
 }
 
 #[cfg(test)]
