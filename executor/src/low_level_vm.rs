@@ -1650,6 +1650,20 @@ struct Translator<'a> {
     /// Each local and its type, parameters first.
     locals: Vec<(Variable, ir::Type)>,
     stack: Vec<ir::Value>,
+    /// Variables backing the first entries of `stack`.
+    ///
+    /// The entries of `stack` that are below the height of a control construct can't simply
+    /// be `ir::Value`s, as a call within the construct reloads them from the frame in a resume
+    /// block, and the reloaded values don't dominate the code that follows the construct, nor
+    /// the `else` branch, nor the loop header. For this reason, when a construct starts, all
+    /// the entries below its height are assigned a variable, and the corresponding entries of
+    /// `stack` are updated with [`FunctionBuilder::use_var`] whenever the translation switches
+    /// to a block that isn't dominated by the previous one, which happens on `loop`, `else`,
+    /// and `end`.
+    ///
+    /// Its length is always equal to the height of the innermost frame, not counting the
+    /// frames found in unreachable code.
+    stack_vars: Vec<Variable>,
     frames: Vec<Frame>,
     reachable: bool,
     func_refs: BTreeMap<u32, ir::FuncRef>,
@@ -1695,6 +1709,7 @@ impl<'a> Translator<'a> {
             wasm_sig,
             locals: Vec::new(),
             stack: Vec::new(),
+            stack_vars: Vec::new(),
             frames: Vec::new(),
             reachable: true,
             func_refs: BTreeMap::new(),
@@ -1893,6 +1908,22 @@ impl<'a> Translator<'a> {
                 frame,
                 ((header_size + self.locals.len() + i) * 8) as i32,
             );
+            if let Some(var) = self.stack_vars.get(i) {
+                self.builder.def_var(*var, self.stack[i]);
+            }
+        }
+    }
+
+    /// Assigns a variable to each entry of the operand stack below `height` that doesn't have
+    /// one yet. Must be called when a control construct starts, `height` being its height,
+    /// which is always superior or equal to the height of the parent construct.
+    /// See [`Translator::stack_vars`].
+    fn assign_stack_vars(&mut self, height: usize) {
+        for i in self.stack_vars.len()..height {
+            let ty = self.builder.func.dfg.value_type(self.stack[i]);
+            let var = self.builder.declare_var(ty);
+            self.builder.def_var(var, self.stack[i]);
+            self.stack_vars.push(var);
         }
     }
 
@@ -2198,6 +2229,7 @@ impl<'a> Translator<'a> {
             Operator::Block { blockty } => {
                 let (params, results) = self.block_type(blockty)?;
                 let dest = self.create_block_with_params(&results);
+                self.assign_stack_vars(self.stack.len() - params.len());
                 self.frames.push(Frame {
                     kind: FrameKind::Block,
                     dest,
@@ -2212,12 +2244,17 @@ impl<'a> Translator<'a> {
                 let header = self.create_block_with_params(&params);
                 let dest = self.create_block_with_params(&results);
                 let args = self.top_n(params.len());
-                self.builder.ins().jump(header, &args);
                 let height = self.stack.len() - params.len();
+                self.assign_stack_vars(height);
+                self.builder.ins().jump(header, &args);
                 self.stack.truncate(height);
                 self.builder.switch_to_block(header);
-                self.stack
-                    .extend_from_slice(self.builder.block_params(header));
+                // `use_var` might add parameters to the block, which must be retrieved before.
+                let header_params = self.builder.block_params(header).to_vec();
+                for (i, var) in self.stack_vars.iter().enumerate() {
+                    self.stack[i] = self.builder.use_var(*var);
+                }
+                self.stack.extend_from_slice(&header_params);
                 self.frames.push(Frame {
                     kind: FrameKind::Loop { header },
                     dest,
@@ -2233,11 +2270,12 @@ impl<'a> Translator<'a> {
                 let then_block = self.builder.create_block();
                 let else_block = self.builder.create_block();
                 let dest = self.create_block_with_params(&results);
+                let height = self.stack.len() - params.len();
+                self.assign_stack_vars(height);
                 self.builder
                     .ins()
                     .brif(cond, then_block, &[], else_block, &[]);
                 self.builder.switch_to_block(then_block);
-                let height = self.stack.len() - params.len();
                 self.frames.push(Frame {
                     kind: FrameKind::If {
                         else_block,
@@ -2276,8 +2314,12 @@ impl<'a> Translator<'a> {
                 let else_block = *else_block;
                 let params = params.clone();
                 self.stack.truncate(frame.height);
-                self.stack.extend_from_slice(&params);
+                self.stack_vars.truncate(frame.height);
                 self.builder.switch_to_block(else_block);
+                for (i, var) in self.stack_vars.iter().enumerate() {
+                    self.stack[i] = self.builder.use_var(*var);
+                }
+                self.stack.extend_from_slice(&params);
                 self.reachable = true;
             }
             Operator::End => {
@@ -2303,9 +2345,18 @@ impl<'a> Translator<'a> {
                     frame.dest_reached = true;
                 }
                 self.stack.truncate(frame.height);
+                self.stack_vars.truncate(frame.height);
                 self.builder.switch_to_block(frame.dest);
-                self.stack
-                    .extend_from_slice(self.builder.block_params(frame.dest));
+                // `use_var` might add parameters to the block, which must be retrieved before.
+                let dest_params = self.builder.block_params(frame.dest).to_vec();
+                for (i, var) in self.stack_vars.iter().enumerate() {
+                    self.stack[i] = self.builder.use_var(*var);
+                }
+                // The entries between the height of the parent frame and the height of the
+                // construct can now be popped, and thus no longer have a variable.
+                self.stack_vars
+                    .truncate(self.frames.last().map_or(0, |parent| parent.height));
+                self.stack.extend_from_slice(&dest_params);
                 self.reachable = frame.dest_reached;
             }
             Operator::Br { relative_depth } => {

@@ -81,6 +81,32 @@ fn random_operations() {
                 (local.set 1 (i32.add (local.get 1) (i32.const 1)))
                 (br $l)))
             (local.get 2))
+
+          ;; Returns `x * 1000 + fib(y % 10) + 7 + 5 + y % 5`. Keeps values on the operand
+          ;; stack, below the `if`, `loop`, and `block` constructs, across calls made within
+          ;; these constructs.
+          (func (export "stack_across_calls") (param i32 i32) (result i32) (local i32)
+            (i32.mul (local.get 0) (i32.const 1000))
+            (if (result i32) (i32.and (local.get 1) (i32.const 1))
+              (then (call $fib (i32.rem_u (local.get 1) (i32.const 10))))
+              (else (call $fib (i32.rem_u (local.get 1) (i32.const 10)))))
+            (i32.add)
+            (i32.const 7)
+            (loop $l
+              (if (i32.lt_u (local.get 2) (i32.rem_u (local.get 1) (i32.const 5)))
+                (then
+                  (drop (call $fib (local.get 2)))
+                  (local.set 2 (i32.add (local.get 2) (i32.const 1)))
+                  (br $l))))
+            (i32.add)
+            (block (result i32)
+              (call $fib (i32.const 5))
+              (br_if 0 (local.get 1))
+              (drop)
+              (i32.const 5))
+            (i32.add)
+            (local.get 2)
+            (i32.add))
         )
         "#
     );
@@ -353,6 +379,22 @@ fn random_operations() {
                     Err(err) => panic!("{err}"),
                 }
                 assert_eq!(instance.memory(), &memory[..]);
+            }
+            11 => {
+                let expected = a_i32
+                    .wrapping_mul(1000)
+                    .wrapping_add(fib[usize::try_from(b % 10).unwrap_or_else(|_| unreachable!())])
+                    .wrapping_add(7 + 5)
+                    .wrapping_add((b % 5).cast_signed());
+                let result = run(
+                    &mut instance,
+                    "stack_across_calls",
+                    &[Value::I32(a_i32), Value::I32(b_i32)],
+                );
+                assert_eq!(
+                    result.unwrap_or_else(|err| panic!("{err:?}")),
+                    [Value::I32(expected)]
+                );
             }
             _ => {
                 let n = a % 200;
