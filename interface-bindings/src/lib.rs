@@ -39,6 +39,11 @@ use quote::quote;
 ///   `request`) to the function named `request` or `notification` imported from
 ///   the Wasm module named `interface_<hex>`, where `<hex>` is the lowercase hexadecimal
 ///   representation of `HASH`. Calling these functions panics on targets other than Wasm.
+/// - One `emit_foo_with_id(id: u32, request: &Foo)` function per message of the interface that
+///   expects a response. Contrary to `emit_foo`, the function returns as soon as the request has
+///   been sent. The response is later delivered to the program as a message, alongside the
+///   identifier passed as parameter, whose meaning is entirely up to the caller. This makes it
+///   possible to wait for the responses to multiple requests at the same time.
 /// - A `decode(data)` function on every generated type, that decodes a value of that type from
 ///   its CBOR encoding, and a `DecodeError` type returned when decoding fails. Indefinite-length
 ///   CBOR items and tags aren't supported. A `decode_partial(data)` function is also generated,
@@ -285,9 +290,16 @@ fn generate(
 
         let function_name = format!("emit_{}", snake_case(request_name));
         let function_ident = make_ident(&function_name)?;
+        let with_id_function_name = format!("{function_name}_with_id");
+        let with_id_function_ident = make_ident(&with_id_function_name)?;
         if !emit_function_names.insert(function_name) {
             return Err(format!(
                 "multiple messages generate a function named `{function_ident}`"
+            ));
+        }
+        if response.is_some() && !emit_function_names.insert(with_id_function_name) {
+            return Err(format!(
+                "multiple messages generate a function named `{with_id_function_ident}`"
             ));
         }
 
@@ -345,6 +357,30 @@ fn generate(
                     }
                 }
             });
+
+            if response.is_some() {
+                emit_functions.push(quote! {
+                    pub fn #with_id_function_ident(id: u32, request: &#request_type) {
+                        let mut encoded = alloc::vec::Vec::new();
+                        request
+                            .clone()    // TODO: don't clone?
+                            .encode_into(|bytes| encoded.extend_from_slice(bytes));
+
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            // SAFETY: the pointer and length designate a valid buffer, alive
+                            // for the entire duration of the call.
+                            unsafe { __ffi::request(id, encoded.as_ptr(), encoded.len()) };
+                        }
+
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let _ = (id, encoded);
+                            panic!("emitting messages is only supported on Wasm")
+                        }
+                    }
+                });
+            }
         }
     }
 
