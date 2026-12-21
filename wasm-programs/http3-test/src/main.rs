@@ -5,7 +5,9 @@
 //!
 //! The program first resolves the name of the server by sending DNS queries to public DNS
 //! resolvers. It then connects to the server with QUIC, which is implemented by `quinn-proto` on
-//! top of the `udp` interface, and sends a single `GET` request. Only the subset of HTTP/3 and
+//! top of the `udp` interface, and sends a single `GET` request. The cryptography of TLS and of
+//! QUIC is entirely written in Rust, so that building the program doesn't require a C compiler.
+//! See the `quic_crypto` module. Only the subset of HTTP/3 and
 //! of QPACK that this requires is implemented: the dynamic table of QPACK is left disabled, the
 //! headers of the response are ignored except for the status code, and so is everything that
 //! the server sends on other streams than the one of the request.
@@ -22,6 +24,8 @@ extern crate alloc;
 use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::{sync::Mutex, time::Instant};
+
+mod quic_crypto;
 
 interface_bindings::interface_bindings!("../../interfaces/random.cddl");
 interface_bindings::interface_bindings!("../../interfaces/test.cddl");
@@ -194,7 +198,7 @@ fn main() {
         // Offset of the next item to decode in the answer, or `None` if the answer is invalid
         // or if the resolver reports an error. The header is followed with the questions,
         // which consist in a name, a type, and a class.
-        let mut offset = Some(12usize).filter(|_| header[3] & 0x0f == 0);
+        let mut offset = (header[3] & 0x0f == 0).then_some(12usize);
         for _ in 0..u16::from_be_bytes([header[4], header[5]]) {
             offset = offset
                 .and_then(|offset| skip_dns_name(answer, offset))
@@ -238,10 +242,22 @@ fn main() {
     };
 
     // TLS 1.3 is the only version of TLS that QUIC supports.
-    // The provider based on `aws-lc-rs`, which is the one that rustls recommends, can't be
-    // compiled to Wasm.
-    #[expect(deprecated)]
-    let crypto_provider = rustls::crypto::ring::default_provider();
+    // The cryptography is the one of RustCrypto, which is written in Rust only. The providers
+    // that `rustls` and `quinn-proto` support by themselves contain C code, which requires a C
+    // compiler that targets Wasm. See the `quic_crypto` module.
+    let crypto_provider = rustls::crypto::CryptoProvider {
+        cipher_suites: vec![rustls::SupportedCipherSuite::Tls13(
+            &quic_crypto::TLS13_AES_128_GCM_SHA256,
+        )],
+        ..rustls_rustcrypto::provider()
+    };
+    // Key that authenticates the stateless resets that the server can send in order to close
+    // the connection.
+    let mut reset_key = [0u8; 64];
+    if crypto_provider.secure_random.fill(&mut reset_key).is_err() {
+        // The handler of the `random` interface never fails.
+        unreachable!()
+    }
     let Ok(tls_config) = rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
     else {
@@ -254,16 +270,13 @@ fn main() {
         })
         .with_no_client_auth();
     tls_config.alpn_protocols = vec![b"h3".to_vec()];
-    let Ok(quic_tls_config) = quinn_proto::crypto::rustls::QuicClientConfig::try_from(tls_config)
-    else {
-        // The provider supports the cipher suite that QUIC uses for its initial packets.
-        unreachable!()
-    };
 
     // The discovery of the MTU of the path is disabled, as it requires datagrams to never be
     // fragmented, which the `udp` interface doesn't guarantee.
     let mut endpoint = quinn_proto::Endpoint::new(
-        Arc::new(quinn_proto::EndpointConfig::default()),
+        Arc::new(quinn_proto::EndpointConfig::new(Arc::new(
+            quic_crypto::HmacSha256Key::new(&reset_key),
+        ))),
         None,
         false,
         None,
@@ -271,7 +284,7 @@ fn main() {
     let mut now = Instant::now();
     let (connection_handle, mut connection) = match endpoint.connect(
         now,
-        quinn_proto::ClientConfig::new(Arc::new(quic_tls_config)),
+        quinn_proto::ClientConfig::new(Arc::new(quic_crypto::ClientConfig(Arc::new(tls_config)))),
         SocketAddr::new(IpAddr::V4(server_address), 443),
         server_name,
     ) {
