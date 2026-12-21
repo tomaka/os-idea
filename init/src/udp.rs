@@ -665,13 +665,19 @@ mod tests {
                         .sockets_to_poll_unordered()
                         .map(|(_, fd)| [fd, 0x1]) // POLLIN, with `revents` equal to 0
                         .collect::<Vec<[i32; 2]>>();
-                    // SAFETY: `poll_fds` has the same layout as an array of `pollfd`.
+                    // Mirror of the `timespec` structure: seconds and nanoseconds.
+                    let timeout = [0i64, if step < 9500 { 0 } else { 2_000_000 }];
+                    // SAFETY: `poll_fds` has the same layout as an array of `pollfd`, and
+                    // `timeout` is a valid `timespec` structure. The signal mask is null,
+                    // meaning that it is left unchanged.
                     let _ = unsafe {
                         syscalls::syscall!(
-                            syscalls::Sysno::poll,
+                            syscalls::Sysno::ppoll,
                             poll_fds.as_mut_ptr(),
                             poll_fds.len(),
-                            if step < 9500 { 0usize } else { 2usize }
+                            timeout.as_ptr(),
+                            0usize,
+                            8usize
                         )
                     };
                     for port in ports {

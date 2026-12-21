@@ -228,7 +228,12 @@ impl GpuHelper {
         };
         let theirs_raw = std::os::fd::AsRawFd::as_raw_fd(&theirs);
 
-        let mut command = std::process::Command::new("/boot/gpu/lib/ld-musl-x86_64.so.1");
+        let mut command = std::process::Command::new(format!(
+            // The name of the musl dynamic loader contains the name of the architecture, which
+            // matches `std::env::consts::ARCH` on the architectures that we support.
+            "/boot/gpu/lib/ld-musl-{}.so.1",
+            std::env::consts::ARCH
+        ));
         command
             .args([
                 "--library-path",
@@ -247,12 +252,13 @@ impl GpuHelper {
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
                 // Make the socket available as file descriptor 3, without `FD_CLOEXEC`.
-                // `dup2` clears `FD_CLOEXEC` on the new file descriptor, but does nothing if
-                // both file descriptors are equal.
+                // `dup3` without flags clears `FD_CLOEXEC` on the new file descriptor, but
+                // fails if both file descriptors are equal. `dup3` is used rather than `dup2`,
+                // as `dup2` doesn't exist on some architectures such as AArch64.
                 let result = if theirs_raw == 3 {
                     syscalls::syscall!(syscalls::Sysno::fcntl, 3usize, 2usize, 0usize) // F_SETFD
                 } else {
-                    syscalls::syscall!(syscalls::Sysno::dup2, theirs_raw, 3usize)
+                    syscalls::syscall!(syscalls::Sysno::dup3, theirs_raw, 3usize, 0usize)
                 };
                 result
                     .map(|_| ())

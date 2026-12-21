@@ -8,8 +8,8 @@ use core::{
 /// Implementation of [`Allocator`] where each allocation is a separate anonymous memory
 /// mapping obtained through the `mmap` system call.
 ///
-/// Allocations are always aligned to the page size (4096 bytes), and alignments larger than
-/// this are not supported.
+/// Allocations are always aligned to the page size (at least 4096 bytes), and alignments larger
+/// than 4096 bytes are not supported.
 ///
 /// Note that the [`Allocator::shrink`] function is very slow as it is expected to be
 /// never called.
@@ -174,6 +174,21 @@ unsafe impl Allocator for Mmap {
             return Ok(NonNull::slice_from_raw_parts(dangling, 0));
         }
 
+        // Zero the bytes after the new size, so that `grow_zeroed` can assume that the bytes
+        // after the new size within the last remaining page are zero. This is done before
+        // shrinking the mapping, as the size of a page isn't necessarily 4096 bytes (it can for
+        // example be 16 kiB or 64 kiB on AArch64), meaning that we don't know which of these
+        // bytes remain mapped afterwards.
+        // TODO: if `mremap` fails, these bytes stay zeroed, while `Allocator::shrink` requires
+        // the content to be unaltered on failure; shrinking in place only fails in extreme
+        // conditions, such as when reaching the limit of the number of mappings
+        let new_size = new_layout.size();
+        // SAFETY: `new_size..old_layout.size()` is within the bounds of the old allocation.
+        unsafe {
+            ptr.add(new_size)
+                .write_bytes(0, old_layout.size() - new_size);
+        }
+
         // `old_layout.size()` can't be 0, as it is superior or equal to `new_layout.size()`.
         // SAFETY: the caller guarantees that `ptr` and `old_layout` designate a mapping that we
         // have returned in `allocate`. Without `MREMAP_MAYMOVE`, the mapping is shrunk in place
@@ -183,23 +198,11 @@ unsafe impl Allocator for Mmap {
                 syscalls::Sysno::mremap,
                 ptr.as_ptr().expose_provenance(),
                 old_layout.size(),
-                new_layout.size(),
+                new_size,
                 0usize
             )
         }
         .map_err(|_| AllocError)?;
-
-        // Zero the bytes after the new size within the last remaining page, so that
-        // `grow_zeroed` can assume that they are zero.
-        let new_size = new_layout.size();
-        let zero_end = new_size
-            .next_multiple_of(Self::PAGE_SIZE)
-            .min(old_layout.size());
-        // SAFETY: `new_size..zero_end` is within the bounds of the old allocation and within
-        // the pages that are still mapped.
-        unsafe {
-            ptr.add(new_size).write_bytes(0, zero_end - new_size);
-        }
 
         Ok(NonNull::slice_from_raw_parts(ptr, new_size))
     }

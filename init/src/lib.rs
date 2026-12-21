@@ -363,18 +363,25 @@ pub fn run(config: Config) -> ! {
                             revents: 0,
                         })
                         .collect::<Vec<_>>();
+                    // Mirror of the `timespec` structure: seconds and nanoseconds.
+                    let timeout = [0i64; 2];
                     // SAFETY: `poll_fds` is a valid array of `pollfd` structures of the given
-                    // length.
+                    // length, and `timeout` is a valid `timespec` structure. The signal mask is
+                    // null, meaning that it is left unchanged.
+                    // `ppoll` is used rather than `poll`, as `poll` doesn't exist on some
+                    // architectures such as AArch64.
                     if let Err(err) = unsafe {
                         syscalls::syscall!(
-                            syscalls::Sysno::poll,
+                            syscalls::Sysno::ppoll,
                             poll_fds.as_mut_ptr(),
                             poll_fds.len(),
-                            0usize
+                            timeout.as_ptr(),
+                            0usize,
+                            8usize
                         )
                     } && err != syscalls::Errno::EINTR
                     {
-                        println!("poll failed: {err}");
+                        println!("ppoll failed: {err}");
                     }
                     // `poll_fds` is in the same order as `udp_ports`.
                     for (port, poll_fd) in udp_ports.into_iter().zip(&poll_fds) {
@@ -397,18 +404,14 @@ pub fn run(config: Config) -> ! {
                 // waiting for has received a datagram, or until a GPU helper has something to
                 // report.
                 // TODO: also check the GPU helpers when the executor is busy
-                let timeout_ms = match timers.first_key_value() {
-                    Some(((deadline, _), _)) => usize::try_from(
-                        deadline
-                            .saturating_duration_since(now)
-                            .as_millis()
-                            .saturating_add(1)
-                            .min(i32::MAX.unsigned_abs().into()),
-                    )
-                    .unwrap_or_else(|_| unreachable!()),
-                    // Negative value as an `int`, which means no timeout.
-                    None => usize::MAX,
-                };
+                // Mirror of the `timespec` structure: seconds and nanoseconds.
+                let timeout = timers.first_key_value().map(|((deadline, _), _)| {
+                    let duration = deadline.saturating_duration_since(now);
+                    [
+                        i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+                        i64::from(duration.subsec_nanos()),
+                    ]
+                });
                 let udp_ports = udp
                     .sockets_to_poll_unordered()
                     .map(|(port, _)| port)
@@ -424,17 +427,25 @@ pub fn run(config: Config) -> ! {
                     })
                     .collect::<Vec<_>>();
                 // SAFETY: `poll_fds` is a valid array of `pollfd` structures of the given
-                // length.
+                // length, and the timeout is either null, which means no timeout, or a valid
+                // `timespec` structure. The signal mask is null, meaning that it is left
+                // unchanged.
+                // `ppoll` is used rather than `poll`, as `poll` doesn't exist on some
+                // architectures such as AArch64.
                 if let Err(err) = unsafe {
                     syscalls::syscall!(
-                        syscalls::Sysno::poll,
+                        syscalls::Sysno::ppoll,
                         poll_fds.as_mut_ptr(),
                         poll_fds.len(),
-                        timeout_ms
+                        timeout
+                            .as_ref()
+                            .map_or(core::ptr::null(), |timeout| timeout.as_ptr()),
+                        0usize,
+                        8usize
                     )
                 } && err != syscalls::Errno::EINTR
                 {
-                    println!("poll failed: {err}");
+                    println!("ppoll failed: {err}");
                 }
                 // The UDP sockets are at the start of `poll_fds`, in the same order as
                 // `udp_ports`.

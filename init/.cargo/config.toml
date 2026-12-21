@@ -3,3 +3,8 @@
 # C toolchain, and link against the C runtime and `libc.a` shipped with the Rust target.
 linker = "rust-lld"
 rustflags = ["-C", "link-self-contained=yes"]
+
+[target.aarch64-unknown-linux-musl]
+# See above.
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]
