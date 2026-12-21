@@ -1,8 +1,9 @@
+use crate::Target;
 use core::{fmt, iter};
 use std::{fs, io, path::Path};
 
 /// Builds the disk image, made of a single FAT32 partition named `boot` containing the kernel
-/// at `EFI/BOOT/BOOTX64.EFI`, the `initramfs.cpio.gz` containing `init`, the Wasm programs at
+/// at `EFI/BOOT/BOOTX64.EFI` or `EFI/BOOT/BOOTAA64.EFI` depending on the target, the `initramfs.cpio.gz` containing `init`, the Wasm programs at
 /// the root, the kernel modules of the GPU drivers in `modules`, the content of `gpu_dir` in
 /// `gpu`, and the content of `gpu_firmware_dir` in `firmware`.
 ///
@@ -15,6 +16,7 @@ use std::{fs, io, path::Path};
 #[expect(clippy::too_many_arguments)]
 pub fn build_disk_image(
     multi: &indicatif::MultiProgress,
+    target: Target,
     kernel_file_path: impl AsRef<Path>,
     kernel_modules_dir: impl AsRef<Path>,
     init_program_path: impl AsRef<Path>,
@@ -101,7 +103,11 @@ pub fn build_disk_image(
                 let efi_dir = root_dir.create_dir("EFI")?;
                 let boot_dir = efi_dir.create_dir("BOOT")?;
                 bar.set_message("writing kernel");
-                let mut kernel_writer = boot_dir.create_file("BOOTX64.EFI")?;
+                // Path where UEFI firmwares look for a bootloader on removable media.
+                let mut kernel_writer = boot_dir.create_file(match target {
+                    Target::X86_64 => "BOOTX64.EFI",
+                    Target::Aarch64 => "BOOTAA64.EFI",
+                })?;
                 io::copy(&mut fs::File::open(kernel_file_path)?, &mut kernel_writer)?;
 
                 bar.set_message("writing initramfs");

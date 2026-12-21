@@ -20,20 +20,52 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Builds the disk image at `target/image.img`.
-    Build,
+    /// Builds the disk image at `target/image-<target>.img`.
+    Build {
+        /// Architecture of the machine that the disk image boots on.
+        #[arg(long, value_enum, default_value_t = Target::X86_64)]
+        target: Target,
+    },
     /// Builds the disk image, then boots it with QEMU.
     Run {
-        /// Path to the UEFI firmware (OVMF) to use. Auto-detected if not provided.
+        /// Architecture of the machine that the disk image boots on.
+        #[arg(long, value_enum, default_value_t = Target::X86_64)]
+        target: Target,
+        /// Path to the UEFI firmware to use. Auto-detected if not provided.
         #[arg(long)]
         firmware: Option<PathBuf>,
-        /// Name or path of the QEMU binary to use.
-        #[arg(long, default_value = "qemu-system-x86_64")]
-        qemu: PathBuf,
+        /// Name or path of the QEMU binary to use. Defaults to `qemu-system-x86_64` or
+        /// `qemu-system-aarch64` depending on the target.
+        #[arg(long)]
+        qemu: Option<PathBuf>,
         /// GPU of the virtual machine.
         #[arg(long, value_enum, default_value_t = Gpu::None)]
         gpu: Gpu,
     },
+}
+
+/// Architecture that the operating system is built for. See the `--target` option of
+/// [`Command::Build`] and [`Command::Run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Target {
+    /// x86-64 machines booting with UEFI.
+    #[value(name = "x86-64")]
+    X86_64,
+    /// AArch64 machines booting with UEFI.
+    #[value(name = "aarch64")]
+    Aarch64,
+}
+
+impl Target {
+    /// Returns the name of the target as passed to `--target`, which is also used to name the
+    /// directories and files that contain the build outputs of this target.
+    #[inline]
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::X86_64 => "x86-64",
+            Target::Aarch64 => "aarch64",
+        }
+    }
 }
 
 /// See the `--gpu` option of [`Command::Run`].
@@ -55,22 +87,29 @@ fn main() {
         .unwrap()
         .to_path_buf();
 
-    let image_path = project_root.join("target").join("image.img");
+    let target = match cli.command {
+        Command::Build { target } | Command::Run { target, .. } => target,
+    };
+
+    let image_path = project_root
+        .join("target")
+        .join(format!("image-{}.img", target.name()));
 
     let multi = indicatif::MultiProgress::new();
 
     let build::BuildOutput {
-        bzimage,
+        kernel,
         kernel_modules,
         init,
         gpu,
         firmware: gpu_firmware,
         wasm_programs,
-    } = build::build(&multi, &project_root);
+    } = build::build(&multi, &project_root, target);
 
     disk_image::build_disk_image(
         &multi,
-        bzimage,
+        target,
+        kernel,
         kernel_modules,
         init,
         gpu,
@@ -81,16 +120,21 @@ fn main() {
     .unwrap();
 
     match cli.command {
-        Command::Build => {}
+        Command::Build { .. } => {}
         Command::Run {
+            target,
             firmware,
             qemu,
             gpu,
         } => {
+            let qemu = qemu.unwrap_or_else(|| match target {
+                Target::X86_64 => PathBuf::from("qemu-system-x86_64"),
+                Target::Aarch64 => PathBuf::from("qemu-system-aarch64"),
+            });
             let firmware = match firmware {
                 Some(firmware) => firmware,
                 None => {
-                    let Some(firmware) = find_firmware(&qemu) else {
+                    let Some(firmware) = find_firmware(&qemu, target) else {
                         eprintln!(
                             "Could not find a UEFI firmware for QEMU. Please pass one with `--firmware`."
                         );
@@ -111,9 +155,19 @@ fn main() {
                 ))
                 .arg("-drive")
                 .arg(format!("format=raw,file={}", image_path.display()));
+            // `virt` is a machine that doesn't correspond to any real hardware, which is the
+            // usual choice for AArch64 virtual machines. Its default CPU is 32-bit only, so a
+            // CPU must be chosen explicitly.
+            let machine = match target {
+                Target::X86_64 => "q35",
+                Target::Aarch64 => {
+                    command.args(["-cpu", "max"]);
+                    "virt"
+                }
+            };
             match gpu {
                 Gpu::None => {
-                    command.args(["-machine", "q35", "-nographic"]);
+                    command.args(["-machine", machine, "-nographic"]);
                 }
                 Gpu::Venus => {
                     // Venus needs blob resources, which need the memory of the guest to be
@@ -124,7 +178,7 @@ fn main() {
                         "-object",
                         "memory-backend-memfd,id=mem1,size=1G",
                         "-machine",
-                        "q35,memory-backend=mem1",
+                        &format!("{machine},memory-backend=mem1"),
                         "-device",
                         "virtio-gpu-gl,hostmem=4G,blob=true,venus=true",
                         "-vga",
@@ -150,11 +204,11 @@ fn main() {
     }
 }
 
-/// Tries to find an x86_64 UEFI firmware file usable by QEMU.
+/// Tries to find a UEFI firmware file for the given target usable by QEMU.
 ///
 /// Looks first in the `share/qemu` directory next to the QEMU binary (which is where Homebrew
 /// installs it), then in common Linux distribution locations.
-fn find_firmware(qemu: &Path) -> Option<PathBuf> {
+fn find_firmware(qemu: &Path, target: Target) -> Option<PathBuf> {
     let qemu_path = if qemu.components().count() > 1 {
         Some(qemu.to_path_buf())
     } else {
@@ -170,24 +224,29 @@ fn find_firmware(qemu: &Path) -> Option<PathBuf> {
         .and_then(|path| path.canonicalize().ok())
         .and_then(|path| path.ancestors().nth(2).map(Path::to_path_buf))
     {
-        candidates.push(
-            prefix
-                .join("share")
-                .join("qemu")
-                .join("edk2-x86_64-code.fd"),
-        );
+        candidates.push(prefix.join("share").join("qemu").join(match target {
+            Target::X86_64 => "edk2-x86_64-code.fd",
+            Target::Aarch64 => "edk2-aarch64-code.fd",
+        }));
     }
-    candidates.extend(
-        [
+    // On AArch64, the files used with `-drive if=pflash` must be exactly 64 MiB, which is the
+    // case of all the files below but not of for example `/usr/share/qemu-efi-aarch64/QEMU_EFI.fd`.
+    let system_candidates: &[&str] = match target {
+        Target::X86_64 => &[
             "/usr/share/qemu/edk2-x86_64-code.fd",
             "/usr/share/OVMF/OVMF_CODE.fd",
             "/usr/share/OVMF/OVMF_CODE_4M.fd",
             "/usr/share/edk2/x64/OVMF_CODE.fd",
             "/usr/share/edk2/ovmf/OVMF_CODE.fd",
-        ]
-        .into_iter()
-        .map(PathBuf::from),
-    );
+        ],
+        Target::Aarch64 => &[
+            "/usr/share/qemu/edk2-aarch64-code.fd",
+            "/usr/share/AAVMF/AAVMF_CODE.fd",
+            "/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw",
+            "/usr/share/edk2/aarch64/QEMU_CODE.fd",
+        ],
+    };
+    candidates.extend(system_candidates.iter().map(PathBuf::from));
 
     candidates.into_iter().find(|candidate| candidate.is_file())
 }

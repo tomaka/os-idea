@@ -1,11 +1,11 @@
-use crate::{build_init, build_init_gpu_helper, build_kernel, build_wasm_programs};
+use crate::{Target, build_init, build_init_gpu_helper, build_kernel, build_wasm_programs};
 use core::iter;
 use std::path::{Path, PathBuf};
 
 /// Outcome of [`build`].
 pub struct BuildOutput {
-    /// Path to the kernel `bzImage`.
-    pub bzimage: PathBuf,
+    /// Path to the kernel, which is an EFI executable.
+    pub kernel: PathBuf,
     /// Path to the directory containing the kernel modules. See [`build_kernel::build_kernel`].
     pub kernel_modules: PathBuf,
     /// Path to the init ramdisk.
@@ -21,12 +21,13 @@ pub struct BuildOutput {
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 
-/// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs.
+/// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs, for the given
+/// target.
 ///
 /// # Panic
 ///
 /// Panics if building the kernel, `init-gpu-helper`, or the Wasm programs fails.
-pub fn build(multi: &indicatif::MultiProgress, project_root: &Path) -> BuildOutput {
+pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Target) -> BuildOutput {
     let overall = multi.add(indicatif::ProgressBar::new(4));
     overall.set_style(
         indicatif::ProgressStyle::with_template("{prefix:>16.bold} [{bar:30}] {pos}/{len}")
@@ -39,12 +40,12 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path) -> BuildOutp
     let init_public_key = x25519_dalek::PublicKey::from(&init_secret_key);
 
     let build_kernel::KernelBuildOutput {
-        bzimage,
+        kernel,
         modules: kernel_modules,
-    } = build_kernel::build_kernel(multi, project_root).unwrap();
+    } = build_kernel::build_kernel(multi, project_root, target).unwrap();
     overall.inc(1);
     let build_init_gpu_helper::InitGpuHelperBuildOutput { gpu, firmware } =
-        build_init_gpu_helper::build_init_gpu_helper(multi, project_root).unwrap();
+        build_init_gpu_helper::build_init_gpu_helper(multi, project_root, target).unwrap();
     overall.inc(1);
     let wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
     overall.inc(1);
@@ -57,6 +58,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path) -> BuildOutp
     let init = build_init::build_init(
         multi,
         build_init::Config {
+            target,
             secret_key: *init_secret_key.as_bytes(),
             initial_executor_messages: messages.fold(Vec::new(), |mut out_buffer, message| {
                 message.encode_into(|slice| out_buffer.extend_from_slice(slice));
@@ -68,7 +70,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path) -> BuildOutp
     overall.finish_and_clear();
 
     BuildOutput {
-        bzimage,
+        kernel,
         kernel_modules,
         init,
         gpu,

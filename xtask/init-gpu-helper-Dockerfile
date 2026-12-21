@@ -4,12 +4,14 @@
 # Alpine is used because it is based on musl, which is what the dynamic loader on the boot
 # partition is. The packages, and thus the versions of Mesa and of the firmware, are pinned by
 # the Alpine release.
-FROM --platform=amd64 alpine:3.23
+#
+# The platform of the image, which is the architecture that `init-gpu-helper` is built for, is
+# chosen by `xtask`.
+FROM alpine:3.23
 
 RUN apk add --no-cache \
     gcc \
     mesa-vulkan-ati \
-    mesa-vulkan-intel \
     mesa-vulkan-swrast \
     musl-dev \
     pax-utils \
@@ -19,9 +21,11 @@ RUN apk add --no-cache \
 RUN rustup-init -y --profile minimal --default-toolchain stable
 ENV PATH="/root/.cargo/bin:${PATH}"
 
-# Not every Mesa driver and firmware family is necessarily packaged separately by Alpine.
+# Not every Mesa driver and firmware family is necessarily packaged separately by Alpine, or
+# available on every architecture (for example, the Intel driver is only available on x86-64).
 # Missing ones are skipped, and `init` falls back to the next driver or to lavapipe.
 RUN for package in \
+        mesa-vulkan-intel \
         mesa-vulkan-nouveau \
         mesa-vulkan-virtio \
         linux-firmware-amdgpu \
