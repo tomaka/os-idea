@@ -3,12 +3,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::build_kernel;
+use crate::{Target, build_kernel};
 
-/// Builds `init-gpu-helper` using Docker, and gathers the files that it needs at runtime and
-/// the firmware of the GPUs. See `init-gpu-helper-Dockerfile`.
+/// Builds `init-gpu-helper` for the given target using Docker, and gathers the files that it
+/// needs at runtime and the firmware of the GPUs. See `init-gpu-helper-Dockerfile`.
 ///
-/// The outputs are stored in `target/init-gpu-helper`:
+/// The container runs on the platform of the target, as Alpine doesn't provide packages for
+/// cross-compiling. When the target isn't the architecture of the host, this requires Docker to
+/// be able to emulate other platforms, which is the case by default on Docker Desktop, and can
+/// be enabled on Linux by registering QEMU with `binfmt_misc`.
+///
+/// The outputs are stored in `target/init-gpu-helper/<target>`:
 ///
 /// - `gpu` contains the `init-gpu-helper` executable, and `gpu/lib` contains the musl dynamic
 ///   loader, the Mesa Vulkan drivers, and all the shared libraries that they depend on. Each
@@ -22,6 +27,7 @@ use crate::build_kernel;
 pub fn build_init_gpu_helper(
     multi: &indicatif::MultiProgress,
     project_root: impl AsRef<Path>,
+    target: Target,
 ) -> Result<InitGpuHelperBuildOutput, io::Error> {
     let project_root = project_root.as_ref();
     let bar = multi.add(indicatif::ProgressBar::new_spinner());
@@ -32,7 +38,15 @@ pub fn build_init_gpu_helper(
     bar.set_prefix("GPU helper");
     bar.enable_steady_tick(core::time::Duration::from_millis(100));
 
-    let out_dir = project_root.join("target").join("init-gpu-helper");
+    let out_dir = project_root
+        .join("target")
+        .join("init-gpu-helper")
+        .join(target.name());
+    let docker_platform = match target {
+        Target::X86_64 => "amd64",
+        Target::Aarch64 => "arm64",
+    };
+    let image_tag = format!("init-gpu-helper-builder:{}", target.name());
     let output = InitGpuHelperBuildOutput {
         gpu: out_dir.join("gpu"),
         firmware: out_dir.join("firmware"),
@@ -103,16 +117,17 @@ pub fn build_init_gpu_helper(
             &bar,
             &docker,
             include_bytes!("../init-gpu-helper-Dockerfile"),
-            "init-gpu-helper-builder:latest".to_string(),
+            image_tag.clone(),
+            docker_platform,
         )
         .await?;
 
         bar.set_message("building");
         let options = bollard::query_parameters::CreateContainerOptionsBuilder::default()
-            .platform("amd64")
+            .platform(docker_platform)
             .build();
         let config = bollard::models::ContainerCreateBody {
-            image: Some("init-gpu-helper-builder:latest".to_string()),
+            image: Some(image_tag),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
             cmd: Some(vec![

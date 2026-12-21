@@ -1,10 +1,11 @@
+use crate::Target;
 use std::{
     fs, io,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-/// Compiles the Linux kernel using Docker.
+/// Compiles the Linux kernel for the given target using Docker.
 ///
 /// This is insane, but the Linux kernel contains multiple files with names that differ only by
 /// casing, meaning that it can't be cloned and can't be built on case-sensitive file systems,
@@ -15,17 +16,22 @@ use std::{
 /// Instead, we just a `tar` of the kernel in the repository and untar it before building. When
 /// it comes to build artifacts, we  `tar` and `untar` them at every build.
 ///
-/// The build artifacts and the resulting `bzImage` are stored in `target/kernel`. Similar to
-/// `make`, the build is skipped entirely if the `bzImage` is more recent than all the inputs
-/// (the kernel source archive, the Dockerfile, and this source file which contains the kernel
+/// The kernel is always built within an x86-64 container, and cross-compiled when the target
+/// isn't x86-64.
+///
+/// The build artifacts and the resulting kernel are stored in `target/kernel/<target>`. The
+/// kernel is an EFI executable: the `bzImage` on x86-64, and the `Image` on AArch64. Similar to
+/// `make`, the build is skipped entirely if the kernel is more recent than all the inputs (the
+/// kernel source archive, the Dockerfile, and this source file which contains the kernel
 /// configuration).
 ///
-/// The kernel modules are installed in `target/kernel/modules`, which contains `modules.dep`,
-/// `modules.alias`, and the `.ko` files at the paths listed in `modules.dep`. They can only be
-/// loaded by the `bzImage` built alongside them.
+/// The kernel modules are installed in `target/kernel/<target>/modules`, which contains
+/// `modules.dep`, `modules.alias`, and the `.ko` files at the paths listed in `modules.dep`.
+/// They can only be loaded by the kernel built alongside them.
 pub fn build_kernel(
     multi: &indicatif::MultiProgress,
     project_root: impl AsRef<Path>,
+    target: Target,
 ) -> Result<KernelBuildOutput, io::Error> {
     let project_root = project_root.as_ref();
     let bar = multi.add(indicatif::ProgressBar::new_spinner());
@@ -35,10 +41,13 @@ pub fn build_kernel(
     );
     bar.set_prefix("Linux kernel");
     bar.enable_steady_tick(core::time::Duration::from_millis(100));
-    let out_dir = project_root.join("target").join("kernel");
+    let out_dir = project_root
+        .join("target")
+        .join("kernel")
+        .join(target.name());
     let kernel_tar = project_root.join("xtask").join("linux-7.0.tar.gz");
     let artifacts = out_dir.join("build-artifacts.tar.gz");
-    let bzimage = out_dir.join("bzImage");
+    let kernel = out_dir.join("kernel.efi");
     let modules = out_dir.join("modules");
 
     let inputs = [
@@ -49,11 +58,11 @@ pub fn build_kernel(
             .join("src")
             .join("build_kernel.rs"),
     ];
-    // The modules are extracted before the `bzImage`, so their presence doesn't need to be
+    // The modules are extracted before the kernel, so their presence doesn't need to be
     // compared with the inputs.
-    if modules.is_dir() && is_up_to_date(&bzimage, &inputs)? {
+    if modules.is_dir() && is_up_to_date(&kernel, &inputs)? {
         bar.finish_with_message("up to date");
-        return Ok(KernelBuildOutput { bzimage, modules });
+        return Ok(KernelBuildOutput { kernel, modules });
     }
 
     fs::create_dir_all(&out_dir)?;
@@ -69,6 +78,7 @@ pub fn build_kernel(
             &docker,
             include_bytes!("../kernel-builder-Dockerfile"),
             "kernel-builder:latest".to_string(),
+            "amd64",
         )
         .await?;
         bar.set_message("building kernel");
@@ -77,6 +87,7 @@ pub fn build_kernel(
             &docker,
             &kernel_tar,
             &artifacts,
+            target,
             "kernel-builder:latest".to_string(),
         )
         .await
@@ -127,21 +138,29 @@ pub fn build_kernel(
     }
     fs::rename(&modules_tmp, &modules)?;
 
-    // The `bzImage` acts as the stamp file and is thus written last, atomically, so that an
-    // interrupted build never leaves an up-to-date-looking `bzImage`.
-    bar.set_message("extracting bzImage");
-    let tmp = out_dir.join("bzImage.tmp");
-    extract_specific_file(&artifacts, "arch/x86/boot/bzImage", &tmp)?;
-    fs::rename(&tmp, &bzimage)?;
+    // The kernel acts as the stamp file and is thus written last, atomically, so that an
+    // interrupted build never leaves an up-to-date-looking kernel.
+    bar.set_message("extracting kernel");
+    let tmp = out_dir.join("kernel.efi.tmp");
+    extract_specific_file(
+        &artifacts,
+        match target {
+            Target::X86_64 => "arch/x86/boot/bzImage",
+            // `Image.gz` isn't an EFI executable, contrary to `Image`.
+            Target::Aarch64 => "arch/arm64/boot/Image",
+        },
+        &tmp,
+    )?;
+    fs::rename(&tmp, &kernel)?;
     bar.finish_with_message("done");
 
-    Ok(KernelBuildOutput { bzimage, modules })
+    Ok(KernelBuildOutput { kernel, modules })
 }
 
 /// Outcome of [`build_kernel`].
 pub struct KernelBuildOutput {
-    /// Path to the `bzImage`.
-    pub bzimage: PathBuf,
+    /// Path to the kernel, which is an EFI executable. See [`build_kernel`].
+    pub kernel: PathBuf,
     /// Path to the directory containing the kernel modules. See [`build_kernel`].
     pub modules: PathBuf,
 }
@@ -165,7 +184,8 @@ pub fn is_up_to_date(output: &Path, inputs: &[PathBuf]) -> Result<bool, io::Erro
     Ok(output_mtime >= newest_input)
 }
 
-/// Builds a Docker image from the given Dockerfile, and gives it the given image tag.
+/// Builds a Docker image from the given Dockerfile for the given Docker platform (such as
+/// `amd64` or `arm64`), and gives it the given image tag.
 ///
 /// Must be called from within a tokio runtime.
 ///
@@ -175,6 +195,7 @@ pub async fn build_image(
     docker: &bollard::Docker,
     dockerfile_content: &[u8],
     image_tag: String,
+    platform: &str,
 ) -> Result<(), io::Error> {
     let mut header = tar::Header::new_gnu();
     header.set_size(0);
@@ -199,7 +220,7 @@ pub async fn build_image(
         docker.build_image(
             bollard::query_parameters::BuildImageOptions {
                 t: Some(image_tag),
-                platform: "amd64".to_string(),
+                platform: platform.to_string(),
                 dockerfile: "Dockerfile".to_string(),
                 rm: true,
                 ..Default::default()
@@ -245,11 +266,19 @@ async fn actually_build_kernel(
     docker: &bollard::Docker,
     kernel_tar_path: impl AsRef<Path>,
     build_artifacts_path: impl AsRef<Path>,
+    target: Target,
     image_tag: String,
 ) -> Result<(), io::Error> {
     let build_artifacts_path = build_artifacts_path.as_ref();
     let build_artifacts_dir = build_artifacts_path.parent().unwrap();
     let build_artifacts_file = build_artifacts_path.file_name().unwrap();
+    // Variables passed to every invocation of `make`, and name of the serial port of the
+    // machines that `xtask run` uses. The container is x86-64, so building for x86-64 doesn't
+    // need any variable.
+    let (make_variables, console) = match target {
+        Target::X86_64 => ("", "ttyS0"),
+        Target::Aarch64 => ("ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-", "ttyAMA0"),
+    };
 
     // Create the container.
     let options = bollard::query_parameters::CreateContainerOptionsBuilder::default()
@@ -264,6 +293,8 @@ async fn actually_build_kernel(
             "-c".to_owned(),
             // Pass `sysctl.debug.exception-trace=0` to the kernel because the `init`
             // program is expected to generate exceptions.
+            // IPv6 is enabled explicitly, as it is a module in the AArch64 `defconfig`, while
+            // `init` needs it in order to bring up the loopback interface.
             format!(
                 r#"
                         mkdir -p /root/build && \
@@ -273,19 +304,20 @@ async fn actually_build_kernel(
                         echo "Finished decompressing Linux kernel" && \
                         {{ [ -f /root/build-out/{build_artifacts_file} ] && {{ echo "Decompressing build artifacts" && tar -xzf /root/build-out/{build_artifacts_file} -C /root/build && echo "Finished decompressing build artifacts"; }} || true; }} && \
                         cd /root/src && \
-                        make O=/root/build defconfig && \
+                        make {make_variables} O=/root/build defconfig && \
                         ./scripts/config --file /root/build/.config --enable CONFIG_EFI_STUB && \
                         ./scripts/config --file /root/build/.config --enable BUILTIN_DTB && \
                         ./scripts/config --file /root/build/.config --enable CMDLINE_BOOL && \
-                        ./scripts/config --file /root/build/.config --set-str CMDLINE "initrd=\initramfs.cpio.gz console=ttyS0 sysctl.debug.exception-trace=0" && \
+                        ./scripts/config --file /root/build/.config --set-str CMDLINE "initrd=\initramfs.cpio.gz console={console} sysctl.debug.exception-trace=0" && \
                         ./scripts/config --file /root/build/.config --enable MODULES --disable MODULE_COMPRESS && \
+                        ./scripts/config --file /root/build/.config --enable IPV6 && \
                         ./scripts/config --file /root/build/.config --enable FW_LOADER_COMPRESS --enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD && \
                         ./scripts/config --file /root/build/.config --enable DRM --enable VIRTIO_MENU --enable VIRTIO_PCI --enable DRM_VIRTIO_GPU && \
                         ./scripts/config --file /root/build/.config --module DRM_AMDGPU --module DRM_I915 --module DRM_XE --module DRM_NOUVEAU && \
-                        make O=/root/build olddefconfig && \
-                        make O=/root/build -j4 && \
+                        make {make_variables} O=/root/build olddefconfig && \
+                        make {make_variables} O=/root/build -j4 && \
                         rm -rf /root/build/modules-install && \
-                        make O=/root/build INSTALL_MOD_PATH=/root/build/modules-install INSTALL_MOD_STRIP=1 modules_install && \
+                        make {make_variables} O=/root/build INSTALL_MOD_PATH=/root/build/modules-install INSTALL_MOD_STRIP=1 modules_install && \
                         echo "Compressing build artifacts" && \
                         tar -czf /root/artifactz.tar.gz -C /root/build --transform 's|^\./||' . && \
                         mv /root/artifactz.tar.gz /root/build-out/{build_artifacts_file}"#,

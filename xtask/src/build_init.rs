@@ -1,8 +1,10 @@
-use crate::cargo;
+use crate::{Target, cargo};
 use std::{fs, path::Path, path::PathBuf, process};
 
 /// Configuration passed to [`build_init`].
 pub struct Config {
+    /// Architecture to build the init program for.
+    pub target: Target,
     /// Secret key embedded in the init program and passed to `init::run()`.
     pub secret_key: [u8; 32],
     /// Messages embedded in the init program and passed to `init::run()`.
@@ -36,6 +38,10 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
         .to_path_buf();
     let init_dir = project_root.join("init");
     let target_dir = project_root.join("target");
+    let rust_target = match config.target {
+        Target::X86_64 => "x86_64-unknown-linux-musl",
+        Target::Aarch64 => "aarch64-unknown-linux-musl",
+    };
 
     let tmp = tempfile::tempdir()
         .unwrap_or_else(|err| panic!("failed to create temporary directory: {err}"));
@@ -89,7 +95,7 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
         process::Command::new(env!("CARGO"))
             .current_dir(tmp.path())
             .arg("build")
-            .args(["--target", "x86_64-unknown-linux-musl"])
+            .args(["--target", rust_target])
             .arg("--target-dir")
             .arg(&target_dir)
             // Cargo looks for configuration files starting from the current directory, which is
@@ -104,7 +110,7 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
     bar.finish_with_message("done");
 
     target_dir
-        .join("x86_64-unknown-linux-musl")
+        .join(rust_target)
         .join("debug")
         .join("init-runner")
 }
