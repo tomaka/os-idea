@@ -47,6 +47,9 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
         .unwrap_or_else(|err| panic!("failed to create temporary directory: {err}"));
 
     // `{:?}` produces a quoted and escaped string that is also a valid TOML basic string.
+    // All the dependencies, including `init` itself, are optimized even though the profile is
+    // the development one, as the compilation of the Wasm programs when the system starts is
+    // otherwise more than ten times slower. Debug assertions remain enabled.
     let cargo_toml = format!(
         "[package]\n\
          name = \"init-runner\"\n\
@@ -56,7 +59,10 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
          [workspace]\n\
          \n\
          [dependencies]\n\
-         init = {{ path = {:?} }}\n",
+         init = {{ path = {:?} }}\n\
+         \n\
+         [profile.dev.package.\"*\"]\n\
+         opt-level = 3\n",
         init_dir
             .to_str()
             .unwrap_or_else(|| panic!("non-UTF-8 project path")),

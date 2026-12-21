@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
+    "http3-test",
     "test",
     "udp-test"
 ]
+
+# The executor compiles the programs when the system starts, which takes a time that grows with
+# their size.
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
