@@ -1,0 +1,20 @@
+; Gives access to a cryptographically secure random number generator.
+;
+; Every message and every response starts with a tag that identifies its type. Tags are unique
+; across the whole interface.
+
+message =
+    [ generate-request, generate-response ]
+
+; Asks for random bytes.
+generate-request = [
+    tag: 0,
+    ; Number of bytes to generate.
+    length: 0..65535,
+]
+
+generate-response = [
+    tag: 1,
+    ; The random bytes. Contains exactly `length` bytes.
+    data: bytes,
+]
