@@ -25,6 +25,11 @@ use std::{
 /// kernel source archive, the Dockerfile, and this source file which contains the kernel
 /// configuration).
 ///
+/// The build artifacts are only reused when building the same version of the kernel. `make`
+/// compares modification times, and the source files of a new version can be older than the
+/// artifacts of the previous version, in which case it would wrongly consider these artifacts as
+/// up to date. The artifacts of the other versions are deleted.
+///
 /// The kernel modules are installed in `target/kernel/<target>/modules`, which contains
 /// `modules.dep`, `modules.alias`, and the `.ko` files at the paths listed in `modules.dep`.
 /// They can only be loaded by the kernel built alongside them.
@@ -45,8 +50,10 @@ pub fn build_kernel(
         .join("target")
         .join("kernel")
         .join(target.name());
-    let kernel_tar = project_root.join("xtask").join("linux-7.3.10.tar.gz");
-    let artifacts = out_dir.join("build-artifacts.tar.gz");
+    let kernel_tar_name = "linux-7.3.10.tar.gz";
+    let kernel_tar = project_root.join("xtask").join(kernel_tar_name);
+    let artifacts_name = format!("build-artifacts-{kernel_tar_name}");
+    let artifacts = out_dir.join(&artifacts_name);
     let kernel = out_dir.join("kernel.efi");
     let modules = out_dir.join("modules");
 
@@ -66,6 +73,16 @@ pub fn build_kernel(
     }
 
     fs::create_dir_all(&out_dir)?;
+
+    for entry in fs::read_dir(&out_dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        if file_name != artifacts_name.as_str()
+            && file_name.as_encoded_bytes().starts_with(b"build-artifacts")
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
 
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let docker = bollard::Docker::connect_with_local_defaults()
