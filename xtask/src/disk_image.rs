@@ -10,6 +10,8 @@ use std::{fs, io, path::Path};
 /// `gpu_dir` and `gpu_firmware_dir` must only contain regular files and directories, as FAT32
 /// doesn't support symbolic links.
 ///
+/// The size of the disk image depends on the size of its content, and is at least 1 GiB.
+///
 /// Only the modules of the GPU drivers (`amdgpu`, `i915`, `xe`, and `nouveau`) and the modules
 /// they depend on are copied, alongside with `modules.dep` and `modules.alias`, at the same paths
 /// relative to `modules` as in `kernel_modules_dir`.
@@ -32,6 +34,118 @@ pub fn build_disk_image(
     );
     bar.set_prefix("Disk image");
     bar.enable_steady_tick(core::time::Duration::from_millis(100));
+    bar.set_message("listing files");
+
+    // Directories to create on the partition and files to copy to the partition, as paths
+    // relative to the root of the partition that use `/` as separator. Each file is accompanied
+    // with the path of its content on the host. The parent directories of the files and of the
+    // directories are created as well.
+    let mut directories = vec![
+        String::from("modules"),
+        String::from("gpu"),
+        String::from("firmware"),
+    ];
+    let mut files = vec![(
+        // Path where UEFI firmwares look for a bootloader on removable media.
+        String::from(match target {
+            Target::X86_64 => "EFI/BOOT/BOOTX64.EFI",
+            Target::Aarch64 => "EFI/BOOT/BOOTAA64.EFI",
+        }),
+        kernel_file_path.as_ref().to_path_buf(),
+    )];
+
+    let kernel_modules_dir = kernel_modules_dir.as_ref();
+    let modules_dep = fs::read_to_string(kernel_modules_dir.join("modules.dep"))?;
+    let mut modules_to_copy = vec![String::from("modules.dep"), String::from("modules.alias")];
+    for line in modules_dep.lines() {
+        let Some((module, dependencies)) = line.split_once(':') else {
+            continue;
+        };
+        let module_name = module
+            .rsplit('/')
+            .next()
+            .and_then(|file_name| file_name.strip_suffix(".ko"));
+        if !matches!(module_name, Some("amdgpu" | "i915" | "xe" | "nouveau")) {
+            continue;
+        }
+        for path in iter::once(module).chain(dependencies.split_whitespace()) {
+            if !modules_to_copy.iter().any(|p| p == path) {
+                modules_to_copy.push(String::from(path));
+            }
+        }
+    }
+    for relative_path in modules_to_copy {
+        let host_path = kernel_modules_dir.join(&relative_path);
+        files.push((format!("modules/{relative_path}"), host_path));
+    }
+
+    // List the directories recursively. Each entry of the stack is a directory on the host and
+    // the corresponding directory on the partition.
+    let mut stack = vec![
+        (gpu_dir.as_ref().to_path_buf(), String::from("gpu")),
+        (
+            gpu_firmware_dir.as_ref().to_path_buf(),
+            String::from("firmware"),
+        ),
+    ];
+    while let Some((host_dir, partition_dir)) = stack.pop() {
+        for entry in fs::read_dir(&host_dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let Some(name) = entry.file_name().to_str().map(String::from) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("non-UTF-8 file name in {}", host_dir.display()),
+                ));
+            };
+            let partition_path = format!("{partition_dir}/{name}");
+            if file_type.is_dir() {
+                directories.push(partition_path.clone());
+                stack.push((entry.path(), partition_path));
+            } else if file_type.is_file() {
+                files.push((partition_path, entry.path()));
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} is neither a file nor a directory",
+                        entry.path().display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    for (hash, program_path) in wasm_programs {
+        let mut file_name = String::with_capacity(hash.len() * 2 + 5);
+        for byte in hash {
+            fmt::Write::write_fmt(&mut file_name, format_args!("{byte:02x}"))
+                .unwrap_or_else(|_| unreachable!());
+        }
+        file_name.push_str(".wasm");
+        files.push((file_name, program_path.as_ref().to_path_buf()));
+    }
+
+    let initramfs = initramfs(&fs::read(init_program_path)?);
+
+    // The size of the image is derived from what it contains. Each file occupies a whole number
+    // of clusters of 4096 bytes, and one more cluster per file and per directory is counted for
+    // the directories and their entries. One sixteenth is added for the file allocation
+    // tables, which are less than that, and 64 MiB for the partition table, for the reserved
+    // areas of the file system, and in order to leave some free space. The image is at least
+    // 1 GiB, which is far more than the minimum size of a FAT32 file system.
+    let mut content_size = u64::try_from(initramfs.len())
+        .unwrap_or_else(|_| unreachable!())
+        .next_multiple_of(4096)
+        + 4096;
+    for (_, host_path) in &files {
+        content_size += fs::metadata(host_path)?.len().next_multiple_of(4096) + 4096;
+    }
+    content_size += 4096 * u64::try_from(directories.len()).unwrap_or_else(|_| unreachable!());
+    let image_size = (content_size + content_size / 16 + 64 * 1024 * 1024)
+        .next_multiple_of(1024 * 1024)
+        .max(1024 * 1024 * 1024);
+
     bar.set_message("creating partitions");
 
     let mut file = fs::OpenOptions::new()
@@ -40,15 +154,19 @@ pub fn build_disk_image(
         .create(true)
         .truncate(true)
         .open(disk_image_path)?;
-    file.set_len(1024 * 1024 * 1024)?; // TODO: big enough?
+    file.set_len(image_size)?;
     file.sync_data()?;
 
     let (mut file, start_sector, sectors_length) = {
-        gpt::mbr::ProtectiveMBR::with_lb_size(
-            u32::try_from((1024 * 1024 * 1024) / 512).unwrap() - 1,
-        )
-        .overwrite_lba0(&mut file)
-        .unwrap(); // TODO: don't panic; convert error
+        // The protective MBR can't describe a disk of more than 2 TiB.
+        let Ok(last_sector) = u32::try_from(image_size / 512 - 1) else {
+            return Err(io::Error::other(
+                "The content of the disk image is too large",
+            ));
+        };
+        gpt::mbr::ProtectiveMBR::with_lb_size(last_sector)
+            .overwrite_lba0(&mut file)
+            .unwrap(); // TODO: don't panic; convert error
 
         let mut disk = gpt::GptConfig::new()
             .writable(true)
@@ -100,111 +218,32 @@ pub fn build_disk_image(
 
             {
                 let root_dir = fs.root_dir();
-                let efi_dir = root_dir.create_dir("EFI")?;
-                let boot_dir = efi_dir.create_dir("BOOT")?;
-                bar.set_message("writing kernel");
-                // Path where UEFI firmwares look for a bootloader on removable media.
-                let mut kernel_writer = boot_dir.create_file(match target {
-                    Target::X86_64 => "BOOTX64.EFI",
-                    Target::Aarch64 => "BOOTAA64.EFI",
-                })?;
-                io::copy(&mut fs::File::open(kernel_file_path)?, &mut kernel_writer)?;
 
                 bar.set_message("writing initramfs");
                 let mut initramfs_writer = root_dir.create_file("initramfs.cpio.gz")?;
-                let init_program = fs::read(init_program_path)?;
-                io::Write::write_all(&mut initramfs_writer, &initramfs(&init_program))?;
+                io::Write::write_all(&mut initramfs_writer, &initramfs)?;
 
-                bar.set_message("writing kernel modules");
-                let kernel_modules_dir = kernel_modules_dir.as_ref();
-                let modules_dep = fs::read_to_string(kernel_modules_dir.join("modules.dep"))?;
-                let mut files_to_copy =
-                    vec![String::from("modules.dep"), String::from("modules.alias")];
-                for line in modules_dep.lines() {
-                    let Some((module, dependencies)) = line.split_once(':') else {
-                        continue;
-                    };
-                    let module_name = module
-                        .rsplit('/')
-                        .next()
-                        .and_then(|file_name| file_name.strip_suffix(".ko"));
-                    if !matches!(module_name, Some("amdgpu" | "i915" | "xe" | "nouveau")) {
-                        continue;
-                    }
-                    for path in iter::once(module).chain(dependencies.split_whitespace()) {
-                        if !files_to_copy.iter().any(|p| p == path) {
-                            files_to_copy.push(String::from(path));
-                        }
+                // `create_dir` opens the directory if it already exists.
+                for path in &directories {
+                    let mut directory = root_dir.clone();
+                    for component in path.split('/') {
+                        directory = directory.create_dir(component)?;
                     }
                 }
-                let modules_root = root_dir.create_dir("modules")?;
-                for relative_path in &files_to_copy {
-                    // `create_dir` opens the directory if it already exists.
-                    let mut directory = modules_root.clone();
-                    let mut components = relative_path.split('/').peekable();
+
+                for (path, host_path) in &files {
+                    bar.set_message(format!("writing {path}"));
+                    let mut directory = root_dir.clone();
+                    let mut components = path.split('/').peekable();
                     while let Some(component) = components.next() {
                         if components.peek().is_some() {
                             directory = directory.create_dir(component)?;
                         } else {
                             let mut writer = directory.create_file(component)?;
                             writer.truncate()?;
-                            io::copy(
-                                &mut fs::File::open(kernel_modules_dir.join(relative_path))?,
-                                &mut writer,
-                            )?;
+                            io::copy(&mut fs::File::open(host_path)?, &mut writer)?;
                         }
                     }
-                }
-
-                // Copy the directories recursively. Each entry of the stack is a directory on the
-                // host and the corresponding directory on the boot partition.
-                bar.set_message("writing GPU drivers and firmware");
-                let mut stack = vec![
-                    (gpu_dir.as_ref().to_path_buf(), root_dir.create_dir("gpu")?),
-                    (
-                        gpu_firmware_dir.as_ref().to_path_buf(),
-                        root_dir.create_dir("firmware")?,
-                    ),
-                ];
-                while let Some((host_dir, fat_dir)) = stack.pop() {
-                    for entry in fs::read_dir(&host_dir)? {
-                        let entry = entry?;
-                        let file_type = entry.file_type()?;
-                        let Some(name) = entry.file_name().to_str().map(String::from) else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("non-UTF-8 file name in {}", host_dir.display()),
-                            ));
-                        };
-                        if file_type.is_dir() {
-                            stack.push((entry.path(), fat_dir.create_dir(&name)?));
-                        } else if file_type.is_file() {
-                            let mut writer = fat_dir.create_file(&name)?;
-                            writer.truncate()?;
-                            io::copy(&mut fs::File::open(entry.path())?, &mut writer)?;
-                        } else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "{} is neither a file nor a directory",
-                                    entry.path().display()
-                                ),
-                            ));
-                        }
-                    }
-                }
-
-                for (hash, program_path) in wasm_programs {
-                    let mut file_name = String::with_capacity(hash.len() * 2 + 5);
-                    for byte in hash {
-                        fmt::Write::write_fmt(&mut file_name, format_args!("{byte:02x}"))
-                            .unwrap_or_else(|_| unreachable!());
-                    }
-                    file_name.push_str(".wasm");
-
-                    bar.set_message(format!("writing {file_name}"));
-                    let mut program_writer = root_dir.create_file(&file_name)?;
-                    io::copy(&mut fs::File::open(program_path)?, &mut program_writer)?;
                 }
             }
 

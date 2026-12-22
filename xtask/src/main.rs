@@ -154,7 +154,12 @@ fn main() {
                     firmware.display()
                 ))
                 .arg("-drive")
-                .arg(format!("format=raw,file={}", image_path.display()));
+                .arg(format!("format=raw,file={}", image_path.display()))
+                // Network card connected to a virtual network that is emulated by QEMU, which
+                // contains a DHCP server and gives access to the network of the host through
+                // address translation.
+                .args(["-netdev", "user,id=net0"])
+                .args(["-device", "virtio-net-pci,netdev=net0"]);
             // `virt` is a machine that doesn't correspond to any real hardware, which is the
             // usual choice for AArch64 virtual machines. Its default CPU is 32-bit only, so a
             // CPU must be chosen explicitly.

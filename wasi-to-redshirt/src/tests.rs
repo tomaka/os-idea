@@ -16,6 +16,7 @@ fn rewrite_fuzz() {
             (import "wasi_snapshot_preview1" "clock_time_get" (func (param i32 i64 i32) (result i32)))
             (import "wasi_snapshot_preview1" "poll_oneoff" (func (param i32 i32 i32 i32) (result i32)))
             (import "wasi_snapshot_preview1" "proc_exit" (func (param i32)))
+            (import "wasi_snapshot_preview1" "random_get" (func (param i32 i32) (result i32)))
             (import "wasi_unstable" "fd_write" (func (param i32 i32 i32 i32) (result i32)))
             (import "wasi_unstable" "sched_yield" (func (result i32)))
             (import "wasi:clocks/monotonic-clock@0.2.0" "now" (func (result i64)))
@@ -134,11 +135,13 @@ fn rewrite_fuzz() {
         let timer_module = super::interface_module_name(&super::timer_interface::timer::HASH);
         let realtime_clock_module =
             super::interface_module_name(&super::realtime_clock_interface::realtime_clock::HASH);
+        let random_module = super::interface_module_name(&super::random_interface::random::HASH);
         let uses_timer = added_imports.contains(&(timer_module.as_str(), "request"));
         let uses_realtime_clock =
             added_imports.contains(&(realtime_clock_module.as_str(), "request"));
+        let uses_random = added_imports.contains(&(random_module.as_str(), "request"));
         let mut expected_added_imports = Vec::new();
-        if uses_timer || uses_realtime_clock {
+        if uses_timer || uses_realtime_clock || uses_random {
             expected_added_imports.push(("interface", "wait_for_message"));
         }
         if uses_timer {
@@ -146,6 +149,9 @@ fn rewrite_fuzz() {
         }
         if uses_realtime_clock {
             expected_added_imports.push((realtime_clock_module.as_str(), "request"));
+        }
+        if uses_random {
+            expected_added_imports.push((random_module.as_str(), "request"));
         }
         assert_eq!(added_imports, expected_added_imports);
         // Each WASI import is replaced with a defined function, and helper functions are added
@@ -915,4 +921,285 @@ fn execute_clocks_fuzz() {
 
     // Make sure that the test is meaningful.
     assert!(num_waits >= 50, "{num_waits}");
+}
+
+#[test]
+fn execute_random_fuzz() {
+    use super::random_interface::random;
+
+    // Export `random_get` so that the test can call it after the rewriting. The first module
+    // also exports the function that receives the messages that `random_get` isn't waiting
+    // for, which forwards them to the test.
+    let inputs = [
+        (
+            true,
+            &wat_to_wasm::wat_to_wasm!(
+                r#"(module
+                    (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+                    (import "env" "foreign_message" (func $foreign_message (param i32 i32)))
+                    (memory (export "memory") 4)
+                    (export "random_get" (func $random_get))
+                    (export "redshirt_wasi_foreign_message" (func $foreign_message))
+                )"#
+            )[..],
+        ),
+        (
+            false,
+            &wat_to_wasm::wat_to_wasm!(
+                r#"(module
+                    (import "wasi_snapshot_preview1" "random_get" (func $random_get (param i32 i32) (result i32)))
+                    (import "env" "foreign_message" (func $foreign_message (param i32 i32)))
+                    (memory (export "memory") 4)
+                    (export "random_get" (func $random_get))
+                    (export "unrelated" (func $foreign_message))
+                )"#
+            )[..],
+        ),
+    ];
+
+    /// State of the fake handler of the interface.
+    #[derive(Default)]
+    struct State {
+        /// State of the random number generator.
+        rng_state: u64,
+        /// Number of bytes that the current call to `random_get` still has to obtain.
+        remaining: usize,
+        /// Bytes that the current call to `random_get` is expected to write.
+        expected: Vec<u8>,
+        /// Messages waiting to be delivered by `wait_for_message`.
+        messages: std::collections::VecDeque<Vec<u8>>,
+        /// Messages that aren't the response to a request, in the order in which they have
+        /// been pushed to `messages`.
+        foreign_delivered: Vec<Vec<u8>>,
+        /// Messages passed to the function exported by the module.
+        foreign_received: Vec<Vec<u8>>,
+    }
+
+    let mut num_foreign_messages = 0;
+    let mut num_multiple_requests = 0;
+
+    for (has_foreign_message_export, input) in inputs {
+        let output = super::rewrite(input, &[], &[]).unwrap_or_else(|err| panic!("{err}"));
+
+        let engine = wasmi::Engine::default();
+        let module = wasmi::Module::new(&engine, &output).unwrap_or_else(|err| panic!("{err}"));
+        let mut store = wasmi::Store::new(
+            &engine,
+            State {
+                rng_state: 0x3c6e_f372_fe94_f82b,
+                ..State::default()
+            },
+        );
+        let mut linker = wasmi::Linker::<State>::new(&engine);
+        linker
+            .func_wrap(
+                &super::interface_module_name(&random::HASH),
+                "request",
+                |mut caller: wasmi::Caller<'_, State>, id: i32, ptr: i32, len: i32| {
+                    assert_eq!(id, 0);
+                    let memory = caller
+                        .get_export("memory")
+                        .and_then(wasmi::Extern::into_memory)
+                        .unwrap_or_else(|| panic!());
+                    let mut request =
+                        vec![0; usize::try_from(len.cast_unsigned()).unwrap_or_else(|_| panic!())];
+                    memory
+                        .read(
+                            &caller,
+                            usize::try_from(ptr.cast_unsigned()).unwrap_or_else(|_| panic!()),
+                            &mut request,
+                        )
+                        .unwrap_or_else(|err| panic!("{err}"));
+                    let Ok(random::GenerateRequest { tag: (), length }) =
+                        random::GenerateRequest::decode(&request)
+                    else {
+                        panic!()
+                    };
+                    let length = usize::try_from(length).unwrap_or_else(|_| panic!());
+
+                    // Each request asks for as many bytes as possible, and for more than
+                    // necessary if that isn't many.
+                    let state = caller.data_mut();
+                    let used = state.remaining.min(32768);
+                    assert!(used >= 1);
+                    assert_eq!(length, used.max(256));
+                    state.remaining -= used;
+
+                    let data = (0..length)
+                        .map(|_| {
+                            state.rng_state ^= state.rng_state << 13;
+                            state.rng_state ^= state.rng_state >> 7;
+                            state.rng_state ^= state.rng_state << 17;
+                            state.rng_state.to_le_bytes()[0]
+                        })
+                        .collect::<Vec<u8>>();
+                    state.expected.extend_from_slice(&data[..used]);
+                    let mut response = Vec::new();
+                    random::GenerateResponse {
+                        tag: (),
+                        data: &data,
+                    }
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
+
+                    // Randomly deliver messages that aren't the response before the response:
+                    // notifications, and responses to requests with other identifiers.
+                    for (kind, id) in [(0u8, 0xf6u8), (2, 7), (1, 0)]
+                        .into_iter()
+                        .filter(|(kind, _)| (state.rng_state >> kind) & 1 == 1)
+                        .chain([(2, 0)])
+                    {
+                        let mut message = vec![0x58, 0x20];
+                        message.extend_from_slice(&[0xab; 32]);
+                        message.extend_from_slice(&[kind, id]);
+                        // Use all the possible encodings of the length of the byte string.
+                        if (state.rng_state >> 8) & 1 == 0 {
+                            message.push(0x59);
+                            message.extend_from_slice(
+                                &u16::try_from(response.len())
+                                    .unwrap_or_else(|_| panic!())
+                                    .to_be_bytes(),
+                            );
+                        } else {
+                            message.push(0x5a);
+                            message.extend_from_slice(
+                                &u32::try_from(response.len())
+                                    .unwrap_or_else(|_| panic!())
+                                    .to_be_bytes(),
+                            );
+                        }
+                        message.extend_from_slice(&response);
+                        if (kind, id) != (2, 0) {
+                            state.foreign_delivered.push(message.clone());
+                        }
+                        state.messages.push_back(message);
+                    }
+                },
+            )
+            .unwrap_or_else(|err| panic!("{err}"));
+        linker
+            .func_wrap(
+                "interface",
+                "wait_for_message",
+                |mut caller: wasmi::Caller<'_, State>, ptr: i32, len: i32| -> i32 {
+                    let memory = caller
+                        .get_export("memory")
+                        .and_then(wasmi::Extern::into_memory)
+                        .unwrap_or_else(|| panic!());
+                    // A message is always available, as the program only waits after sending
+                    // a request.
+                    let message = caller
+                        .data_mut()
+                        .messages
+                        .pop_front()
+                        .unwrap_or_else(|| panic!());
+                    assert!(message.len() <= usize::try_from(len).unwrap_or_else(|_| panic!()));
+                    memory
+                        .write(
+                            &mut caller,
+                            usize::try_from(ptr.cast_unsigned()).unwrap_or_else(|_| panic!()),
+                            &message,
+                        )
+                        .unwrap_or_else(|err| panic!("{err}"));
+                    i32::try_from(message.len()).unwrap_or_else(|_| panic!())
+                },
+            )
+            .unwrap_or_else(|err| panic!("{err}"));
+        linker
+            .func_wrap(
+                "env",
+                "foreign_message",
+                |mut caller: wasmi::Caller<'_, State>, ptr: i32, len: i32| {
+                    let memory = caller
+                        .get_export("memory")
+                        .and_then(wasmi::Extern::into_memory)
+                        .unwrap_or_else(|| panic!());
+                    let mut message =
+                        vec![0; usize::try_from(len.cast_unsigned()).unwrap_or_else(|_| panic!())];
+                    memory
+                        .read(
+                            &caller,
+                            usize::try_from(ptr.cast_unsigned()).unwrap_or_else(|_| panic!()),
+                            &mut message,
+                        )
+                        .unwrap_or_else(|err| panic!("{err}"));
+                    caller.data_mut().foreign_received.push(message);
+                },
+            )
+            .unwrap_or_else(|err| panic!("{err}"));
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let memory = instance
+            .get_memory(&store, "memory")
+            .unwrap_or_else(|| panic!());
+
+        let mut rng_state = 0xa54f_f53a_5f1d_36f1u64;
+        for _ in 0..300 {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+
+            // Lengths around the thresholds of the implementation are more likely.
+            let len = usize::try_from(match rng_state % 8 {
+                0 => 0,
+                1 => (rng_state >> 8) % 24,
+                2 => 250 + (rng_state >> 8) % 12,
+                3 => 32760 + (rng_state >> 8) % 16,
+                4 => 65530 + (rng_state >> 8) % 16,
+                5 => (rng_state >> 8) % 2000,
+                _ => (rng_state >> 8) % 200_000,
+            })
+            .unwrap_or_else(|_| panic!());
+            // The memory of the module is 4 pages before the rewritten module grows it.
+            let ptr = usize::try_from(rng_state >> 32).unwrap_or_else(|_| panic!())
+                % (4 * 65536 - len + 1);
+
+            memory.data_mut(&mut store)[..4 * 65536].fill(0xee);
+            {
+                let state = store.data_mut();
+                state.remaining = len;
+                state.expected.clear();
+                state.foreign_delivered.clear();
+                state.foreign_received.clear();
+            }
+
+            let errno = instance
+                .get_typed_func::<(i32, i32), i32>(&store, "random_get")
+                .unwrap_or_else(|err| panic!("{err}"))
+                .call(
+                    &mut store,
+                    (
+                        i32::try_from(ptr).unwrap_or_else(|_| panic!()),
+                        i32::try_from(len).unwrap_or_else(|_| panic!()),
+                    ),
+                )
+                .unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(errno, 0);
+
+            // The buffer, and only the buffer, has been filled with the bytes of the
+            // responses.
+            let state = store.data();
+            assert_eq!(state.remaining, 0);
+            assert!(state.messages.is_empty());
+            let data = &memory.data(&store)[..4 * 65536];
+            assert!(data[..ptr].iter().all(|byte| *byte == 0xee));
+            assert_eq!(data[ptr..ptr + len], state.expected[..]);
+            assert!(data[ptr + len..].iter().all(|byte| *byte == 0xee));
+
+            // The other messages are passed to the exported function, in order.
+            if has_foreign_message_export {
+                assert_eq!(state.foreign_received, state.foreign_delivered);
+                num_foreign_messages += state.foreign_received.len();
+            } else {
+                assert!(state.foreign_received.is_empty());
+            }
+            if len > 32768 {
+                num_multiple_requests += 1;
+            }
+        }
+    }
+
+    // Make sure that the test is meaningful.
+    assert!(num_foreign_messages >= 100, "{num_foreign_messages}");
+    assert!(num_multiple_requests >= 100, "{num_multiple_requests}");
 }

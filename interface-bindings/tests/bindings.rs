@@ -60,6 +60,12 @@ fn multiple_messages_emit_signatures() {
         multiple_messages::emit_ping_request;
     let _: fn(&multiple_messages::ShutdownNotification) =
         multiple_messages::emit_shutdown_notification;
+
+    // Only the messages that expect a response have a `_with_id` variant.
+    let _: fn(u32, &multiple_messages::ReadRequest) = multiple_messages::emit_read_request_with_id;
+    let _: fn(u32, &multiple_messages::CloseRequest) =
+        multiple_messages::emit_close_request_with_id;
+    let _: fn(u32, &multiple_messages::PingRequest) = multiple_messages::emit_ping_request_with_id;
 }
 
 #[test]

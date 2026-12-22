@@ -3,7 +3,12 @@ extern crate alloc;
 mod alloc_mmap;
 mod gpu;
 mod kernel_modules;
+mod network;
 pub mod udp;
+
+mod random_interface {
+    interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
+}
 
 mod realtime_clock_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
@@ -105,61 +110,8 @@ pub fn run(config: Config) -> ! {
     } {
         println!("Failed to mount /dev: {err}");
     }
-    // Bring the loopback network interface up. It is down by default, in which case even
-    // datagrams sent to `::1` or `127.0.0.1` aren't delivered.
-    {
-        // SAFETY: creating a socket doesn't affect the memory of this program.
-        let socket = match unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::socket,
-                10usize,            // AF_INET6
-                2usize | 0o2000000, // SOCK_DGRAM | SOCK_CLOEXEC
-                0usize
-            )
-        } {
-            Ok(fd) => {
-                let fd = i32::try_from(fd).unwrap_or_else(|_| unreachable!());
-                // SAFETY: `fd` is a newly-created file descriptor that nothing else owns.
-                unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }
-            }
-            Err(err) => panic!("Failed to create a socket to configure `lo`: {err}"),
-        };
-        // Mirror of the `ifreq` structure, where the union is the `ifr_flags` field.
-        #[repr(C)]
-        struct IfReq {
-            name: [u8; 16],
-            flags: i16,
-            padding: [u8; 22],
-        }
-        let mut request = IfReq {
-            name: *b"lo\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
-            flags: 0,
-            padding: [0; 22],
-        };
-        // SAFETY: `request` is a valid `ifreq` structure.
-        if let Err(err) = unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::ioctl,
-                std::os::fd::AsRawFd::as_raw_fd(&socket),
-                0x8913usize, // SIOCGIFFLAGS
-                &raw mut request
-            )
-        } {
-            panic!("Failed to get the flags of `lo`: {err}");
-        }
-        request.flags |= 0x1; // IFF_UP
-        // SAFETY: `request` is a valid `ifreq` structure.
-        if let Err(err) = unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::ioctl,
-                std::os::fd::AsRawFd::as_raw_fd(&socket),
-                0x8914usize, // SIOCSIFFLAGS
-                &raw const request
-            )
-        } {
-            panic!("Failed to bring `lo` up: {err}");
-        }
-    }
+    // Requires `/sys` to be mounted.
+    network::configure();
 
     let boot_device = std::fs::read_dir("/sys/class/block")
         .into_iter()
@@ -246,6 +198,12 @@ pub fn run(config: Config) -> ! {
         executor_builder
             .register_native_interface(
                 realtime_clock_interface::realtime_clock::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
+        executor_builder
+            .register_native_interface(
+                random_interface::random::HASH,
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
             .unwrap_or_else(|_| unreachable!());
@@ -598,6 +556,57 @@ pub fn run(config: Config) -> ! {
                     Err(err) => println!("Invalid realtime-clock request: {err:?}"),
                 }
             }
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
+            } if interface == random_interface::random::HASH => {
+                match random_interface::random::GenerateRequest::decode(&message) {
+                    Ok(random_interface::random::GenerateRequest { tag: (), length }) => {
+                        // The length is at most 65535, as otherwise the decoding fails.
+                        let mut data =
+                            vec![0u8; usize::try_from(length).unwrap_or_else(|_| unreachable!())];
+                        // `getrandom` can return fewer bytes than requested if it is
+                        // interrupted by a signal.
+                        let mut filled = 0;
+                        while let Some(remaining) = data.get_mut(filled..)
+                            && !remaining.is_empty()
+                        {
+                            // SAFETY: `remaining` is a valid writable buffer of the given
+                            // length.
+                            match unsafe {
+                                syscalls::syscall!(
+                                    syscalls::Sysno::getrandom,
+                                    remaining.as_mut_ptr(),
+                                    remaining.len(),
+                                    0
+                                )
+                            } {
+                                Ok(written) => filled += written,
+                                Err(syscalls::Errno::EINTR) => {}
+                                // Can't happen, as the parameters are valid and the kernel
+                                // supports this system call.
+                                Err(err) => panic!("getrandom failed: {err}"),
+                            }
+                        }
+                        let mut response = Vec::new();
+                        random_interface::random::GenerateResponse {
+                            tag: (),
+                            data: &data,
+                        }
+                        .encode_into(|bytes| response.extend_from_slice(bytes));
+                        executor.respond_native(
+                            &random_interface::random::HASH,
+                            &sender,
+                            id,
+                            response,
+                        );
+                    }
+                    // TODO: kill the sender?
+                    Err(err) => println!("Invalid random request: {err:?}"),
+                }
+            }
             // TODO: the `test` interface is temporary, and should eventually be removed
             executor::RunOutcome::NativeRequest {
                 interface,
@@ -636,9 +645,16 @@ pub fn run(config: Config) -> ! {
             {
                 println!("Invalid notification on the realtime-clock interface");
             }
-            // None of the `test`, `timer`, and `realtime-clock` interfaces needs to track its
-            // users. The timers of a terminated user are left in place, as the executor discards
-            // responses sent to instances that no longer exist.
+            // The `random` interface doesn't have any notification.
+            // TODO: kill the sender?
+            executor::RunOutcome::NativeNotification { interface, .. }
+                if interface == random_interface::random::HASH =>
+            {
+                println!("Invalid notification on the random interface");
+            }
+            // None of the `test`, `timer`, `realtime-clock`, and `random` interfaces needs to
+            // track its users. The timers of a terminated user are left in place, as the
+            // executor discards responses sent to instances that no longer exist.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.

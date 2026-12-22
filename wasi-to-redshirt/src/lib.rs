@@ -69,13 +69,38 @@
 //! The `realtime-clock` interface reports the TAI time, which is converted to the UTC-based
 //! time that WASI expects by subtracting 37 seconds.
 //!
+//! The following WASI function is implemented using the `random` Redshirt interface:
+//!
+//! - `random_get` fills the buffer with the bytes returned by `random`, by sending as many
+//!   requests as necessary.
+//!
 //! If the module imports `clock_time_get` or `poll_oneoff`, the rewritten module uses both
-//! interfaces. If it only imports `wasi:clocks/monotonic-clock.now` or
-//! `wasi:clocks/wall-clock.now`, it only uses `timer` or `realtime-clock`. Using an interface
-//! means importing the `request` function of the Wasm module `interface-<hex>` corresponding to
-//! that interface, and `interface.wait_for_message`, and adding a mutable `i32` global after
-//! the globals of the module. Requests and responses are written to a 64 kiB buffer that is
-//! allocated by growing the memory of the module by one page the first time it is needed.
+//! `timer` and `realtime-clock`. If it only imports `wasi:clocks/monotonic-clock.now` or
+//! `wasi:clocks/wall-clock.now`, it only uses `timer` or `realtime-clock`. If it imports
+//! `random_get`, it uses `random`. Using an interface means importing the `request` function
+//! of the Wasm module `interface-<hex>` corresponding to that interface, and
+//! `interface.wait_for_message`, and adding a mutable `i32` global after the globals of the
+//! module. Requests and responses are written to a 128 kiB buffer that is allocated by growing
+//! the memory of the module by two pages the first time it is needed.
+//!
+//! # Programs that use Redshirt interfaces themselves
+//!
+//! The requests sent by the replacement functions have the identifier 0, and a replacement
+//! function only returns once it has received the response to its request. A program that
+//! also sends requests by itself must thus use other identifiers than 0.
+//!
+//! The messages that a replacement function receives while it is waiting for its response,
+//! such as the responses to the requests that the program has sent by itself, are by default
+//! discarded. If the module exports a function named `redshirt_wasi_foreign_message` whose
+//! signature is `(i32, i32) -> ()`, the replacement functions instead call it once for each of
+//! these messages, in the order in which they are received. Its parameters are a pointer to
+//! and the length of the message, in the format of `interface.wait_for_message`. The message
+//! is only valid until that function returns, and that function must not call any WASI
+//! function that uses a Redshirt interface.
+//!
+//! A replacement function traps if it receives a message, of any kind, that is larger than
+//! 131056 bytes, which is more than any message of the `timer`, `realtime-clock`, `random`,
+//! and `udp` interfaces.
 //!
 //! If the signature of one of the functions above isn't the one expected, if the module
 //! doesn't have a 32-bit linear memory while the function needs to access memory, or if
@@ -100,6 +125,10 @@ extern crate alloc;
 use alloc::{borrow::ToOwned as _, string::String, vec, vec::Vec};
 use core::{convert::Infallible, fmt};
 use wasm_encoder::reencode::{self, Reencode};
+
+mod random_interface {
+    interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
+}
 
 mod realtime_clock_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
@@ -166,6 +195,8 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     let mut first_memory_is_64 = None;
     // Function index of the export named `cabi_realloc`.
     let mut cabi_realloc_export = None;
+    // Function index of the export named `redshirt_wasi_foreign_message`.
+    let mut foreign_message_export = None;
     // Number of globals of the module, imported or defined.
     let mut num_globals = 0u32;
     for payload in wasmparser::Parser::new(0).parse_all(wasm) {
@@ -261,6 +292,9 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                         ("cabi_realloc", wasmparser::ExternalKind::Func) => {
                             cabi_realloc_export = Some(export.index);
                         }
+                        ("redshirt_wasi_foreign_message", wasmparser::ExternalKind::Func) => {
+                            foreign_message_export = Some(export.index);
+                        }
                         _ => {}
                     }
                 }
@@ -275,6 +309,7 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     let has_memory32 = first_memory_is_64 == Some(false);
     let mut uses_timer = false;
     let mut uses_realtime_clock = false;
+    let mut uses_random = false;
     for import in wasi_imports.iter().filter(|_| has_memory32) {
         // The module has been validated, so all the type indices are in range, and the types
         // of functions are function types.
@@ -319,10 +354,18 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
             ("wasi:clocks/wall-clock", "now", [wasmparser::ValType::I32], []) => {
                 uses_realtime_clock = true;
             }
+            (
+                "wasi_snapshot_preview1",
+                "random_get",
+                [wasmparser::ValType::I32, wasmparser::ValType::I32],
+                [wasmparser::ValType::I32],
+            ) => {
+                uses_random = true;
+            }
             _ => {}
         }
     }
-    let uses_interfaces = uses_timer || uses_realtime_clock;
+    let uses_interfaces = uses_timer || uses_realtime_clock || uses_random;
 
     // The validator guarantees that the number of functions and types is way below
     // `u32::MAX`, so none of the additions below can overflow.
@@ -341,8 +384,8 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     let wait_for_message_import = num_kept_imports;
     let timer_request_import = wait_for_message_import + u32::from(uses_interfaces);
     let realtime_clock_request_import = timer_request_import + u32::from(uses_timer);
-    let num_added_imports =
-        realtime_clock_request_import + u32::from(uses_realtime_clock) - num_kept_imports;
+    let random_request_import = realtime_clock_request_import + u32::from(uses_realtime_clock);
+    let num_added_imports = random_request_import + u32::from(uses_random) - num_kept_imports;
     let mut next_kept_import = 0;
     let mut next_replacement = num_kept_imports + num_added_imports + num_defined_functions;
     for is_wasi in function_imports_are_wasi {
@@ -414,6 +457,29 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                 .copied()
                 .unwrap_or_else(|| unreachable!())
         });
+    // Function that the replacement functions call for each message that isn't the response
+    // they are waiting for, if the module exports one with the expected signature.
+    let foreign_message = foreign_message_export
+        .filter(|function_index| {
+            let func_type = usize::try_from(*function_index)
+                .ok()
+                .and_then(|function_index| functions_types_indices.get(function_index))
+                .and_then(|type_index| usize::try_from(*type_index).ok())
+                .and_then(|type_index| func_types.get(type_index))
+                .and_then(Option::as_ref)
+                .unwrap_or_else(|| unreachable!());
+            matches!(
+                (func_type.params(), func_type.results()),
+                ([wasmparser::ValType::I32, wasmparser::ValType::I32], [])
+            )
+        })
+        .map(|function_index| {
+            usize::try_from(function_index)
+                .ok()
+                .and_then(|function_index| function_indices.get(function_index))
+                .copied()
+                .unwrap_or_else(|| unreachable!())
+        });
     // Arguments and environment variables as WASI preview 1 expects them: NUL-terminated, and
     // environment variables in the format `NAME=value`.
     let p1_args = args
@@ -464,6 +530,12 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                     &[wasm_encoder::ValType::I32, wasm_encoder::ValType::I32][..]
                 }
                 ("wasi:clocks/wall-clock", "now") => &[wasm_encoder::ValType::I64][..],
+                // See the implementation of `random_get` below.
+                ("wasi_snapshot_preview1", "random_get") => &[
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                ][..],
                 // See the implementation of `poll_oneoff` below.
                 ("wasi_snapshot_preview1", "poll_oneoff") => &[
                     wasm_encoder::ValType::I32,
@@ -1015,6 +1087,122 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                     .i32_wrap_i64()
                     .i32_store(mem_arg(8));
             }
+            (
+                "wasi_snapshot_preview1",
+                "random_get",
+                [wasmparser::ValType::I32, wasmparser::ValType::I32],
+                [wasmparser::ValType::I32],
+                true,
+                _,
+            ) => {
+                // The parameters are a pointer to the buffer to fill (local 0) and its length
+                // (local 1), which are both updated as the buffer gets filled. The locals are:
+                // the address of the scratch buffer then of the response (local 2), the number
+                // of bytes asked for in the current request (local 3), and the number of bytes
+                // copied from the current response (local 4).
+                //
+                // At most 32768 bytes are copied from each response, so that the response fits
+                // in the scratch buffer. At least 256 bytes are asked for, as the length of
+                // the bytes in the response is then always encoded as two bytes, which makes
+                // the response trivial to decode. The request ends with the number of bytes,
+                // which is 65535 in `request` and is thus encoded in the last two bytes, in
+                // big endian.
+                let mut request = Vec::new();
+                random_interface::random::GenerateRequest {
+                    tag: (),
+                    length: 65535,
+                }
+                .encode_into(|bytes| request.extend_from_slice(bytes));
+                let Some(request_prefix) = request.get(..request.len() - 2) else {
+                    unreachable!()
+                };
+                let request_prefix_len =
+                    u64::try_from(request_prefix.len()).unwrap_or_else(|_| unreachable!());
+                let mut response = Vec::new();
+                random_interface::random::GenerateResponse {
+                    tag: (),
+                    data: &[0; 256],
+                }
+                .encode_into(|bytes| response.extend_from_slice(bytes));
+                let Some(response_prefix) = response.get(..response.len() - 256 - 2) else {
+                    unreachable!()
+                };
+                let response_prefix_len =
+                    u64::try_from(response_prefix.len()).unwrap_or_else(|_| unreachable!());
+
+                instructions
+                    .block(wasm_encoder::BlockType::Empty)
+                    .loop_(wasm_encoder::BlockType::Empty)
+                    .local_get(1)
+                    .i32_eqz()
+                    .br_if(1)
+                    .local_get(1)
+                    .i32_const(32768)
+                    .local_get(1)
+                    .i32_const(32768)
+                    .i32_lt_u()
+                    .select()
+                    .local_tee(4)
+                    .i32_const(256)
+                    .local_get(4)
+                    .i32_const(256)
+                    .i32_gt_u()
+                    .select()
+                    .local_set(3)
+                    .call(scratch_function)
+                    .local_set(2);
+                write_bytes(&mut instructions, 2, 0, request_prefix);
+                instructions
+                    .local_get(2)
+                    .local_get(3)
+                    .i32_const(8)
+                    .i32_shr_u()
+                    .i32_store8(mem_arg(request_prefix_len))
+                    .local_get(2)
+                    .local_get(3)
+                    .i32_store8(mem_arg(request_prefix_len + 1))
+                    .i32_const(0)
+                    .local_get(2)
+                    .i32_const(i32::try_from(request.len()).unwrap_or_else(|_| unreachable!()))
+                    .call(random_request_import)
+                    .call(wait_response_function)
+                    .local_set(2);
+                check_bytes(&mut instructions, 2, response_prefix);
+                instructions
+                    .local_get(2)
+                    .i32_load8_u(mem_arg(response_prefix_len))
+                    .i32_const(8)
+                    .i32_shl()
+                    .local_get(2)
+                    .i32_load8_u(mem_arg(response_prefix_len + 1))
+                    .i32_or()
+                    .local_get(3)
+                    .i32_ne()
+                    .if_(wasm_encoder::BlockType::Empty)
+                    .unreachable()
+                    .end()
+                    .local_get(0)
+                    .local_get(2)
+                    .i32_const(
+                        i32::try_from(response_prefix.len() + 2).unwrap_or_else(|_| unreachable!()),
+                    )
+                    .i32_add()
+                    .local_get(4)
+                    .memory_copy(0, 0)
+                    .local_get(0)
+                    .local_get(4)
+                    .i32_add()
+                    .local_set(0)
+                    .local_get(1)
+                    .local_get(4)
+                    .i32_sub()
+                    .local_set(1)
+                    .br(0)
+                    .end()
+                    .end()
+                    // Success.
+                    .i32_const(0);
+            }
             _ => {
                 // TODO: implement using the appropriate Redshirt interfaces
                 instructions.unreachable();
@@ -1028,10 +1216,10 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     // Generate the functions, types, and imports that the replacement functions use in order
     // to send requests on Redshirt interfaces.
     //
-    // Requests are sent with the identifier 0. As WASI programs are single-threaded, and as
-    // only the replacement functions send requests, only one request is ever in progress.
+    // Requests are sent with the identifier 0. As WASI programs are single-threaded, only one
+    // of these requests is ever in progress.
     //
-    // Requests are written to and responses read from a 64 kiB scratch buffer, allocated at the
+    // Requests are written to and responses read from a 128 kiB scratch buffer, allocated at the
     // end of the linear memory the first time it is needed. Requests are written at the start
     // of the buffer, and messages are received at offset 16.
     let mut added_types = Vec::new();
@@ -1078,6 +1266,13 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                 request_type,
             ));
         }
+        if uses_random {
+            added_imports.push((
+                interface_module_name(&random_interface::random::HASH),
+                "request",
+                request_type,
+            ));
+        }
 
         // Returns the address of the scratch buffer, allocating it if necessary. The global
         // holds `-1` if the buffer hasn't been allocated yet, which can't be the address of
@@ -1092,7 +1287,7 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
             .i32_const(-1)
             .i32_eq()
             .if_(wasm_encoder::BlockType::Empty)
-            .i32_const(1)
+            .i32_const(2)
             .memory_grow(0)
             .global_set(scratch_global)
             .global_get(scratch_global)
@@ -1119,8 +1314,8 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
         // bytes, the kind of message, always encoded in one byte, the identifier of the request
         // as a CBOR `uint` (encoded as the single byte 0 if it is 0), and the message as a
         // CBOR byte string. Other messages than responses to the request with the
-        // identifier 0 can't normally be received, as the program doesn't implement any
-        // interface, but are ignored anyway.
+        // identifier 0 are passed to the function that the module exports for this purpose,
+        // if any, and are otherwise ignored.
         let mut function = wasm_encoder::Function::new_with_locals_types([
             wasm_encoder::ValType::I32,
             wasm_encoder::ValType::I32,
@@ -1134,12 +1329,12 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
             .local_get(0)
             .i32_const(16)
             .i32_add()
-            .i32_const(65520)
+            .i32_const(131056)
             .call(wait_for_message_import)
             .local_set(1)
             // A message larger than the buffer would be returned again and again.
             .local_get(1)
-            .i32_const(65520)
+            .i32_const(131056)
             .i32_gt_u()
             .if_(wasm_encoder::BlockType::Empty)
             .unreachable()
@@ -1154,7 +1349,20 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
             .i32_const(0)
             .i32_ne()
             .i32_or()
-            .br_if(0)
+            .if_(wasm_encoder::BlockType::Empty);
+        if let Some(foreign_message) = foreign_message {
+            function
+                .instructions()
+                .local_get(0)
+                .i32_const(16)
+                .i32_add()
+                .local_get(1)
+                .call(foreign_message);
+        }
+        function
+            .instructions()
+            .br(1)
+            .end()
             .end()
             // Skip the head of the byte string. Its argument, if not in the additional
             // information, is 1, 2, or 4 bytes.
