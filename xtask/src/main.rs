@@ -23,14 +23,15 @@ enum Command {
     /// Builds the disk image at `target/image-<target>.img`.
     Build {
         /// Architecture of the machine that the disk image boots on.
-        #[arg(long, value_enum, default_value_t = Target::X86_64)]
+        #[arg(long, value_enum)]
         target: Target,
     },
     /// Builds the disk image, then boots it with QEMU.
     Run {
-        /// Architecture of the machine that the disk image boots on.
-        #[arg(long, value_enum, default_value_t = Target::X86_64)]
-        target: Target,
+        /// Architecture of the machine that the disk image boots on. Defaults to the
+        /// architecture of the machine running this program, if it is supported.
+        #[arg(long, value_enum)]
+        target: Option<Target>,
         /// Path to the UEFI firmware to use. Auto-detected if not provided.
         #[arg(long)]
         firmware: Option<PathBuf>,
@@ -88,7 +89,25 @@ fn main() {
         .to_path_buf();
 
     let target = match cli.command {
-        Command::Build { target } | Command::Run { target, .. } => target,
+        Command::Build { target }
+        | Command::Run {
+            target: Some(target),
+            ..
+        } => target,
+        Command::Run { target: None, .. } => {
+            if cfg!(target_arch = "x86_64") {
+                Target::X86_64
+            } else if cfg!(target_arch = "aarch64") {
+                Target::Aarch64
+            } else {
+                eprintln!(
+                    "The architecture of this machine ({}) isn't supported as a target. Please \
+                     pass one explicitly with `--target`.",
+                    std::env::consts::ARCH
+                );
+                process::exit(1);
+            }
+        }
     };
 
     let image_path = project_root
@@ -122,10 +141,10 @@ fn main() {
     match cli.command {
         Command::Build { .. } => {}
         Command::Run {
-            target,
             firmware,
             qemu,
             gpu,
+            ..
         } => {
             let qemu = qemu.unwrap_or_else(|| match target {
                 Target::X86_64 => PathBuf::from("qemu-system-x86_64"),
