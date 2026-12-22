@@ -3,6 +3,9 @@ use std::{io, process, thread};
 /// Runs the given Cargo command, capturing its stdout and stderr and passing each line through
 /// `multi`. Each line written to stderr is also shown as the message of `bar`.
 ///
+/// If `multi` is hidden, which is the case when stderr isn't a terminal, the lines are instead
+/// written directly to stdout and stderr, as they would otherwise be lost.
+///
 /// Returns the exit status of the process.
 ///
 /// # Panic
@@ -33,14 +36,22 @@ pub fn run(
         scope.spawn(|| {
             for line in io::BufRead::lines(io::BufReader::new(stdout)) {
                 let Ok(line) = line else { break };
-                let _ = multi.println(line);
+                if multi.is_hidden() {
+                    println!("{line}");
+                } else {
+                    let _ = multi.println(line);
+                }
             }
         });
 
         for line in io::BufRead::lines(io::BufReader::new(stderr)) {
             let Ok(line) = line else { break };
             bar.set_message(line.trim().to_owned());
-            let _ = multi.println(line);
+            if multi.is_hidden() {
+                eprintln!("{line}");
+            } else {
+                let _ = multi.println(line);
+            }
         }
     });
 
