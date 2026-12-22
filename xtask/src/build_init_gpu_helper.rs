@@ -175,6 +175,9 @@ pub fn build_init_gpu_helper(
                         .trim()
                         .to_owned();
                     pending_output.drain(..=newline_pos);
+                    if bar.is_hidden() {
+                        eprintln!("{line}");
+                    }
                     bar.set_message(line);
                 }
             }

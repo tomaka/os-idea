@@ -189,7 +189,8 @@ pub fn is_up_to_date(output: &Path, inputs: &[PathBuf]) -> Result<bool, io::Erro
 ///
 /// Must be called from within a tokio runtime.
 ///
-/// Each line of the output of the build is shown as the message of `bar`.
+/// Each line of the output of the build is shown as the message of `bar`, or written to stderr if
+/// `bar` is hidden, which is the case when stderr isn't a terminal.
 pub async fn build_image(
     bar: &indicatif::ProgressBar,
     docker: &bollard::Docker,
@@ -234,6 +235,9 @@ pub async fn build_image(
                 if line.is_empty() {
                     continue;
                 }
+                if bar.is_hidden() {
+                    eprintln!("{line}");
+                }
                 bar.set_message(format!("Docker image: {}", line.trim_start()));
             }
             Ok(())
@@ -259,8 +263,8 @@ pub async fn build_image(
 /// The `kernel_tar_path` is assumed to contain a directory that contains the actual source code.
 /// This is because this is what GitHub gives you when you download a `.tar` of source code.
 ///
-/// The output of the container is passed through `multi`, and each line is also shown as the
-/// message of `bar`.
+/// Each line of the output of the container is shown as the message of `bar`, or written to
+/// stderr if `bar` is hidden, which is the case when stderr isn't a terminal.
 async fn actually_build_kernel(
     bar: &indicatif::ProgressBar,
     docker: &bollard::Docker,
@@ -377,6 +381,9 @@ async fn actually_build_kernel(
                 .trim_end()
                 .to_owned();
             pending_output.drain(..=newline_pos);
+            if bar.is_hidden() {
+                eprintln!("{line}");
+            }
             bar.set_message(line.trim_start().to_owned());
         }
     }
