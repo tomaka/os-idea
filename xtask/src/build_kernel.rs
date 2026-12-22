@@ -45,7 +45,7 @@ pub fn build_kernel(
         .join("target")
         .join("kernel")
         .join(target.name());
-    let kernel_tar = project_root.join("xtask").join("linux-7.0.tar.gz");
+    let kernel_tar = project_root.join("xtask").join("linux-7.3.10.tar.gz");
     let artifacts = out_dir.join("build-artifacts.tar.gz");
     let kernel = out_dir.join("kernel.efi");
     let modules = out_dir.join("modules");
