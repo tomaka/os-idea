@@ -1,7 +1,7 @@
 // Copyright 2026  Pierre Krieger
 
 //! Sends an HTTP/3 request for `https://example.com/`, and prints the body of the response
-//! through the `test` interface.
+//! through the `test` interface. Prints `Starting HTTP3 demo` first, as soon as it starts.
 //!
 //! The program first resolves the name of the server by sending DNS queries to public DNS
 //! resolvers. It then connects to the server with QUIC, which is implemented by `quinn-proto` on
@@ -67,6 +67,12 @@ fn main() {
     // Identifier of the latest request sent by this program. Each request has its own
     // identifier. The identifier 0 is never used, as it is the one that the WASI functions use.
     let mut request_id = 0u32;
+
+    // The response is waited for, as the code below would otherwise mistake it for the response
+    // to its own requests.
+    request_id += 1;
+    test::emit_hello_request_with_id(request_id, &test::HelloRequest("Starting HTTP3 demo"));
+    next_response();
 
     request_id += 1;
     udp::emit_bind_any_request_with_id(request_id, &udp::BindAnyRequest { tag: () });
