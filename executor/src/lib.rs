@@ -4,6 +4,10 @@
 //! to it with [`InstanceBuilder::build`], and [`Executor::run`] pops an instance from the queue
 //! and runs it until it parks itself.
 //!
+//! Programs that don't run in the executor, called external programs, can be registered with
+//! [`Executor::register_external_program`]. Instances exchange messages with them the same way
+//! as with other instances.
+//!
 //! This crate is `#![no_std]`, and neither it nor its dependencies interact with the operating
 //! system. All the memory used by the Wasm instances is obtained from the allocators passed by
 //! the user.
@@ -25,6 +29,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{alloc::Allocator, fmt};
+use program_mailbox::{Delivery, DeliveryKind};
 
 /// Queue of Wasm instances that are ready to execute.
 pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
@@ -33,17 +38,28 @@ pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
     /// Interfaces implemented natively by the host, with the public key of their handler. See
     /// [`ExecutorBuilder::register_native_interface`].
     native_interfaces: hashbrown::HashMap<[u8; 32], [u8; 32], fnv::FnvBuildHasher>,
-    /// Events concerning the interfaces implemented natively that must be returned by
-    /// [`Executor::run`]. Always either [`RunOutcome::NativeUserConnected`] or
-    /// [`RunOutcome::NativeUserTerminated`].
-    native_events: crossbeam_queue::SegQueue<RunOutcome>,
-    /// Mailbox of each instance that hasn't been destroyed yet, indexed by public key of the
-    /// instance.
+    /// Events that don't come from the execution of an instance and that must be returned by
+    /// [`Executor::run`]. Never [`RunOutcome::Idle`] nor [`RunOutcome::Ran`].
+    host_events: crossbeam_queue::SegQueue<RunOutcome>,
+    /// Mailbox of each instance that hasn't been destroyed yet and of each external program,
+    /// indexed by public key.
+    ///
+    /// If both this lock and the one of [`Executor::external_programs`] are held at the same
+    /// time, this one must be locked first.
     // TODO: do better than a spin::Mutex
     mailboxes: spin::Mutex<
         hashbrown::HashMap<
             [u8; 32],
             Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+            fnv::FnvBuildHasher,
+        >,
+    >,
+    /// Programs registered with [`Executor::register_external_program`], indexed by public key.
+    // TODO: do better than a spin::Mutex
+    external_programs: spin::Mutex<
+        hashbrown::HashMap<
+            [u8; 32],
+            ExternalProgram<TCodeAlloc, TStackAlloc, TMemAlloc>,
             fnv::FnvBuildHasher,
         >,
     >,
@@ -93,8 +109,11 @@ impl ExecutorBuilder {
         Executor {
             ready: crossbeam_queue::SegQueue::new(),
             native_interfaces: self.native_interfaces,
-            native_events: crossbeam_queue::SegQueue::new(),
+            host_events: crossbeam_queue::SegQueue::new(),
             mailboxes: spin::Mutex::new(hashbrown::HashMap::with_hasher(
+                fnv::FnvBuildHasher::default(),
+            )),
+            external_programs: spin::Mutex::new(hashbrown::HashMap::with_hasher(
                 fnv::FnvBuildHasher::default(),
             )),
         }
@@ -149,14 +168,14 @@ enum ReadyStatus {
     },
 }
 
-/// Messages waiting to be delivered to an instance, alongside with the instance itself if it is
-/// waiting for one of these messages.
+/// Messages waiting to be delivered to an instance or an external program, alongside with the
+/// instance itself if it is waiting for one of these messages.
 struct Mailbox<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
-    /// Public key of the instance owning the mailbox.
+    /// Public key of the instance or external program owning the mailbox.
     public_key: [u8; 32],
     /// Messages waiting to be delivered, in order.
     queue: crossbeam_queue::SegQueue<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-    /// State of the instance owning the mailbox.
+    /// State of the instance or external program owning the mailbox.
     ///
     /// In order to avoid missing a wake-up, the instance checks whether [`Mailbox::queue`] is
     /// empty while holding the lock before parking itself, and senders hold the lock while
@@ -174,8 +193,14 @@ enum MailboxOwner<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allo
     /// [`ModuleImport::WaitForMessage`] and [`Mailbox::queue`] was empty at the time of the
     /// call. Its status is always [`ReadyStatus::WaitingForMessage`].
     Parked(ReadyInstance<TCodeAlloc, TStackAlloc, TMemAlloc>),
-    /// The instance owning the mailbox has been destroyed. Messages sent to it must be
-    /// discarded, and requests must fail. This state is final.
+    /// The mailbox is owned by an external program.
+    External {
+        /// `true` if [`RunOutcome::ExternalMessageReady`] must be generated when a message is
+        /// pushed to [`Mailbox::queue`].
+        notify: bool,
+    },
+    /// The instance or external program owning the mailbox no longer exists. Messages sent to it
+    /// must be discarded, and requests must fail. This state is final.
     Destroyed,
 }
 
@@ -201,6 +226,13 @@ enum DeliverySource<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
         /// memory of `instance`, as the linear memory can only grow.
         buffer_len: u32,
     },
+    /// The message has been passed to [`Executor::send_external_message`].
+    External {
+        /// Mailbox of the external program that has sent the message.
+        sender: Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+        /// The message.
+        message: Vec<u8>,
+    },
     /// The message has been passed to [`Executor::respond_native`], or is a copy of a message
     /// sent with [`ModuleImport::Respond`], or has been generated by the executor itself.
     Host {
@@ -218,34 +250,26 @@ enum DeliverySource<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
     },
 }
 
-/// See [`PendingDelivery::kind`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeliveryKind {
-    /// Message sent with [`ModuleImport::Notification`].
-    Notification,
-    /// Message sent with [`ModuleImport::Request`].
-    Request {
-        /// Identifier passed by the sender. Opaque to the executor.
-        id: u32,
-    },
-    /// Message sent with [`ModuleImport::Respond`].
-    Response {
-        /// Identifier of the request being answered.
-        id: u32,
-    },
-    /// Generated by the executor when the instance that a request has been sent to has been
-    /// destroyed, either before or after the request was sent, without answering it. The message
-    /// is empty.
-    HandlerTerminated {
-        /// Identifier of the request that has failed.
-        id: u32,
-    },
-    /// Generated by the executor when an instance that uses an interface handled by the
-    /// recipient has been created. The message is the interface.
-    UserConnected,
-    /// Generated by the executor when an instance that uses an interface handled by the
-    /// recipient has been destroyed. The message is the interface.
-    UserTerminated,
+/// Program registered with [`Executor::register_external_program`].
+struct ExternalProgram<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
+    /// Interfaces that the external program uses, in no particular order and without duplicates.
+    used_interfaces: Vec<[u8; 32]>,
+    /// Mailbox of the instance or external program handling each interface used by the external
+    /// program, indexed by interface. Doesn't contain the interfaces that are handled by their
+    /// native implementation.
+    interface_handlers: hashbrown::HashMap<
+        [u8; 32],
+        Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+        fnv::FnvBuildHasher,
+    >,
+    /// Messages waiting to be delivered to the external program.
+    mailbox: Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+    /// Same as [`Instance::pending_responses`].
+    pending_responses: hashbrown::HashMap<
+        ([u8; 32], u32),
+        VecDeque<Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+        fnv::FnvBuildHasher,
+    >,
 }
 
 /// Instantiated [`Module`].
@@ -263,8 +287,8 @@ struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Alloca
     used_interfaces: Arc<[[u8; 32]]>,
     /// Public key of the instance.
     public_key: [u8; 32],
-    /// Mailbox of the instance handling each interface used by the module, indexed by
-    /// interface. Doesn't contain the interfaces implemented natively.
+    /// Mailbox of the instance or external program handling each interface used by the module,
+    /// indexed by interface. Doesn't contain the interfaces implemented natively.
     interface_handlers: hashbrown::HashMap<
         [u8; 32],
         Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
@@ -294,13 +318,14 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// function, or fails. In the last two cases, the instance is destroyed.
     ///
     /// Before that, if an instance that uses an interface implemented natively has been created
-    /// or destroyed, returns [`RunOutcome::NativeUserConnected`] or
-    /// [`RunOutcome::NativeUserTerminated`] instead, without running any instance.
+    /// or destroyed, or if an external program has received a message or has sent a message on an
+    /// interface implemented natively, returns the corresponding outcome instead, without running
+    /// any instance.
     ///
     /// Returns [`RunOutcome::Idle`] if no instance is ready. Instances become ready again when
     /// a message is delivered to them, which includes calls to [`Executor::respond_native`].
     pub fn run(&self) -> RunOutcome {
-        if let Some(event) = self.native_events.pop() {
+        if let Some(event) = self.host_events.pop() {
             return event;
         }
 
@@ -328,73 +353,10 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     .or_else(|| instance.mailbox.queue.pop())
                     .unwrap_or_else(|| unreachable!());
 
-                let (sender_public_key, message) = match &delivery.source {
-                    // The range is within the bounds of the memory of the sender, as it has
-                    // been checked when the sender sent the message and the memory can only
-                    // grow.
-                    DeliverySource::Instance {
-                        instance: sender,
-                        buffer_ptr,
-                        buffer_len,
-                    } => (
-                        &sender.public_key,
-                        usize::try_from(*buffer_ptr)
-                            .ok()
-                            .zip(usize::try_from(*buffer_len).ok())
-                            .and_then(|(ptr, len)| sender.vm.memory().get(ptr..)?.get(..len))
-                            .unwrap_or_else(|| unreachable!()),
-                    ),
-                    DeliverySource::Host {
-                        sender_public_key,
-                        message,
-                    } => (sender_public_key, &message[..]),
-                };
-
-                // The message is delivered as a CBOR sequence of the public key of the sender
-                // as a `bstr`, the kind of message as a `uint`, the identifier of the request
-                // as a `uint` or `nil` for notifications, and the message as a `bstr`.
-                // If the message doesn't fit in a `u32`, it doesn't fit in the buffer either,
-                // and the head of the `bstr` is irrelevant.
-                let mut prefix = arrayvec::ArrayVec::<u8, 45>::new();
-                push_cbor_head(&mut prefix, 2, 32);
-                prefix
-                    .try_extend_from_slice(sender_public_key)
-                    .unwrap_or_else(|_| unreachable!());
-                match delivery.kind {
-                    DeliveryKind::Notification => {
-                        prefix.push(0x00);
-                        prefix.push(0xf6);
-                    }
-                    DeliveryKind::Request { id } => {
-                        prefix.push(0x01);
-                        push_cbor_head(&mut prefix, 0, id);
-                    }
-                    DeliveryKind::Response { id } => {
-                        prefix.push(0x02);
-                        push_cbor_head(&mut prefix, 0, id);
-                    }
-                    DeliveryKind::HandlerTerminated { id } => {
-                        prefix.push(0x05);
-                        push_cbor_head(&mut prefix, 0, id);
-                    }
-                    DeliveryKind::UserConnected => {
-                        prefix.push(0x03);
-                        prefix.push(0xf6);
-                    }
-                    DeliveryKind::UserTerminated => {
-                        prefix.push(0x04);
-                        prefix.push(0xf6);
-                    }
-                }
-                push_cbor_head(
-                    &mut prefix,
-                    2,
-                    u32::try_from(message.len()).unwrap_or(u32::MAX),
-                );
-
+                let encoded = delivery.as_delivery();
+                let total_len = encoded.encoded_len();
                 // If the encoded message doesn't fit in a `u32`, it doesn't fit in the buffer
                 // either, and returning `u32::MAX` conveys that.
-                let total_len = prefix.len().saturating_add(message.len());
                 let total_len_u32 = u32::try_from(total_len).unwrap_or(u32::MAX);
                 if total_len_u32 <= buffer_len {
                     // The buffer is within the bounds of the memory, as checked when
@@ -408,33 +370,12 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     }) else {
                         unreachable!()
                     };
-                    let (destination_prefix, destination_message) =
-                        destination.split_at_mut(prefix.len());
-                    destination_prefix.copy_from_slice(&prefix);
-                    destination_message.copy_from_slice(message);
-                    if let DeliveryKind::Request { id } = delivery.kind {
-                        // The host never sends requests.
-                        let DeliverySource::Instance {
-                            instance: sender, ..
-                        } = &delivery.source
-                        else {
-                            unreachable!()
-                        };
-                        instance
-                            .pending_responses
-                            .entry((*sender_public_key, id))
-                            .or_default()
-                            .push_back(Arc::downgrade(&sender.mailbox));
-                    }
-                    if let DeliverySource::Instance {
-                        instance: sender, ..
-                    } = delivery.source
-                    {
-                        self.ready.push(ReadyInstance {
-                            instance: sender,
-                            status: ReadyStatus::MessageDelivered,
-                        });
-                    }
+                    let mut written = 0;
+                    encoded.encode_into(|bytes| {
+                        destination[written..][..bytes.len()].copy_from_slice(bytes);
+                        written += bytes.len();
+                    });
+                    self.finish_delivery(&mut instance.pending_responses, delivery);
                 } else {
                     instance.oversized_delivery = Some(Box::new(delivery));
                 }
@@ -526,9 +467,10 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                             );
                             let kind = match *extra_args {
                                 [low_level_vm::Value::I32(id)] => DeliveryKind::Request {
+                                    interface,
                                     id: id.cast_unsigned(),
                                 },
-                                [] => DeliveryKind::Notification,
+                                [] => DeliveryKind::Notification { interface },
                                 _ => unreachable!(),
                             };
                             self.deliver(
@@ -671,8 +613,11 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// Pushes a message to the queue of the given mailbox, and marks the instance owning this
     /// mailbox as ready if it is waiting for a message.
     ///
-    /// If the instance owning this mailbox has been destroyed, [`Executor::fail_delivery`] is
-    /// called instead.
+    /// If the mailbox is owned by an external program, [`RunOutcome::ExternalMessageReady`] is
+    /// generated if necessary.
+    ///
+    /// If the instance or external program owning this mailbox no longer exists,
+    /// [`Executor::fail_delivery`] is called instead.
     fn deliver(
         &self,
         mailbox: &Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>,
@@ -687,14 +632,65 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         }
 
         mailbox.queue.push(delivery);
-        if let MailboxOwner::Parked(parked) = core::mem::replace(&mut *owner, MailboxOwner::Running)
-        {
-            self.ready.push(parked);
+        match &mut *owner {
+            MailboxOwner::Running => {}
+            MailboxOwner::Parked(_) => {
+                let MailboxOwner::Parked(parked) =
+                    core::mem::replace(&mut *owner, MailboxOwner::Running)
+                else {
+                    unreachable!()
+                };
+                self.ready.push(parked);
+            }
+            MailboxOwner::External { notify } => {
+                if core::mem::replace(notify, false) {
+                    self.host_events.push(RunOutcome::ExternalMessageReady {
+                        program: mailbox.public_key,
+                    });
+                }
+            }
+            // Checked above.
+            MailboxOwner::Destroyed => unreachable!(),
         }
     }
 
-    /// Discards a message sent to the instance whose public key is `recipient`, which has been
-    /// destroyed.
+    /// Must be called after a message has been copied to its recipient, whose requests waiting
+    /// for an answer are `pending_responses`.
+    ///
+    /// If the message is a request, it is added to `pending_responses`. If the message has been
+    /// sent by an instance, this instance continues its execution.
+    fn finish_delivery(
+        &self,
+        pending_responses: &mut hashbrown::HashMap<
+            ([u8; 32], u32),
+            VecDeque<Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+            fnv::FnvBuildHasher,
+        >,
+        delivery: PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>,
+    ) {
+        if let DeliveryKind::Request { id, .. } = delivery.kind {
+            let sender = match &delivery.source {
+                DeliverySource::Instance { instance, .. } => &instance.mailbox,
+                DeliverySource::External { sender, .. } => sender,
+                // The host never sends requests.
+                DeliverySource::Host { .. } => unreachable!(),
+            };
+            pending_responses
+                .entry((sender.public_key, id))
+                .or_default()
+                .push_back(Arc::downgrade(sender));
+        }
+
+        if let DeliverySource::Instance { instance, .. } = delivery.source {
+            self.ready.push(ReadyInstance {
+                instance,
+                status: ReadyStatus::MessageDelivered,
+            });
+        }
+    }
+
+    /// Discards a message sent to the instance or external program whose public key is
+    /// `recipient`, which no longer exists.
     ///
     /// If the message has been sent by an instance, this instance continues its execution. If it
     /// is a request, [`DeliveryKind::HandlerTerminated`] is additionally delivered to its sender.
@@ -703,28 +699,37 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         recipient: &[u8; 32],
         delivery: PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>,
     ) {
-        let DeliverySource::Instance {
-            instance: sender, ..
-        } = delivery.source
-        else {
-            return;
-        };
-
-        if let DeliveryKind::Request { id } = delivery.kind {
-            // The sender is suspended in the call that sends the request, and thus isn't parked.
-            sender.mailbox.queue.push(PendingDelivery {
+        let failure = if let DeliveryKind::Request { id, .. } = delivery.kind {
+            Some(PendingDelivery {
                 source: DeliverySource::Host {
                     sender_public_key: *recipient,
                     message: Vec::new(),
                 },
                 kind: DeliveryKind::HandlerTerminated { id },
-            });
-        }
+            })
+        } else {
+            None
+        };
 
-        self.ready.push(ReadyInstance {
-            instance: sender,
-            status: ReadyStatus::MessageDelivered,
-        });
+        match delivery.source {
+            DeliverySource::Instance { instance, .. } => {
+                if let Some(failure) = failure {
+                    // The sender is suspended in the call that sends the request, and thus isn't
+                    // parked.
+                    instance.mailbox.queue.push(failure);
+                }
+                self.ready.push(ReadyInstance {
+                    instance,
+                    status: ReadyStatus::MessageDelivered,
+                });
+            }
+            DeliverySource::External { sender, .. } => {
+                if let Some(failure) = failure {
+                    self.deliver(&sender, failure);
+                }
+            }
+            DeliverySource::Host { .. } => {}
+        }
     }
 
     /// Destroys the given instance.
@@ -738,7 +743,6 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         let Instance {
             vm,
             used_interfaces,
-            public_key,
             interface_handlers,
             mailbox,
             oversized_delivery,
@@ -749,14 +753,41 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         // The memory of the instance is no longer needed.
         drop(vm);
 
+        self.terminate(
+            &used_interfaces,
+            &interface_handlers,
+            &mailbox,
+            oversized_delivery.map(|delivery| *delivery),
+            pending_responses,
+        );
+    }
+
+    /// Common implementation of [`Executor::destroy`] and
+    /// [`Executor::unregister_external_program`]. The parameters are the properties of the
+    /// instance or external program.
+    fn terminate(
+        &self,
+        used_interfaces: &[[u8; 32]],
+        interface_handlers: &hashbrown::HashMap<
+            [u8; 32],
+            Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+            fnv::FnvBuildHasher,
+        >,
+        mailbox: &Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>,
+        oversized_delivery: Option<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+        pending_responses: hashbrown::HashMap<
+            ([u8; 32], u32),
+            VecDeque<Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+            fnv::FnvBuildHasher,
+        >,
+    ) {
         // Nothing can be pushed to the queue anymore after this. See `Mailbox::owner`.
         *mailbox.owner.lock() = MailboxOwner::Destroyed;
         for delivery in oversized_delivery
-            .map(|delivery| *delivery)
             .into_iter()
             .chain(core::iter::from_fn(|| mailbox.queue.pop()))
         {
-            self.fail_delivery(&public_key, delivery);
+            self.fail_delivery(&mailbox.public_key, delivery);
         }
 
         for ((_, id), requesters) in pending_responses {
@@ -766,7 +797,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     &requester,
                     PendingDelivery {
                         source: DeliverySource::Host {
-                            sender_public_key: public_key,
+                            sender_public_key: mailbox.public_key,
                             message: Vec::new(),
                         },
                         kind: DeliveryKind::HandlerTerminated { id },
@@ -775,34 +806,389 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             }
         }
 
-        for interface in used_interfaces.iter() {
-            if self.native_interfaces.contains_key(interface) {
-                self.native_events.push(RunOutcome::NativeUserTerminated {
+        for interface in used_interfaces {
+            match interface_handlers.get(interface) {
+                Some(handler) => self.deliver(
+                    handler,
+                    PendingDelivery {
+                        source: DeliverySource::Host {
+                            sender_public_key: mailbox.public_key,
+                            message: interface.to_vec(),
+                        },
+                        kind: DeliveryKind::UserTerminated,
+                    },
+                ),
+                // Interfaces without a handler are always implemented natively, as checked when
+                // the instance or external program was created.
+                None => self.host_events.push(RunOutcome::NativeUserTerminated {
                     interface: *interface,
-                    user: public_key,
+                    user: mailbox.public_key,
+                }),
+            }
+        }
+
+        // Removed last, so that a new instance or external program with the same public key can't
+        // be created before the handlers have been notified.
+        self.mailboxes.lock().remove(&mailbox.public_key);
+    }
+
+    /// Registers a program that doesn't run in the executor, whose public key is `public_key`.
+    ///
+    /// Instances can then use this program as the handler of an interface by passing its public
+    /// key to [`InstanceBuilder::register_interface_handler`]. The messages sent to it are
+    /// obtained with [`Executor::next_external_message`].
+    ///
+    /// `interface_handlers` is the list of interfaces that the program uses, with the public key
+    /// of the handler of each of them. Contrary to instances, the interfaces implemented natively
+    /// that the program uses must be present in this list, with the public key passed to
+    /// [`ExecutorBuilder::register_native_interface`]. Similar to what happens when an instance is
+    /// created, each handler is notified with [`DeliveryKind::UserConnected`] or
+    /// [`RunOutcome::NativeUserConnected`]. The program can then send messages on these interfaces
+    /// with [`Executor::send_external_message`].
+    ///
+    /// Returns an error, and does nothing, if an instance or external program with the same
+    /// public key exists or if it is the public key of the handler of an interface implemented
+    /// natively, or if an interface is found multiple times in the list, or if a handler is
+    /// neither an instance, nor an external program, nor the native implementation of the
+    /// interface.
+    pub fn register_external_program(
+        &self,
+        public_key: [u8; 32],
+        interface_handlers: impl IntoIterator<Item = ([u8; 32], [u8; 32])>,
+    ) -> Result<(), RegisterExternalProgramError> {
+        // The lock is held until the end of the function, so that no other program with the same
+        // public key can be registered in the meantime.
+        let mut mailboxes = self.mailboxes.lock();
+        if mailboxes.contains_key(&public_key)
+            || self
+                .native_interfaces
+                .values()
+                .any(|key| *key == public_key)
+        {
+            return Err(RegisterExternalProgramError::DuplicatePublicKey);
+        }
+
+        let mut used_interfaces = Vec::new();
+        let mut handlers = hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default());
+        for (interface, handler_public_key) in interface_handlers {
+            if used_interfaces.contains(&interface) {
+                return Err(RegisterExternalProgramError::DuplicateInterfaceHandler { interface });
+            }
+            used_interfaces.push(interface);
+            if self.native_interfaces.get(&interface) == Some(&handler_public_key) {
+                continue;
+            }
+            let Some(mailbox) = mailboxes.get(&handler_public_key) else {
+                return Err(RegisterExternalProgramError::UnknownInterfaceHandler {
+                    interface,
+                    handler_public_key,
                 });
-            } else {
-                // `InstanceBuilder::build` makes sure that all the interfaces used by the
-                // module are either implemented natively or have a handler.
-                let handler = interface_handlers
-                    .get(interface)
-                    .unwrap_or_else(|| unreachable!());
-                self.deliver(
+            };
+            handlers.insert(interface, Arc::clone(mailbox));
+        }
+
+        let mailbox = Arc::new(Mailbox {
+            public_key,
+            queue: crossbeam_queue::SegQueue::new(),
+            owner: spin::Mutex::new(MailboxOwner::External { notify: true }),
+        });
+        mailboxes.insert(public_key, Arc::clone(&mailbox));
+
+        // The lock is held until the handlers have been notified, so that they are notified
+        // before receiving any message from the program.
+        let mut external_programs = self.external_programs.lock();
+        for interface in &used_interfaces {
+            match handlers.get(interface) {
+                Some(handler) => self.deliver(
                     handler,
                     PendingDelivery {
                         source: DeliverySource::Host {
                             sender_public_key: public_key,
                             message: interface.to_vec(),
                         },
-                        kind: DeliveryKind::UserTerminated,
+                        kind: DeliveryKind::UserConnected,
                     },
-                );
+                ),
+                None => self.host_events.push(RunOutcome::NativeUserConnected {
+                    interface: *interface,
+                    user: public_key,
+                }),
             }
         }
+        external_programs.insert(
+            public_key,
+            ExternalProgram {
+                used_interfaces,
+                interface_handlers: handlers,
+                mailbox,
+                pending_responses: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
+            },
+        );
 
-        // Removed last, so that a new instance with the same public key can't be created before
-        // the handlers have been notified.
-        self.mailboxes.lock().remove(&public_key);
+        Ok(())
+    }
+
+    /// Unregisters a program registered with [`Executor::register_external_program`]. This has
+    /// the same consequences as the destruction of an instance: the messages waiting to be
+    /// delivered to the program are discarded, the requests that it hasn't answered fail with
+    /// [`DeliveryKind::HandlerTerminated`], and the handlers of the interfaces that it uses are
+    /// notified with [`DeliveryKind::UserTerminated`].
+    ///
+    /// Does nothing if there is no such external program.
+    pub fn unregister_external_program(&self, public_key: &[u8; 32]) {
+        // The lock is released at the end of this statement.
+        let Some(ExternalProgram {
+            used_interfaces,
+            interface_handlers,
+            mailbox,
+            pending_responses,
+        }) = self.external_programs.lock().remove(public_key)
+        else {
+            return;
+        };
+
+        self.terminate(
+            &used_interfaces,
+            &interface_handlers,
+            &mailbox,
+            None,
+            pending_responses,
+        );
+    }
+
+    /// Returns the next message delivered to the given external program, in the format described
+    /// in the `program-mailbox` crate, which is the same as the one of the messages delivered to
+    /// instances.
+    ///
+    /// Returns `None` if no message is available, in which case [`Executor::run`] will later
+    /// return [`RunOutcome::ExternalMessageReady`]. Also returns `None` if there is no such
+    /// external program.
+    pub fn next_external_message(&self, public_key: &[u8; 32]) -> Option<Vec<u8>> {
+        let mut external_programs = self.external_programs.lock();
+        let program = external_programs.get_mut(public_key)?;
+
+        let mut owner = program.mailbox.owner.lock();
+        let Some(delivery) = program.mailbox.queue.pop() else {
+            *owner = MailboxOwner::External { notify: true };
+            return None;
+        };
+        drop(owner);
+
+        let encoded = delivery.as_delivery();
+        let mut message = Vec::with_capacity(encoded.encoded_len());
+        encoded.encode_into(|bytes| message.extend_from_slice(bytes));
+        self.finish_delivery(&mut program.pending_responses, delivery);
+        Some(message)
+    }
+
+    /// Delivers a message sent by the external program whose public key is
+    /// [`Delivery::sender_public_key`].
+    ///
+    /// A [`DeliveryKind::Notification`] or [`DeliveryKind::Request`] is delivered to the handler
+    /// of its interface, which must be one of the interfaces passed to
+    /// [`Executor::register_external_program`]. If this handler is the native implementation of
+    /// the interface, [`Executor::run`] will later return [`RunOutcome::NativeNotification`] or
+    /// [`RunOutcome::NativeRequest`]. `requester` must be `None`.
+    ///
+    /// A [`DeliveryKind::Response`] or [`DeliveryKind::HandlerTerminated`] is delivered to
+    /// `requester`, which must be `Some`, and must correspond to a request returned by
+    /// [`Executor::next_external_message`] and not answered yet.
+    ///
+    /// Other kinds of messages can't be sent.
+    ///
+    /// Success doesn't mean that the recipient will receive the message, as it might have
+    /// terminated. If the recipient of a request has terminated,
+    /// [`DeliveryKind::HandlerTerminated`] is delivered to the external program.
+    pub fn send_external_message(
+        &self,
+        requester: Option<&[u8; 32]>,
+        message: Delivery<'_>,
+    ) -> Result<(), SendExternalMessageError> {
+        let mut external_programs = self.external_programs.lock();
+        let Some(program) = external_programs.get_mut(message.sender_public_key) else {
+            return Err(SendExternalMessageError::UnknownSender);
+        };
+
+        let recipient = match (message.kind, requester) {
+            (
+                DeliveryKind::Notification { interface } | DeliveryKind::Request { interface, .. },
+                None,
+            ) => {
+                if !program.used_interfaces.contains(&interface) {
+                    return Err(SendExternalMessageError::InterfaceNotUsed);
+                }
+                match program.interface_handlers.get(&interface) {
+                    Some(handler) => Arc::clone(handler),
+                    // The interface is implemented natively.
+                    None => {
+                        let sender = *message.sender_public_key;
+                        let content = message.message.to_vec();
+                        self.host_events.push(
+                            if let DeliveryKind::Request { id, .. } = message.kind {
+                                RunOutcome::NativeRequest {
+                                    interface,
+                                    sender,
+                                    id,
+                                    message: content,
+                                }
+                            } else {
+                                RunOutcome::NativeNotification {
+                                    interface,
+                                    sender,
+                                    message: content,
+                                }
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            (DeliveryKind::HandlerTerminated { .. }, _) if !message.message.is_empty() => {
+                return Err(SendExternalMessageError::InvalidMessage);
+            }
+            (
+                DeliveryKind::Response { id } | DeliveryKind::HandlerTerminated { id },
+                Some(requester),
+            ) => {
+                let hashbrown::hash_map::Entry::Occupied(mut entry) =
+                    program.pending_responses.entry((*requester, id))
+                else {
+                    return Err(SendExternalMessageError::NoSuchRequest);
+                };
+                let requester = entry
+                    .get_mut()
+                    .pop_front()
+                    .unwrap_or_else(|| unreachable!());
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+                match requester.upgrade() {
+                    Some(requester) => requester,
+                    // The requester has been destroyed. Discard the response.
+                    None => return Ok(()),
+                }
+            }
+            _ => {
+                return Err(SendExternalMessageError::InvalidMessage);
+            }
+        };
+
+        self.deliver(
+            &recipient,
+            PendingDelivery {
+                source: DeliverySource::External {
+                    sender: Arc::clone(&program.mailbox),
+                    message: message.message.to_vec(),
+                },
+                kind: message.kind,
+            },
+        );
+        Ok(())
+    }
+}
+
+impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
+    PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>
+{
+    /// Returns the message in the form that its recipient must receive.
+    fn as_delivery(&self) -> Delivery<'_> {
+        let (sender_public_key, message) = match &self.source {
+            // The range is within the bounds of the memory of the sender, as it has been checked
+            // when the sender sent the message and the memory can only grow.
+            DeliverySource::Instance {
+                instance,
+                buffer_ptr,
+                buffer_len,
+            } => (
+                &instance.public_key,
+                usize::try_from(*buffer_ptr)
+                    .ok()
+                    .zip(usize::try_from(*buffer_len).ok())
+                    .and_then(|(ptr, len)| instance.vm.memory().get(ptr..)?.get(..len))
+                    .unwrap_or_else(|| unreachable!()),
+            ),
+            DeliverySource::External { sender, message } => (&sender.public_key, &message[..]),
+            DeliverySource::Host {
+                sender_public_key,
+                message,
+            } => (sender_public_key, &message[..]),
+        };
+
+        Delivery {
+            sender_public_key,
+            kind: self.kind,
+            message,
+        }
+    }
+}
+
+/// Error that can happen in [`Executor::register_external_program`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisterExternalProgramError {
+    /// The public key is already used by an instance, by an external program, or by the handler
+    /// of an interface implemented natively.
+    DuplicatePublicKey,
+    /// The interface is present multiple times in the list.
+    DuplicateInterfaceHandler {
+        /// The offending interface.
+        interface: [u8; 32],
+    },
+    /// The handler of the interface is neither an instance, nor an external program, nor the
+    /// native implementation of the interface.
+    UnknownInterfaceHandler {
+        /// The offending interface.
+        interface: [u8; 32],
+        /// Public key of the handler that doesn't exist.
+        handler_public_key: [u8; 32],
+    },
+}
+
+impl fmt::Display for RegisterExternalProgramError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (message, public_key) = match self {
+            RegisterExternalProgramError::DuplicatePublicKey => {
+                return write!(f, "program with the same public key already exists");
+            }
+            RegisterExternalProgramError::DuplicateInterfaceHandler { interface } => {
+                ("interface present multiple times", interface)
+            }
+            RegisterExternalProgramError::UnknownInterfaceHandler {
+                handler_public_key, ..
+            } => ("interface handler doesn't exist", handler_public_key),
+        };
+
+        write!(f, "{message}: ")?;
+        for byte in public_key {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Error that can happen in [`Executor::send_external_message`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendExternalMessageError {
+    /// The sender of the message isn't an external program.
+    UnknownSender,
+    /// The sender hasn't been registered as using the interface that the notification or request
+    /// is sent on.
+    InterfaceNotUsed,
+    /// The response doesn't correspond to any request waiting for an answer.
+    NoSuchRequest,
+    /// Messages of this kind can't be sent, or the message is a
+    /// [`DeliveryKind::HandlerTerminated`] that isn't empty, or the presence of the requester
+    /// doesn't match the kind of message.
+    InvalidMessage,
+}
+
+impl fmt::Display for SendExternalMessageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SendExternalMessageError::UnknownSender => "sender isn't an external program",
+            SendExternalMessageError::InterfaceNotUsed => "interface not used by the sender",
+            SendExternalMessageError::NoSuchRequest => "response to an unknown request",
+            SendExternalMessageError::InvalidMessage => "message of a kind that can't be sent",
+        })
     }
 }
 
@@ -814,13 +1200,13 @@ pub enum RunOutcome {
     /// An instance has run, and has parked itself, returned from its `main` function, or
     /// failed.
     Ran,
-    /// An instance has sent a request on an interface implemented natively. The host is
-    /// expected to call [`Executor::respond_native`] later. The instance continues its
-    /// execution in the meanwhile.
+    /// An instance or external program has sent a request on an interface implemented natively.
+    /// The host is expected to call [`Executor::respond_native`] later. The instance continues
+    /// its execution in the meanwhile.
     NativeRequest {
         /// Interface the request has been sent on.
         interface: [u8; 32],
-        /// Public key of the instance that has sent the request.
+        /// Public key of the instance or external program that has sent the request.
         sender: [u8; 32],
         /// Identifier of the request chosen by the sender. Must be passed back to
         /// [`Executor::respond_native`].
@@ -828,34 +1214,43 @@ pub enum RunOutcome {
         /// The request.
         message: Vec<u8>,
     },
-    /// An instance has sent a notification on an interface implemented natively. The instance
-    /// continues its execution in the meanwhile.
+    /// An instance or external program has sent a notification on an interface implemented
+    /// natively. The instance continues its execution in the meanwhile.
     NativeNotification {
         /// Interface the notification has been sent on.
         interface: [u8; 32],
-        /// Public key of the instance that has sent the notification.
+        /// Public key of the instance or external program that has sent the notification.
         sender: [u8; 32],
         /// The notification.
         message: Vec<u8>,
     },
-    /// An instance that uses an interface implemented natively has been created. If
-    /// [`Executor::run`] isn't called by multiple threads at the same time, this is reported
-    /// before any request or notification that this instance sends on this interface.
+    /// An instance or external program that uses an interface implemented natively has been
+    /// created. If [`Executor::run`] isn't called by multiple threads at the same
+    /// time, this is reported before any request or notification that this instance sends on
+    /// this interface.
     NativeUserConnected {
         /// Interface used by the instance.
         interface: [u8; 32],
-        /// Public key of the instance.
+        /// Public key of the instance or external program.
         user: [u8; 32],
     },
-    /// An instance that uses an interface implemented natively has been destroyed. If
-    /// [`Executor::run`] isn't called by multiple threads at the same time, this is reported
-    /// after all the requests and notifications that this instance has sent on this interface.
+    /// An instance or external program that uses an interface implemented natively has been
+    /// destroyed. If [`Executor::run`] isn't called by multiple threads at the same
+    /// time, this is reported after all the requests and notifications that this instance has
+    /// sent on this interface.
     /// Calling [`Executor::respond_native`] with this instance as the requester does nothing.
     NativeUserTerminated {
         /// Interface used by the instance.
         interface: [u8; 32],
-        /// Public key of the instance.
+        /// Public key of the instance or external program.
         user: [u8; 32],
+    },
+    /// A message is available for an external program for which
+    /// [`Executor::next_external_message`] has returned `None`, or has never been called. Not
+    /// generated again until [`Executor::next_external_message`] returns `None`.
+    ExternalMessageReady {
+        /// Public key of the external program. Might have been unregistered in the meantime.
+        program: [u8; 32],
     },
 }
 
@@ -899,12 +1294,14 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     /// The function returns without waiting for the response to be received.
     ///
     /// The parameters of `wait_for_message` are a pointer and a length of a buffer. When a
-    /// message is received, it is written to this buffer as a CBOR sequence of the public key
-    /// of the sender as a `bstr`, then the kind of message as a `uint` (`0` for a
+    /// message is received, it is written to this buffer in the format described in the
+    /// `program-mailbox` crate, which is a CBOR sequence of the public key of the sender as a
+    /// `bstr`, then the kind of message as a `uint` (`0` for a
     /// notification, `1` for a request, `2` for a response, `3` for a new user, `4` for a
     /// terminated user, `5` for a request whose handler has terminated), then the identifier of
     /// the request as a `uint` (with the same bits as the `i32` passed by the requester), or
-    /// `nil` for kinds `0`, `3` and `4`, then the message itself as a `bstr`. The function
+    /// `nil` for kinds `0`, `3` and `4`, then, only for kinds `0` and `1`, the 32 bytes identifier
+    /// of the interface as a `bstr`, then the message itself as a `bstr`. The function
     /// returns the length in bytes of this CBOR sequence, interpreted as a `u32`. If this length
     /// is greater than the size of the buffer, nothing is written, and the same message will be
     /// returned at the next call.
@@ -1154,9 +1551,10 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// messages that the instance sends on `interface`.
     ///
     /// Each interface must be registered at most once, must not be implemented natively by the
-    /// executor, and the handler must have already been instantiated in the executor. This is
-    /// checked by [`InstanceBuilder::build`]. Registering an interface
-    /// that the module doesn't use is allowed.
+    /// executor, and the handler must have already been instantiated in the executor or be
+    /// registered with [`Executor::register_external_program`]. This is checked by
+    /// [`InstanceBuilder::build`]. Registering an interface that the module doesn't use is
+    /// allowed.
     #[inline]
     pub fn register_interface_handler(
         &mut self,
@@ -1175,9 +1573,9 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// [`InstanceBuilder::register_interface_handler`], or if it has been registered while
     /// being implemented natively by the executor (see
     /// [`ExecutorBuilder::register_native_interface`]), or if an interface used by the module
-    /// is neither implemented natively nor registered, or if the handler of an interface hasn't
-    /// been instantiated in the executor, or if an instance with the same public key has
-    /// already been instantiated in the executor or is the public key of the handler of an
+    /// is neither implemented natively nor registered, or if the handler of an interface is
+    /// neither an instance nor an external program, or if an instance or external program with
+    /// the same public key already exists or is the public key of the handler of an
     /// interface implemented natively. Also returns an error if allocating the
     /// linear memory of the instance fails, or if a data segment of the module doesn't fit in
     /// its linear memory.
@@ -1253,12 +1651,10 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         kind: DeliveryKind::UserConnected,
                     },
                 ),
-                None => executor
-                    .native_events
-                    .push(RunOutcome::NativeUserConnected {
-                        interface: *interface,
-                        user: self.public_key,
-                    }),
+                None => executor.host_events.push(RunOutcome::NativeUserConnected {
+                    interface: *interface,
+                    user: self.public_key,
+                }),
             }
         }
 
@@ -1302,15 +1698,15 @@ pub enum InstanceBuilderError {
         interface: [u8; 32],
     },
     /// The program registered with [`InstanceBuilder::register_interface_handler`] as the
-    /// handler of the interface hasn't been instantiated in the executor.
+    /// handler of the interface is neither an instance nor an external program.
     UnknownInterfaceHandler {
         /// The offending interface.
         interface: [u8; 32],
-        /// Public key of the handler that hasn't been instantiated.
+        /// Public key of the handler that doesn't exist.
         handler_public_key: [u8; 32],
     },
-    /// An instance with the same public key has already been instantiated in the executor, or
-    /// the public key is the one of the handler of an interface implemented natively.
+    /// An instance or external program with the same public key already exists, or the public
+    /// key is the one of the handler of an interface implemented natively.
     DuplicatePublicKey,
     /// Failed to instantiate the module.
     // TODO: don't expose low_level_vm::Error
@@ -1355,36 +1751,5 @@ impl fmt::Display for InstanceBuilderError {
             write!(f, "{byte:02x}")?;
         }
         Ok(())
-    }
-}
-
-/// Appends to `out` the head of a CBOR data item of the given major type and argument, using
-/// the shortest possible encoding.
-///
-/// # Panic
-///
-/// Panics if `major_type` isn't between 0 and 7, or if `out` doesn't have enough capacity left.
-fn push_cbor_head<const N: usize>(
-    out: &mut arrayvec::ArrayVec<u8, N>,
-    major_type: u8,
-    argument: u32,
-) {
-    assert!(major_type < 8);
-    let major_type = major_type << 5;
-    if let Ok(argument @ 0..24) = u8::try_from(argument) {
-        out.push(major_type | argument);
-    } else if let Ok(argument) = u8::try_from(argument) {
-        out.push(major_type | 24);
-        out.push(argument);
-    } else if let Ok(argument) = u16::try_from(argument) {
-        out.push(major_type | 25);
-        let Ok(()) = out.try_extend_from_slice(&argument.to_be_bytes()) else {
-            panic!()
-        };
-    } else {
-        out.push(major_type | 26);
-        let Ok(()) = out.try_extend_from_slice(&argument.to_be_bytes()) else {
-            panic!()
-        };
     }
 }

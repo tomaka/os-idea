@@ -5,6 +5,7 @@ members = [
     "executor",
     "interface-bindings",
     "interface-parser",
+    "program-mailbox",
     "wasi-to-redshirt",
     "wat-to-wasm",
     "xtask"

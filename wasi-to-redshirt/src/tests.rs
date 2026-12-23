@@ -631,6 +631,11 @@ fn execute_clocks_fuzz() {
                         let mut message = vec![0x58, 0x20];
                         message.extend_from_slice(&[0xab; 32]);
                         message.extend_from_slice(&[kind, id]);
+                        if let 0 | 1 = kind {
+                            // Interface that the message has been sent on.
+                            message.extend_from_slice(&[0x58, 0x20]);
+                            message.extend_from_slice(&[0xcd; 32]);
+                        }
                         // Use all the possible encodings of the length of the byte string.
                         let len = response.len();
                         match (state.rng_state >> 8) % 4 {
@@ -1042,7 +1047,7 @@ fn execute_random_fuzz() {
                     .encode_into(|bytes| response.extend_from_slice(bytes));
 
                     // Randomly deliver messages that aren't the response before the response:
-                    // notifications, and responses to requests with other identifiers.
+                    // notifications, requests, and responses to requests with other identifiers.
                     for (kind, id) in [(0u8, 0xf6u8), (2, 7), (1, 0)]
                         .into_iter()
                         .filter(|(kind, _)| (state.rng_state >> kind) & 1 == 1)
@@ -1051,6 +1056,11 @@ fn execute_random_fuzz() {
                         let mut message = vec![0x58, 0x20];
                         message.extend_from_slice(&[0xab; 32]);
                         message.extend_from_slice(&[kind, id]);
+                        if let 0 | 1 = kind {
+                            // Interface that the message has been sent on.
+                            message.extend_from_slice(&[0x58, 0x20]);
+                            message.extend_from_slice(&[0xcd; 32]);
+                        }
                         // Use all the possible encodings of the length of the byte string.
                         if (state.rng_state >> 8) & 1 == 0 {
                             message.push(0x59);
