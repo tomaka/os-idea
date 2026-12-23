@@ -225,7 +225,7 @@ fn native_interfaces_random() {
 #[test]
 fn interface_users_random() {
     // Waits for messages in a loop and reports them to the host. Traps after reporting a message
-    // longer than 100 bytes.
+    // longer than 134 bytes, which is only the case of a notification of 100 bytes.
     let handler_wasm = wat_to_wasm::wat_to_wasm!(
         r#"
         (module
@@ -237,7 +237,7 @@ fn interface_users_random() {
             (loop $next
               (local.set $n (call $wait (i32.const 0) (i32.const 1024)))
               (call $report (i32.const 0) (local.get $n))
-              (if (i32.gt_u (local.get $n) (i32.const 100)) (then unreachable))
+              (if (i32.gt_u (local.get $n) (i32.const 134)) (then unreachable))
               (br $next))))
         "#
     );
@@ -433,11 +433,17 @@ fn interface_users_random() {
                 expected.push(0xf6);
                 match (message_kind, kind) {
                     (0, 2) => {
+                        expected.extend_from_slice(&[0x58, 0x20]);
+                        expected.extend_from_slice(&[5; 32]);
                         expected.extend_from_slice(&[0x58, 100]);
                         expected.extend_from_slice(b"hi");
                         expected.extend_from_slice(&[0; 98]);
                     }
-                    (0, _) => expected.extend_from_slice(b"\x42hi"),
+                    (0, _) => {
+                        expected.extend_from_slice(&[0x58, 0x20]);
+                        expected.extend_from_slice(&[5; 32]);
+                        expected.extend_from_slice(b"\x42hi");
+                    }
                     _ => {
                         expected.extend_from_slice(&[0x58, 0x20]);
                         expected.extend_from_slice(&[5; 32]);
@@ -466,7 +472,7 @@ fn interface_users_random() {
         }
 
         // The handler is killed if and only if it has received a message from a killer.
-        let killed = handler_reports.iter().any(|report| report.len() > 100);
+        let killed = handler_reports.iter().any(|report| report.len() > 134);
         assert_eq!(killed, handler_terminated);
         if !killed {
             assert!(expected_per_user.values().all(|queue| queue.is_empty()));
@@ -663,31 +669,27 @@ fn terminated_handler_random() {
                     message,
                 }) => {
                     assert_eq!(interface, [2; 32]);
-                    let Some(Ok(sender)) = message.get(2..34).map(<[u8; 32]>::try_from) else {
+                    let Ok(delivery) = program_mailbox::decode(&message) else {
                         panic!()
                     };
-                    // Connections, terminations, and instructions from the host.
-                    if matches!(message[34], 3 | 4) || sender == [0xaa; 32] {
+                    let sender = *delivery.sender_public_key;
+                    // Instructions from the host.
+                    if sender == [0xaa; 32] {
                         continue;
                     }
-                    let (id, payload) = match message[35..] {
-                        [0xf6, ref payload @ ..] => (None, payload),
-                        [id @ 0..24, ref payload @ ..] => (Some(u32::from(id)), payload),
-                        [0x18, id, ref payload @ ..] => (Some(u32::from(id)), payload),
-                        [0x19, high, low, ref payload @ ..] => {
-                            (Some(u32::from(u16::from_be_bytes([high, low]))), payload)
-                        }
-                        _ => panic!(),
-                    };
-                    match (message[34], id, payload) {
-                        (0, None, [0x44, payload @ ..]) => {
+                    let payload = delivery.message;
+                    match delivery.kind {
+                        DeliveryKind::UserConnected | DeliveryKind::UserTerminated => {}
+                        DeliveryKind::Notification { interface } => {
+                            assert_eq!(interface, [5; 32]);
                             assert_eq!(reporter, [0x80; 32]);
                             let Ok(payload) = <[u8; 4]>::try_from(payload) else {
                                 panic!()
                             };
                             assert!(notifications.remove(&(sender, u32::from_le_bytes(payload))));
                         }
-                        (1, Some(id), [0x44, payload @ ..]) => {
+                        DeliveryKind::Request { interface, id } => {
+                            assert_eq!(interface, [5; 32]);
                             assert_eq!(reporter, [0x80; 32]);
                             assert_eq!(payload, id.to_le_bytes());
                             assert_eq!(
@@ -696,7 +698,7 @@ fn terminated_handler_random() {
                             );
                             received.push((sender, id));
                         }
-                        (2, Some(id), [0x44, payload @ ..]) => {
+                        DeliveryKind::Response { id } => {
                             assert_eq!(sender, [0x80; 32]);
                             assert_eq!(payload, id.to_le_bytes());
                             assert_eq!(
@@ -705,7 +707,8 @@ fn terminated_handler_random() {
                             );
                             num_responses += 1;
                         }
-                        (5, Some(id), [0x40]) => {
+                        DeliveryKind::HandlerTerminated { id } => {
+                            assert!(payload.is_empty());
                             assert_eq!(sender, [0x80; 32]);
                             assert!(terminated.contains(&[0x80; 32]));
                             match requests.remove(&(reporter, id)) {
@@ -716,7 +719,6 @@ fn terminated_handler_random() {
                                 Some(RequestState::Answered) | None => panic!(),
                             }
                         }
-                        _ => panic!(),
                     }
                 }
                 Some(RunOutcome::ExternalMessageReady { .. }) => panic!(),
@@ -812,7 +814,7 @@ fn terminated_handler_random() {
 fn external_program_random() {
     // Answers every request with the first 4 bytes of the request, and ignores everything else.
     // The public key of the sender is at offset 2, the kind at offset 34, and the identifier,
-    // always less than 24, at offset 35.
+    // always less than 24, at offset 35. The interface is at offset 38, and the content at offset 71.
     let echo_wasm = wat_to_wasm::wat_to_wasm!(
         r#"
         (module
@@ -824,7 +826,7 @@ fn external_program_random() {
               (drop (call $wait (i32.const 0) (i32.const 1024)))
               (if (i32.eq (i32.load8_u (i32.const 34)) (i32.const 1))
                 (then (call $respond (i32.const 2) (i32.load8_u (i32.const 35))
-                  (i32.const 37) (i32.const 4))))
+                  (i32.const 71) (i32.const 4))))
               (br $next))))
         "#
     );
@@ -858,11 +860,16 @@ fn external_program_random() {
     let mut rng_state = 0xd1b5_4a32_d192_ed03u64;
     let mut num_answered = 0usize;
     let mut num_failed = 0usize;
+    let mut num_native = 0usize;
 
     for _ in 0..200 {
         let mut builder = ExecutorBuilder::new();
         assert_eq!(
             builder.register_native_interface([2; 32], [0xaa; 32]),
+            Ok(())
+        );
+        assert_eq!(
+            builder.register_native_interface([3; 32], [0xaa; 32]),
             Ok(())
         );
         let executor = builder.build();
@@ -893,8 +900,12 @@ fn external_program_random() {
             ),
             (
                 [0x90; 32],
-                vec![([2; 32], [0x80; 32])],
-                Err(RegisterExternalProgramError::NativeInterfaceHandler { interface: [2; 32] }),
+                vec![([6; 32], [0xaa; 32])],
+                // The native implementation of this interface has a different public key.
+                Err(RegisterExternalProgramError::UnknownInterfaceHandler {
+                    interface: [6; 32],
+                    handler_public_key: [0xaa; 32],
+                }),
             ),
             (
                 [0xaa; 32],
@@ -906,7 +917,11 @@ fn external_program_random() {
                 Vec::new(),
                 Err(RegisterExternalProgramError::DuplicatePublicKey),
             ),
-            ([0x90; 32], vec![([6; 32], [0x80; 32])], Ok(())),
+            (
+                [0x90; 32],
+                vec![([3; 32], [0xaa; 32]), ([6; 32], [0x80; 32])],
+                Ok(()),
+            ),
             (
                 [0x90; 32],
                 Vec::new(),
@@ -934,7 +949,8 @@ fn external_program_random() {
         }
 
         // Requests sent by the external program and not answered yet.
-        let mut sent = hashbrown::HashMap::<u32, [u8; 4], fnv::FnvBuildHasher>::default();
+        let mut sent =
+            hashbrown::HashMap::<u32, ([u8; 32], [u8; 4]), fnv::FnvBuildHasher>::default();
         let mut next_id = 0u32;
         // Users whose request has been received by the external program and not answered yet.
         let mut received = Vec::<[u8; 32]>::new();
@@ -944,6 +960,8 @@ fn external_program_random() {
             hashbrown::HashMap::<[u8; 32], Vec<DeliveryKind>, fnv::FnvBuildHasher>::default();
         let mut reports = hashbrown::HashSet::<[u8; 32], fnv::FnvBuildHasher>::default();
         let mut registered = true;
+        // `true` if the host knows that the external program uses the native interface.
+        let mut external_connected = false;
         // `true` if a message is potentially available for the external program.
         let mut message_ready = false;
 
@@ -958,18 +976,27 @@ fn external_program_random() {
                     let Some(content) = content.first_chunk::<4>() else {
                         unreachable!()
                     };
+                    // Interface 3 is implemented natively, and interface 6 by the instance.
+                    let interface = if (rng_state >> 16).is_multiple_of(2) {
+                        [3; 32]
+                    } else {
+                        [6; 32]
+                    };
                     assert_eq!(
                         executor.send_external_message(
-                            &[0x80; 32],
+                            None,
                             Delivery {
                                 sender_public_key: &[0x90; 32],
-                                kind: DeliveryKind::Request { id: next_id },
+                                kind: DeliveryKind::Request {
+                                    interface,
+                                    id: next_id
+                                },
                                 message: content,
                             }
                         ),
                         Ok(())
                     );
-                    sent.insert(next_id, *content);
+                    sent.insert(next_id, (interface, *content));
                     next_id += 1;
                 }
                 1 if !received.is_empty() => {
@@ -982,20 +1009,38 @@ fn external_program_random() {
                         kind: DeliveryKind::Response { id: 7 },
                         message: b"wxyz",
                     };
-                    assert_eq!(executor.send_external_message(&user, response), Ok(()));
                     assert_eq!(
-                        executor.send_external_message(&user, response),
+                        executor.send_external_message(Some(&user), response),
+                        Ok(())
+                    );
+                    assert_eq!(
+                        executor.send_external_message(Some(&user), response),
                         Err(SendExternalMessageError::NoSuchRequest)
                     );
                     assert_eq!(
                         executor.send_external_message(
-                            &user,
+                            None,
                             Delivery {
-                                kind: DeliveryKind::Notification,
+                                kind: DeliveryKind::Notification { interface: [5; 32] },
                                 ..response
                             }
                         ),
-                        Err(SendExternalMessageError::NotInterfaceHandler)
+                        Err(SendExternalMessageError::InterfaceNotUsed)
+                    );
+                    // The requester must be present for responses, and only for them.
+                    assert_eq!(
+                        executor.send_external_message(None, response),
+                        Err(SendExternalMessageError::InvalidMessage)
+                    );
+                    assert_eq!(
+                        executor.send_external_message(
+                            Some(&user),
+                            Delivery {
+                                kind: DeliveryKind::Notification { interface: [6; 32] },
+                                ..response
+                            }
+                        ),
+                        Err(SendExternalMessageError::InvalidMessage)
                     );
                     answered.insert(user);
                 }
@@ -1014,11 +1059,16 @@ fn external_program_random() {
                         panic!()
                     };
                     if let DeliveryKind::Response { id } = message.kind {
-                        assert_eq!(message.sender_public_key, &[0x80; 32]);
-                        assert_eq!(
-                            sent.remove(&id).as_ref().map(|m| &m[..]),
-                            Some(message.message)
-                        );
+                        let Some((interface, content)) = sent.remove(&id) else {
+                            panic!()
+                        };
+                        let handler = if interface == [3; 32] {
+                            [0xaa; 32]
+                        } else {
+                            [0x80; 32]
+                        };
+                        assert_eq!(message.sender_public_key, &handler);
+                        assert_eq!(message.message, content);
                     } else {
                         let expected: &[u8] = match message.kind {
                             DeliveryKind::Request { .. } => {
@@ -1035,9 +1085,21 @@ fn external_program_random() {
                     }
                 }
                 _ => match executor.run() {
-                    RunOutcome::Ran
-                    | RunOutcome::NativeUserConnected { .. }
-                    | RunOutcome::NativeUserTerminated { .. } => {}
+                    RunOutcome::Ran => {}
+                    RunOutcome::NativeUserConnected { interface, user } => {
+                        if user == [0x90; 32] {
+                            assert_eq!(interface, [3; 32]);
+                            assert!(!external_connected);
+                            external_connected = true;
+                        }
+                    }
+                    RunOutcome::NativeUserTerminated { interface, user } => {
+                        if user == [0x90; 32] {
+                            assert_eq!(interface, [3; 32]);
+                            assert!(external_connected && !registered);
+                            external_connected = false;
+                        }
+                    }
                     RunOutcome::ExternalMessageReady { program } => {
                         assert_eq!(program, [0x90; 32]);
                         assert!(!message_ready);
@@ -1065,7 +1127,18 @@ fn external_program_random() {
                         assert_eq!(program_mailbox::decode(&message), Ok(answer));
                         assert!(reports.insert(sender));
                     }
-                    RunOutcome::NativeRequest { .. } => panic!(),
+                    // Answer with the content of the request.
+                    RunOutcome::NativeRequest {
+                        interface,
+                        sender,
+                        id,
+                        message,
+                    } => {
+                        assert_eq!((interface, sender), ([3; 32], [0x90; 32]));
+                        assert!(external_connected);
+                        num_native += 1;
+                        executor.respond_native(&interface, &sender, id, message);
+                    }
                     RunOutcome::Idle => {
                         if !registered || (!message_ready && received.is_empty() && next_id == 20) {
                             break;
@@ -1076,6 +1149,7 @@ fn external_program_random() {
         }
 
         assert_eq!(reports.len(), usize::from(num_users));
+        assert_eq!(external_connected, registered);
         if registered {
             assert!(sent.is_empty());
             for index in 0..num_users {
@@ -1084,7 +1158,10 @@ fn external_program_random() {
                     Some(
                         &[
                             DeliveryKind::UserConnected,
-                            DeliveryKind::Request { id: 7 },
+                            DeliveryKind::Request {
+                                interface: [5; 32],
+                                id: 7
+                            },
                             DeliveryKind::UserTerminated
                         ][..]
                     )
@@ -1095,4 +1172,5 @@ fn external_program_random() {
 
     assert_ne!(num_answered, 0);
     assert_ne!(num_failed, 0);
+    assert_ne!(num_native, 0);
 }

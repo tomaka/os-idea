@@ -1314,7 +1314,8 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
         // Received messages consist in the public key of the sender, always encoded in 34
         // bytes, the kind of message, always encoded in one byte, the identifier of the request
         // as a CBOR `uint` (encoded as the single byte 0 if it is 0), and the message as a
-        // CBOR byte string. Other messages than responses to the request with the
+        // CBOR byte string. Requests and notifications additionally contain an interface, but
+        // only responses are decoded here. Other messages than responses to the request with the
         // identifier 0 are passed to the function that the module exports for this purpose,
         // if any, and are otherwise ignored.
         let mut function = wasm_encoder::Function::new_with_locals_types([

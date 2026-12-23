@@ -26,9 +26,10 @@ fn encode_decode_random() {
             .take(message_len)
             .collect::<Vec<_>>();
         let sender_public_key = [rng_state.to_be_bytes()[3]; 32];
+        let interface = [rng_state.to_be_bytes()[4]; 32];
         let (kind, encoded_kind, has_id) = match (rng_state >> 10) % 6 {
-            0 => (DeliveryKind::Notification, 0, false),
-            1 => (DeliveryKind::Request { id }, 1, true),
+            0 => (DeliveryKind::Notification { interface }, 0, false),
+            1 => (DeliveryKind::Request { interface, id }, 1, true),
             2 => (DeliveryKind::Response { id }, 2, true),
             3 => (DeliveryKind::UserConnected, 3, false),
             4 => (DeliveryKind::UserTerminated, 4, false),
@@ -52,7 +53,7 @@ fn encode_decode_random() {
         let position = usize::try_from(rng_state >> 16).unwrap_or_else(|_| unreachable!());
         assert!(decode(&encoded[..position % encoded.len()]).is_err());
         // Favor the start of the message, where everything other than the message itself is.
-        let position = position % encoded.len().min(48);
+        let position = position % encoded.len().min(84);
         encoded[position] ^= 1 << (rng_state % 8);
         assert_ne!(decode(&encoded), Ok(delivery));
         encoded[position] ^= 1 << (rng_state % 8);

@@ -9,6 +9,8 @@
 //! - The kind of message, as a `uint`. See [`DeliveryKind`].
 //! - The identifier of the request as a `uint` that fits in 32 bits, or `nil` for the kinds of
 //!   messages that don't have any.
+//! - For notifications and requests only, the interface that the message has been sent on, as a
+//!   `bstr` of 32 bytes.
 //! - The message itself, as a `bstr`.
 
 #![cfg_attr(not(test), no_std)]
@@ -33,9 +35,14 @@ pub struct Delivery<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeliveryKind {
     /// The sender has sent a notification. Encoded as `0`.
-    Notification,
+    Notification {
+        /// Interface that the notification has been sent on.
+        interface: [u8; 32],
+    },
     /// The sender has sent a request. Encoded as `1`.
     Request {
+        /// Interface that the request has been sent on.
+        interface: [u8; 32],
         /// Identifier chosen by the sender. Must be passed back in the response.
         id: u32,
     },
@@ -71,18 +78,22 @@ impl Delivery<'_> {
     pub fn encode_into(&self, mut out: impl FnMut(&[u8])) {
         out(&[0x58, 32]);
         out(self.sender_public_key);
-        let (kind, id) = match self.kind {
-            DeliveryKind::Notification => (0, None),
-            DeliveryKind::Request { id } => (1, Some(id)),
-            DeliveryKind::Response { id } => (2, Some(id)),
-            DeliveryKind::UserConnected => (3, None),
-            DeliveryKind::UserTerminated => (4, None),
-            DeliveryKind::HandlerTerminated { id } => (5, Some(id)),
+        let (kind, id, interface) = match &self.kind {
+            DeliveryKind::Notification { interface } => (0, None, Some(interface)),
+            DeliveryKind::Request { interface, id } => (1, Some(*id), Some(interface)),
+            DeliveryKind::Response { id } => (2, Some(*id), None),
+            DeliveryKind::UserConnected => (3, None, None),
+            DeliveryKind::UserTerminated => (4, None, None),
+            DeliveryKind::HandlerTerminated { id } => (5, Some(*id), None),
         };
         out(&[kind]);
         match id {
             Some(id) => encode_head(0, u64::from(id), &mut out),
             None => out(&[0xf6]),
+        }
+        if let Some(interface) = interface {
+            out(&[0x58, 32]);
+            out(interface);
         }
         // `usize` is never larger than 64 bits on supported platforms.
         let len = u64::try_from(self.message.len()).unwrap_or_else(|_| unreachable!());
@@ -112,13 +123,22 @@ pub fn decode(data: &[u8]) -> Result<Delivery<'_>, DecodeError> {
             (Some(u32::try_from(id).map_err(|_| DecodeError)?), data)
         }
     };
-    let kind = match (kind, id) {
-        (0, None) => DeliveryKind::Notification,
-        (1, Some(id)) => DeliveryKind::Request { id },
-        (2, Some(id)) => DeliveryKind::Response { id },
-        (3, None) => DeliveryKind::UserConnected,
-        (4, None) => DeliveryKind::UserTerminated,
-        (5, Some(id)) => DeliveryKind::HandlerTerminated { id },
+    let (interface, data) = if let 0 | 1 = kind {
+        let ((2, 32), data) = decode_head(data)? else {
+            return Err(DecodeError);
+        };
+        let (interface, data) = data.split_first_chunk::<32>().ok_or(DecodeError)?;
+        (Some(*interface), data)
+    } else {
+        (None, data)
+    };
+    let kind = match (kind, id, interface) {
+        (0, None, Some(interface)) => DeliveryKind::Notification { interface },
+        (1, Some(id), Some(interface)) => DeliveryKind::Request { interface, id },
+        (2, Some(id), None) => DeliveryKind::Response { id },
+        (3, None, None) => DeliveryKind::UserConnected,
+        (4, None, None) => DeliveryKind::UserTerminated,
+        (5, Some(id), None) => DeliveryKind::HandlerTerminated { id },
         _ => return Err(DecodeError),
     };
 

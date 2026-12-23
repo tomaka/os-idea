@@ -477,6 +477,13 @@ pub fn run(config: Config) -> ! {
             {
                 udp.user_terminated(&user);
             }
+            executor::RunOutcome::NativeUserTerminated { interface, user }
+                if interface == timer_interface::timer::HASH =>
+            {
+                // External programs can terminate then be registered again with the same public
+                // key, in which case they must not receive the responses to their old requests.
+                timers.retain(|_, (requester, _)| *requester != user);
+            }
             executor::RunOutcome::NativeRequest {
                 interface,
                 sender,
@@ -705,10 +712,9 @@ pub fn run(config: Config) -> ! {
             {
                 println!("Invalid notification on the random interface");
             }
-            // None of the `test`, `timer`, `realtime-clock`, and `random` interfaces needs to
-            // track its users. The timers of a terminated user are left in place, as the
-            // executor discards responses sent to instances that no longer exist. The
-            // `message-tunneling` interface doesn't need to know when a user connects.
+            // None of the `test`, `realtime-clock`, and `random` interfaces needs to track its
+            // users, and the `timer` and `message-tunneling` interfaces don't need to know when a
+            // user connects.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.

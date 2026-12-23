@@ -10,8 +10,8 @@
 ; external program, and sends messages on behalf of an external program.
 ;
 ; Messages are carried in the format that programs receive messages in: a CBOR sequence of the
-; public key of the sender, the kind of message, the identifier of the request, and the message
-; itself. See the `program-mailbox` crate.
+; public key of the sender, the kind of message, the identifier of the request, the interface for
+; requests and notifications, and the message itself. See the `program-mailbox` crate.
 ;
 ; An external program belongs to the program that has registered it. All the external programs of
 ; a user terminate when this user terminates.
@@ -37,8 +37,7 @@ new-program-request = [
 new-program-response = [
     tag: 1,
     ; `true` if the external program is now registered. `false` if a program with the same public
-    ; key already exists, if one of the handlers doesn't exist, or if one of the interfaces is
-    ; implemented by the local system itself rather than by a program.
+    ; key already exists, or if one of the handlers doesn't exist.
     success: bool,
 ]
 
@@ -74,14 +73,19 @@ program-not-registered = [
     tag: 6,
 ]
 
-; Delivers a message sent by an external program to another program.
+; Delivers a message sent by an external program.
+;
+; Requests and notifications are delivered to the program that handles the interface indicated in
+; the message. Responses, and failures due to the handler having terminated, are delivered to
+; `requester`.
 send-message-request = [
     tag: 7,
-    ; Program to deliver the message to.
-    recipient: bytes .size 32,
     ; The sender indicated in the message must be an external program registered by the sender of
     ; this request.
     message: bytes,
+    ; Program that has sent the request being answered. Must be present for responses and failures,
+    ; and absent for requests and notifications.
+    ? requester: bytes .size 32,
 ]
 
 send-message-response = [
@@ -89,8 +93,8 @@ send-message-response = [
     ; `true` if the message has been accepted, which doesn't mean that the recipient has received
     ; it. `false` if the external program isn't allowed to send this message:
     ;
-    ; - Notifications and requests can only be sent to the programs that handle the interfaces that
-    ;   the external program uses.
+    ; - Requests and notifications can only be sent on the interfaces that the external program has
+    ;   been registered as using.
     ; - Responses, and failures due to the handler having terminated, must correspond to a request
     ;   previously returned by `next-message-request` and not answered yet.
     ; - The other kinds of messages can't be sent. They are automatically delivered as a consequence
@@ -99,6 +103,7 @@ send-message-response = [
 ]
 
 interfaces = {
-    ; For each interface hash, the public key of the program that handles it
+    ; For each interface hash, the public key of the program that handles it. This includes the
+    ; interfaces implemented by the local system itself, which has a public key as well.
     * bytes .size 32 => bytes .size 32
 }

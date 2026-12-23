@@ -143,8 +143,8 @@ impl MessageTunneling {
             }
         } else if let Ok(message_tunneling::SendMessageRequest {
             tag: (),
-            recipient,
             message,
+            requester,
         }) = message_tunneling::SendMessageRequest::decode(message)
         {
             let message = program_mailbox::decode(message).map_err(|_| InvalidMessage)?;
@@ -152,7 +152,9 @@ impl MessageTunneling {
                 .programs
                 .get(message.sender_public_key)
                 .is_some_and(|program| program.owner == sender)
-                && executor.send_external_message(&recipient, message).is_ok();
+                && executor
+                    .send_external_message(requester.as_ref(), message)
+                    .is_ok();
             message_tunneling::SendMessageResponse { tag: (), success }
                 .encode_into(|bytes| response.extend_from_slice(bytes));
         } else {
@@ -231,6 +233,8 @@ mod tests {
             alive: bool,
             /// For each interface, index of the program that handles it.
             handlers: BTreeMap<[u8; 32], usize>,
+            /// Whether the program uses the interface implemented natively.
+            native: bool,
             /// Messages that must be delivered to this program: step when the message has been
             /// sent, index of the sender, kind, content. The order within the same step is unspecified.
             queue: VecDeque<(u32, usize, DeliveryKind, Vec<u8>)>,
@@ -241,6 +245,9 @@ mod tests {
         }
 
         const NATIVE: [u8; 32] = [0xf0; 32];
+        const OTHER_NATIVE: [u8; 32] = [0xf1; 32];
+        // Used in place of an index in `models`.
+        const NATIVE_SENDER: usize = usize::MAX;
 
         let mut executor_builder = executor::ExecutorBuilder::new();
         assert!(
@@ -248,11 +255,20 @@ mod tests {
                 .register_native_interface(NATIVE, [0xff; 32])
                 .is_ok()
         );
+        assert!(
+            executor_builder
+                .register_native_interface(OTHER_NATIVE, [0xfe; 32])
+                .is_ok()
+        );
         let executor = executor_builder.build();
         let mut tunneling = super::MessageTunneling::new();
 
         // Every program that has ever existed.
         let mut models = Vec::<Model>::new();
+        // Events of the native interface that the executor must report, in the same format as
+        // `Model::queue`.
+        let mut native_queue = VecDeque::<(u32, usize, DeliveryKind, Vec<u8>)>::new();
+        let mut num_native_responses = 0usize;
         // Number of times each kind of message has been received, to make sure that they are all
         // covered.
         let mut num_received = [0usize; 6];
@@ -299,6 +315,10 @@ mod tests {
                     let public_key = [0x80 + u8::try_from(pick[2] % 8).unwrap_or(0); 32];
                     let mut interfaces = BTreeMap::new();
                     let mut handlers = BTreeMap::new();
+                    let native = pick[4] < 128;
+                    if native {
+                        interfaces.insert(NATIVE, [0xff; 32]);
+                    }
                     let mut success = !alive.iter().any(|i| models[*i].public_key == public_key);
                     for (interface, pick) in (0u8..).zip(pick).take(pick[3] % 5) {
                         match alive.get(pick % alive.len().max(1)) {
@@ -307,8 +327,9 @@ mod tests {
                                 handlers.insert([interface; 32], *handler);
                             }
                             Some(handler) if pick >= 4 => {
-                                interfaces.insert(NATIVE, models[*handler].public_key);
-                                success = false;
+                                // Not the native implementation, but nevertheless valid.
+                                interfaces.insert(OTHER_NATIVE, models[*handler].public_key);
+                                handlers.insert(OTHER_NATIVE, *handler);
                             }
                             _ => {
                                 interfaces.insert([interface; 32], [0x99; 32]);
@@ -326,7 +347,16 @@ mod tests {
                                 interface.to_vec(),
                             ));
                         }
+                        if native {
+                            native_queue.push_back((
+                                step,
+                                index,
+                                DeliveryKind::UserConnected,
+                                Vec::new(),
+                            ));
+                        }
                         models.push(Model {
+                            native,
                             public_key,
                             owner: user,
                             alive: true,
@@ -382,24 +412,34 @@ mod tests {
                     let sender_public_key = models[target].public_key;
                     let mut content = &content[..];
 
-                    // The recipient is identified by its index in `models`, if it is valid.
-                    let (recipient_public_key, recipient, kind) = if operation < 12 {
-                        let kind = if operation == 9 {
-                            DeliveryKind::Notification
-                        } else {
-                            DeliveryKind::Request { id: message_id }
-                        };
-                        let handlers = models[target].handlers.values().collect::<Vec<_>>();
-                        match handlers.get(pick[2] % handlers.len().max(1)) {
-                            Some(handler) => {
-                                let public_key = models[**handler].public_key;
-                                // Different handlers can have the same public key only if one of
-                                // them has terminated before the program was registered, which
-                                // isn't possible.
-                                (public_key, Some(**handler), kind)
-                            }
-                            None => ([0x99; 32], None, kind),
+                    // The recipient is identified by its index in `models`, or `None` if it is the
+                    // native implementation.
+                    let mut valid = owned;
+                    let (requester_public_key, recipient, kind) = if operation < 12 {
+                        let mut interfaces = models[target]
+                            .handlers
+                            .iter()
+                            .map(|(interface, handler)| (*interface, Some(*handler)))
+                            .collect::<Vec<_>>();
+                        if models[target].native {
+                            interfaces.push((NATIVE, None));
                         }
+                        let (interface, recipient) = interfaces
+                            .get(pick[2] % interfaces.len().max(1))
+                            .copied()
+                            .unwrap_or_else(|| {
+                                valid = false;
+                                (NATIVE, None)
+                            });
+                        let kind = if operation == 9 {
+                            DeliveryKind::Notification { interface }
+                        } else {
+                            DeliveryKind::Request {
+                                interface,
+                                id: message_id,
+                            }
+                        };
+                        (None, recipient, kind)
                     } else if operation < 15 {
                         let unanswered = &models[target].unanswered;
                         let (public_key, message_id, requester) =
@@ -421,38 +461,47 @@ mod tests {
                                     };
                                     (public_key, message_id, Some(requester))
                                 }
-                                None => ([0x80; 32], message_id, None),
+                                None => {
+                                    valid = false;
+                                    ([0x80; 32], message_id, None)
+                                }
                             };
                         if operation == 14 {
                             content = &[];
                             let kind = DeliveryKind::HandlerTerminated { id: message_id };
-                            (public_key, requester, kind)
+                            (Some(public_key), requester, kind)
                         } else {
                             let kind = DeliveryKind::Response { id: message_id };
-                            (public_key, requester, kind)
+                            (Some(public_key), requester, kind)
                         }
                     } else {
-                        ([0x80; 32], None, DeliveryKind::UserConnected)
+                        valid = false;
+                        (None, None, DeliveryKind::UserConnected)
                     };
 
-                    expected_success = Some(owned && recipient.is_some());
-                    if let Some(recipient) = recipient
-                        && owned
-                    {
-                        if models[recipient].alive {
+                    expected_success = Some(valid);
+                    match recipient {
+                        _ if !valid => {}
+                        None => {
+                            native_queue.push_back((step, target, kind, content.to_vec()));
+                        }
+                        Some(recipient) if models[recipient].alive => {
                             models[recipient].queue.push_back((
                                 step,
                                 target,
                                 kind,
                                 content.to_vec(),
                             ));
-                        } else if let DeliveryKind::Request { id } = kind {
-                            models[target].queue.push_back((
-                                step,
-                                recipient,
-                                DeliveryKind::HandlerTerminated { id },
-                                Vec::new(),
-                            ));
+                        }
+                        Some(recipient) => {
+                            if let DeliveryKind::Request { id, .. } = kind {
+                                models[target].queue.push_back((
+                                    step,
+                                    recipient,
+                                    DeliveryKind::HandlerTerminated { id },
+                                    Vec::new(),
+                                ));
+                            }
                         }
                     }
 
@@ -465,8 +514,8 @@ mod tests {
                     .encode_into(|bytes| message.extend_from_slice(bytes));
                     message_tunneling::SendMessageRequest {
                         tag: (),
-                        recipient: recipient_public_key,
                         message: &message,
+                        requester: requester_public_key,
                     }
                     .encode_into(|bytes| request.extend_from_slice(bytes));
                 }
@@ -480,9 +529,12 @@ mod tests {
             for index in terminated {
                 let mut failed = core::mem::take(&mut models[index].unanswered);
                 for (_, sender, kind, _) in core::mem::take(&mut models[index].queue) {
-                    if let DeliveryKind::Request { id } = kind {
+                    if let DeliveryKind::Request { id, .. } = kind {
                         failed.push((sender, id));
                     }
+                }
+                if models[index].native {
+                    native_queue.push_back((step, index, DeliveryKind::UserTerminated, Vec::new()));
                 }
                 for (requester, id) in failed {
                     if models[requester].alive {
@@ -520,14 +572,65 @@ mod tests {
             // The events of the executor are often processed late.
             if pick[5] < 128 {
                 loop {
-                    match executor.run() {
+                    let (interface, public_key, kind, content) = match executor.run() {
                         executor::RunOutcome::ExternalMessageReady { program } => {
                             responses.extend(tunneling.on_message_ready(&executor, &program));
+                            continue;
                         }
                         executor::RunOutcome::Idle => break,
-                        _ => panic!(),
+                        executor::RunOutcome::Ran => panic!(),
+                        executor::RunOutcome::NativeUserConnected { interface, user } => {
+                            (interface, user, DeliveryKind::UserConnected, Vec::new())
+                        }
+                        executor::RunOutcome::NativeUserTerminated { interface, user } => {
+                            (interface, user, DeliveryKind::UserTerminated, Vec::new())
+                        }
+                        executor::RunOutcome::NativeNotification {
+                            interface,
+                            sender,
+                            message,
+                        } => {
+                            let kind = DeliveryKind::Notification { interface };
+                            (interface, sender, kind, message)
+                        }
+                        executor::RunOutcome::NativeRequest {
+                            interface,
+                            sender,
+                            id,
+                            message,
+                        } => {
+                            let kind = DeliveryKind::Request { interface, id };
+                            (interface, sender, kind, message)
+                        }
+                    };
+                    assert_eq!(interface, NATIVE);
+                    let first_step = native_queue.front().map(|(step, _, _, _)| *step);
+                    let Some((_, sender, _, _)) = native_queue
+                        .iter()
+                        .position(|(step, sender, k, c)| {
+                            Some(*step) == first_step
+                                && models[*sender].public_key == public_key
+                                && *k == kind
+                                && *c == content
+                        })
+                        .and_then(|position| native_queue.remove(position))
+                    else {
+                        panic!()
+                    };
+                    // Answer with the content of the request.
+                    if let DeliveryKind::Request { id, .. } = kind
+                        && models[sender].alive
+                    {
+                        models[sender].queue.push_back((
+                            step,
+                            NATIVE_SENDER,
+                            DeliveryKind::Response { id },
+                            content.clone(),
+                        ));
+                        executor.respond_native(&NATIVE, &public_key, id, content);
                     }
                 }
+                assert!(native_queue.is_empty());
             }
 
             for response in responses {
@@ -552,7 +655,8 @@ mod tests {
                     let first_step = queue.front().map(|(step, _, _, _)| *step);
                     let Some(position) = queue.iter().position(|(step, sender, kind, content)| {
                         Some(*step) == first_step
-                            && public_keys[*sender] == *message.sender_public_key
+                            && public_keys.get(*sender).unwrap_or(&[0xff; 32])
+                                == message.sender_public_key
                             && *kind == message.kind
                             && *content == message.message
                     }) else {
@@ -561,15 +665,18 @@ mod tests {
                     let Some((_, sender, _, _)) = queue.remove(position) else {
                         unreachable!()
                     };
+                    if sender == NATIVE_SENDER {
+                        num_native_responses += 1;
+                    }
                     num_received[match message.kind {
-                        DeliveryKind::Notification => 0,
+                        DeliveryKind::Notification { .. } => 0,
                         DeliveryKind::Request { .. } => 1,
                         DeliveryKind::Response { .. } => 2,
                         DeliveryKind::UserConnected => 3,
                         DeliveryKind::UserTerminated => 4,
                         DeliveryKind::HandlerTerminated { .. } => 5,
                     }] += 1;
-                    if let DeliveryKind::Request { id } = message.kind {
+                    if let DeliveryKind::Request { id, .. } = message.kind {
                         models[index].unanswered.push((sender, id));
                     }
                 } else if message_tunneling::ProgramNotRegistered::decode(&response.message).is_ok()
@@ -607,6 +714,7 @@ mod tests {
             }
         }
 
+        assert!(num_native_responses >= 100);
         assert!(
             num_received.iter().all(|num| *num >= 100),
             "{num_received:?}"
