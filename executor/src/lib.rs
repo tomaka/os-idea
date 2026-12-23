@@ -17,8 +17,18 @@ pub mod low_level_vm;
 mod test_alloc_mmap;
 mod tests;
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::{alloc::Allocator, fmt, num::NonZero};
+use alloc::{
+    boxed::Box,
+    collections::VecDeque,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::{
+    alloc::Allocator,
+    fmt,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 /// Queue of Wasm instances that are ready to execute.
 pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
@@ -126,7 +136,8 @@ enum ReadyStatus {
     NotStarted,
     /// The instance is suspended in a call to an imported function of type
     /// [`ModuleImport::Request`], [`ModuleImport::Notification`], or [`ModuleImport::Respond`],
-    /// and the message has been delivered or handed to the host. The call must return.
+    /// and the message has been delivered, discarded, or handed to the host. The call must
+    /// return.
     MessageDelivered,
     /// The instance is suspended in a call to an imported function of type
     /// [`ModuleImport::WaitForMessage`], and a message is ready to be delivered to it, either
@@ -145,14 +156,28 @@ enum ReadyStatus {
 /// Messages waiting to be delivered to an instance, alongside with the instance itself if it is
 /// waiting for one of these messages.
 struct Mailbox<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
+    /// Public key of the instance owning the mailbox.
+    public_key: [u8; 32],
     /// Messages waiting to be delivered, in order.
+    ///
+    /// The number of requests and notifications is limited by
+    /// [`Mailbox::max_incoming_messages`], and the number of responses and failures is limited
+    /// by [`Instance::max_unanswered_requests`]. Messages of kind
+    /// [`DeliveryKind::UserConnected`] and [`DeliveryKind::UserTerminated`] can't be discarded,
+    /// and their number is only limited by the number of instances that the host creates.
     queue: crossbeam_queue::SegQueue<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+    /// Number of requests and notifications in [`Mailbox::queue`] and
+    /// [`Instance::oversized_delivery`]. Only increased while [`Mailbox::owner`] is locked.
+    num_incoming_messages: AtomicUsize,
+    /// Maximum value of [`Mailbox::num_incoming_messages`].
+    max_incoming_messages: usize,
     /// State of the instance owning the mailbox.
     ///
     /// In order to avoid missing a wake-up, the instance checks whether [`Mailbox::queue`] is
-    /// empty while holding the lock before parking itself, and senders push to
-    /// [`Mailbox::queue`] before locking. Similarly, the instance being destroyed switches to
-    /// [`MailboxOwner::Destroyed`] while holding the lock before emptying [`Mailbox::queue`].
+    /// empty while holding the lock before parking itself, and senders hold the lock while
+    /// pushing to [`Mailbox::queue`], unless they know that the instance isn't parked.
+    /// Nothing is ever pushed to [`Mailbox::queue`] after the switch to
+    /// [`MailboxOwner::Destroyed`].
     owner: spin::Mutex<MailboxOwner<TCodeAlloc, TStackAlloc, TMemAlloc>>,
 }
 
@@ -164,8 +189,8 @@ enum MailboxOwner<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allo
     /// [`ModuleImport::WaitForMessage`] and [`Mailbox::queue`] was empty at the time of the
     /// call. Its status is always [`ReadyStatus::WaitingForMessage`].
     Parked(ReadyInstance<TCodeAlloc, TStackAlloc, TMemAlloc>),
-    /// The instance owning the mailbox has been destroyed. Messages pushed to
-    /// [`Mailbox::queue`] must be discarded.
+    /// The instance owning the mailbox has been destroyed. Messages sent to it must be
+    /// discarded, and requests must fail. This state is final.
     Destroyed,
 }
 
@@ -179,11 +204,10 @@ struct PendingDelivery<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc:
 
 /// See [`PendingDelivery::source`].
 enum DeliverySource<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
-    /// The message has been sent by an instance.
+    /// The message is a request or a notification that has been sent by an instance.
     Instance {
         /// Instance that has sent the message. Suspended in a call to an imported function of
-        /// type [`ModuleImport::Request`], [`ModuleImport::Notification`], or
-        /// [`ModuleImport::Respond`].
+        /// type [`ModuleImport::Request`] or [`ModuleImport::Notification`].
         instance: Instance<TCodeAlloc, TStackAlloc, TMemAlloc>,
         /// Offset in the linear memory of `instance` of the buffer containing the message.
         buffer_ptr: u32,
@@ -192,12 +216,15 @@ enum DeliverySource<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
         /// memory of `instance`, as the linear memory can only grow.
         buffer_len: u32,
     },
-    /// The message has been passed to [`Executor::respond_native`], or has been generated by
-    /// the executor itself.
+    /// The message has been passed to [`Executor::respond_native`], or is a copy of a message
+    /// sent with [`ModuleImport::Respond`], or has been generated by the executor itself.
     Host {
         /// Public key reported as the sender of the message. For messages passed to
         /// [`Executor::respond_native`], this is the public key of the handler of the interface
-        /// implemented natively the message has been sent on. For
+        /// implemented natively the message has been sent on. For messages sent with
+        /// [`ModuleImport::Respond`], this is the public key of the instance that has answered.
+        /// For [`DeliveryKind::HandlerTerminated`] and [`DeliveryKind::HandlerOverloaded`], this
+        /// is the public key of the instance that the request was sent to. For
         /// [`DeliveryKind::UserConnected`] and [`DeliveryKind::UserTerminated`], this is the
         /// public key of the user.
         sender_public_key: [u8; 32],
@@ -219,6 +246,19 @@ enum DeliveryKind {
     /// Message sent with [`ModuleImport::Respond`].
     Response {
         /// Identifier of the request being answered.
+        id: u32,
+    },
+    /// Generated by the executor when the instance that a request has been sent to has been
+    /// destroyed, either before or after the request was sent, without answering it. The message
+    /// is empty.
+    HandlerTerminated {
+        /// Identifier of the request that has failed.
+        id: u32,
+    },
+    /// Generated by the executor when a request has been discarded because too many messages
+    /// were already waiting to be delivered to its recipient. The message is empty.
+    HandlerOverloaded {
+        /// Identifier of the request that has failed.
         id: u32,
     },
     /// Generated by the executor when an instance that uses an interface handled by the
@@ -257,9 +297,21 @@ struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Alloca
     /// the ones in [`Instance::mailbox`], in order to preserve the ordering.
     oversized_delivery: Option<Box<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
     /// Requests delivered to this instance and not answered yet, indexed by public key of the
-    /// sender and request identifier. The value is the number of such requests, as a sender
-    /// can use the same identifier multiple times.
-    pending_responses: hashbrown::HashMap<([u8; 32], u32), NonZero<u64>, fnv::FnvBuildHasher>,
+    /// sender and request identifier. The value contains the mailbox of the sender of each of
+    /// these requests, in order of delivery, as a sender can use the same identifier multiple
+    /// times. Never contains any empty list.
+    pending_responses: hashbrown::HashMap<
+        ([u8; 32], u32),
+        VecDeque<Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+        fnv::FnvBuildHasher,
+    >,
+    /// Number of requests sent by this instance, including on interfaces implemented natively,
+    /// whose response or failure hasn't been delivered to this instance yet. In other words,
+    /// the amount of space that is reserved for responses in [`Instance::mailbox`].
+    num_unanswered_requests: usize,
+    /// Maximum value of [`Instance::num_unanswered_requests`]. The instance is destroyed if it
+    /// tries to exceed it.
+    max_unanswered_requests: usize,
 }
 
 impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
@@ -349,6 +401,14 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         prefix.push(0x02);
                         push_cbor_head(&mut prefix, 0, id);
                     }
+                    DeliveryKind::HandlerTerminated { id } => {
+                        prefix.push(0x05);
+                        push_cbor_head(&mut prefix, 0, id);
+                    }
+                    DeliveryKind::HandlerOverloaded { id } => {
+                        prefix.push(0x06);
+                        push_cbor_head(&mut prefix, 0, id);
+                    }
                     DeliveryKind::UserConnected => {
                         prefix.push(0x03);
                         prefix.push(0xf6);
@@ -384,12 +444,37 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         destination.split_at_mut(prefix.len());
                     destination_prefix.copy_from_slice(&prefix);
                     destination_message.copy_from_slice(message);
+                    // Free the space that the message was using in the mailbox.
+                    match delivery.kind {
+                        DeliveryKind::Request { .. } | DeliveryKind::Notification => {
+                            instance
+                                .mailbox
+                                .num_incoming_messages
+                                .fetch_sub(1, Ordering::Relaxed);
+                        }
+                        DeliveryKind::Response { .. }
+                        | DeliveryKind::HandlerTerminated { .. }
+                        | DeliveryKind::HandlerOverloaded { .. } => {
+                            // Saturates if the host has answered the same request multiple
+                            // times.
+                            instance.num_unanswered_requests =
+                                instance.num_unanswered_requests.saturating_sub(1);
+                        }
+                        DeliveryKind::UserConnected | DeliveryKind::UserTerminated => {}
+                    }
                     if let DeliveryKind::Request { id } = delivery.kind {
+                        // The host never sends requests.
+                        let DeliverySource::Instance {
+                            instance: sender, ..
+                        } = &delivery.source
+                        else {
+                            unreachable!()
+                        };
                         instance
                             .pending_responses
                             .entry((*sender_public_key, id))
-                            .and_modify(|count| *count = count.saturating_add(1))
-                            .or_insert(NonZero::<u64>::MIN);
+                            .or_default()
+                            .push_back(Arc::downgrade(&sender.mailbox));
                     }
                     if let DeliverySource::Instance {
                         instance: sender, ..
@@ -446,6 +531,17 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         self.destroy(instance);
                         return RunOutcome::Ran;
                     };
+
+                    // Reserve space in the mailbox for the response.
+                    if let ModuleImport::Request { .. } = import {
+                        if instance.num_unanswered_requests >= instance.max_unanswered_requests {
+                            // TODO: report the error somehow
+                            self.destroy(instance);
+                            return RunOutcome::Ran;
+                        }
+                        instance.num_unanswered_requests += 1;
+                    }
+
                     match import {
                         ModuleImport::Request { interface }
                             if self.native_interfaces.contains_key(&interface) =>
@@ -530,40 +626,43 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
 
                             // Only requests that have been delivered and not answered yet can be
                             // answered.
-                            let Some(count) = instance.pending_responses.get_mut(&(requester, id))
+                            let hashbrown::hash_map::Entry::Occupied(mut entry) =
+                                instance.pending_responses.entry((requester, id))
                             else {
                                 // TODO: report the error somehow
                                 self.destroy(instance);
                                 return RunOutcome::Ran;
                             };
-                            match NonZero::new(count.get() - 1) {
-                                Some(new_count) => *count = new_count,
-                                None => {
-                                    instance.pending_responses.remove(&(requester, id));
-                                }
+                            let mailbox = entry
+                                .get_mut()
+                                .pop_front()
+                                .unwrap_or_else(|| unreachable!());
+                            if entry.get().is_empty() {
+                                entry.remove();
                             }
 
-                            let mailbox = self.mailboxes.lock().get(&requester).map(Arc::clone);
-                            match mailbox {
-                                Some(mailbox) => self.deliver(
+                            // The response is copied, so that the instance doesn't have to wait for
+                            // the requester to receive it. Otherwise, the two instances would
+                            // wait for each other if the requester is itself waiting for this
+                            // instance to receive another message. Space for the response has
+                            // been reserved in the mailbox of the requester.
+                            // If the requester has been destroyed, the response is discarded.
+                            if let Some(mailbox) = mailbox.upgrade() {
+                                self.deliver(
                                     &mailbox,
                                     PendingDelivery {
-                                        source: DeliverySource::Instance {
-                                            instance,
-                                            buffer_ptr,
-                                            buffer_len,
+                                        source: DeliverySource::Host {
+                                            sender_public_key: instance.public_key,
+                                            message: buffer.to_vec(),
                                         },
                                         kind: DeliveryKind::Response { id },
                                     },
-                                ),
-                                // The requester is either an instance that has been destroyed,
-                                // or the host, which never sends requests at the moment.
-                                // Discard the response.
-                                None => self.ready.push(ReadyInstance {
-                                    instance,
-                                    status: ReadyStatus::MessageDelivered,
-                                }),
+                                );
                             }
+                            self.ready.push(ReadyInstance {
+                                instance,
+                                status: ReadyStatus::MessageDelivered,
+                            });
                         }
                         ModuleImport::WaitForMessage => {
                             let mailbox = Arc::clone(&instance.mailbox);
@@ -601,7 +700,8 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// public key passed to [`ExecutorBuilder::register_native_interface`] for this interface.
     ///
     /// Does nothing if no instance with this public key exists. The executor doesn't check
-    /// whether such a request has been sent and not answered yet.
+    /// whether such a request has been sent and not answered yet. Answering the same request
+    /// multiple times makes the instance use more memory than its limits allow.
     ///
     /// # Panic
     ///
@@ -634,44 +734,91 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// Pushes a message to the queue of the given mailbox, and marks the instance owning this
     /// mailbox as ready if it is waiting for a message.
     ///
-    /// If the instance owning this mailbox has been destroyed, the message is discarded and,
-    /// if it has been sent by an instance, the sender continues its execution.
+    /// If the instance owning this mailbox has been destroyed, or if the message is a request or
+    /// a notification and the mailbox is full, [`Executor::fail_delivery`] is called instead.
     fn deliver(
         &self,
         mailbox: &Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>,
         delivery: PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>,
     ) {
-        // The message must be pushed before locking. See `Mailbox::owner`.
-        mailbox.queue.push(delivery);
         let mut owner = mailbox.owner.lock();
-        match core::mem::replace(&mut *owner, MailboxOwner::Running) {
-            MailboxOwner::Running => {}
-            MailboxOwner::Parked(parked) => self.ready.push(parked),
-            MailboxOwner::Destroyed => {
-                *owner = MailboxOwner::Destroyed;
-                // The instance that has been destroyed might have emptied the queue before the
-                // message has been pushed.
-                while let Some(delivery) = mailbox.queue.pop() {
-                    if let DeliverySource::Instance {
-                        instance: sender, ..
-                    } = delivery.source
-                    {
-                        self.ready.push(ReadyInstance {
-                            instance: sender,
-                            status: ReadyStatus::MessageDelivered,
-                        });
-                    }
-                }
-            }
+
+        if let MailboxOwner::Destroyed = *owner {
+            drop(owner);
+            self.fail_delivery(&mailbox.public_key, delivery, |id| {
+                DeliveryKind::HandlerTerminated { id }
+            });
+            return;
         }
+
+        // All the other kinds of messages either have space reserved for them or can't be
+        // discarded.
+        if let DeliveryKind::Request { .. } | DeliveryKind::Notification = delivery.kind {
+            // The value can only be decreased by other threads, as `owner` is locked.
+            if mailbox.num_incoming_messages.load(Ordering::Relaxed)
+                >= mailbox.max_incoming_messages
+            {
+                drop(owner);
+                self.fail_delivery(&mailbox.public_key, delivery, |id| {
+                    DeliveryKind::HandlerOverloaded { id }
+                });
+                return;
+            }
+            mailbox
+                .num_incoming_messages
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        mailbox.queue.push(delivery);
+        if let MailboxOwner::Parked(parked) = core::mem::replace(&mut *owner, MailboxOwner::Running)
+        {
+            self.ready.push(parked);
+        }
+    }
+
+    /// Discards a message that can't be delivered to the instance whose public key is
+    /// `recipient`.
+    ///
+    /// If the message has been sent by an instance, this instance continues its execution. If it
+    /// is a request, a message whose kind is the return value of `failure_kind`, to which the
+    /// identifier of the request is passed, is additionally delivered to its sender.
+    fn fail_delivery(
+        &self,
+        recipient: &[u8; 32],
+        delivery: PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>,
+        failure_kind: impl FnOnce(u32) -> DeliveryKind,
+    ) {
+        let DeliverySource::Instance {
+            instance: sender, ..
+        } = delivery.source
+        else {
+            return;
+        };
+
+        if let DeliveryKind::Request { id } = delivery.kind {
+            // The sender is suspended in the call that sends the request, and thus isn't parked.
+            // Space has been reserved in its mailbox when it has sent the request.
+            sender.mailbox.queue.push(PendingDelivery {
+                source: DeliverySource::Host {
+                    sender_public_key: *recipient,
+                    message: Vec::new(),
+                },
+                kind: failure_kind(id),
+            });
+        }
+
+        self.ready.push(ReadyInstance {
+            instance: sender,
+            status: ReadyStatus::MessageDelivered,
+        });
     }
 
     /// Destroys the given instance.
     ///
     /// The messages waiting to be delivered to it are discarded, and the instances that have
-    /// sent them continue their execution. The handlers of the interfaces it uses are notified
+    /// sent them continue their execution. All the requests sent to it and that it hasn't
+    /// answered fail with [`DeliveryKind::HandlerTerminated`]. The handlers of the interfaces it uses are notified
     /// with [`DeliveryKind::UserTerminated`] or [`RunOutcome::NativeUserTerminated`].
-    // TODO: the requests delivered to the instance and not answered yet are never answered
     fn destroy(&self, instance: Instance<TCodeAlloc, TStackAlloc, TMemAlloc>) {
         let Instance {
             vm,
@@ -680,30 +827,38 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             interface_handlers,
             mailbox,
             oversized_delivery,
+            pending_responses,
             ..
         } = instance;
 
         // The memory of the instance is no longer needed.
         drop(vm);
 
-        // See `Mailbox::owner`.
+        // Nothing can be pushed to the queue anymore after this. See `Mailbox::owner`.
+        *mailbox.owner.lock() = MailboxOwner::Destroyed;
+        for delivery in oversized_delivery
+            .map(|delivery| *delivery)
+            .into_iter()
+            .chain(core::iter::from_fn(|| mailbox.queue.pop()))
         {
-            let mut owner = mailbox.owner.lock();
-            *owner = MailboxOwner::Destroyed;
-            for delivery in oversized_delivery
-                .map(|delivery| *delivery)
-                .into_iter()
-                .chain(core::iter::from_fn(|| mailbox.queue.pop()))
-            {
-                if let DeliverySource::Instance {
-                    instance: sender, ..
-                } = delivery.source
-                {
-                    self.ready.push(ReadyInstance {
-                        instance: sender,
-                        status: ReadyStatus::MessageDelivered,
-                    });
-                }
+            self.fail_delivery(&public_key, delivery, |id| {
+                DeliveryKind::HandlerTerminated { id }
+            });
+        }
+
+        for ((_, id), requesters) in pending_responses {
+            // Requesters that have been destroyed are skipped.
+            for requester in requesters.iter().filter_map(Weak::upgrade) {
+                self.deliver(
+                    &requester,
+                    PendingDelivery {
+                        source: DeliverySource::Host {
+                            sender_public_key: public_key,
+                            message: Vec::new(),
+                        },
+                        kind: DeliveryKind::HandlerTerminated { id },
+                    },
+                );
             }
         }
 
@@ -833,8 +988,9 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     /// message is received, it is written to this buffer as a CBOR sequence of the public key
     /// of the sender as a `bstr`, then the kind of message as a `uint` (`0` for a
     /// notification, `1` for a request, `2` for a response, `3` for a new user, `4` for a
-    /// terminated user), then the identifier of the request as a `uint` (with the same bits as
-    /// the `i32` passed by the requester), or `nil` for other kinds of messages, then the
+    /// terminated user, `5` for a request whose handler has terminated, `6` for a request whose
+    /// handler is overloaded), then the identifier of the request as a `uint` (with the same
+    /// bits as the `i32` passed by the requester), or `nil` for kinds `0`, `3` and `4`, then the
     /// message itself as a `bstr`. The function returns the length in bytes of this CBOR
     /// sequence, interpreted as a `u32`. If this length is greater than the size of the buffer,
     /// nothing is written, and the same message will be returned at the next call.
@@ -847,6 +1003,15 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     /// of the sender is the public key of that instance, and the message is the 32 bytes
     /// identifier of the interface. If an instance uses multiple interfaces handled by the same
     /// handler, one message is delivered for each interface.
+    ///
+    /// Messages of kind `5` and `6` are generated by the executor, and are delivered in place of
+    /// the response to a request. Each request leads to exactly one message of kind `2`, `5`, or
+    /// `6`, unless its handler never answers it. The public key of the sender is the public key
+    /// of the handler, and the message is empty. Kind `5` means that the handler has terminated
+    /// without answering the request, in which case all future requests to this handler will
+    /// fail as well. Kind `6` means that too many messages were waiting to be delivered to the
+    /// handler (see [`InstanceBuilder::set_max_incoming_messages`]), in which case the handler
+    /// never receives the request. Notifications are silently discarded in both situations.
     pub fn build(self) -> Result<Module<TCodeAlloc>, ModuleBuilderError> {
         let inner = self.inner.build().map_err(ModuleBuilderError::Vm)?;
 
@@ -1044,6 +1209,10 @@ pub struct InstanceBuilder<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAl
     stack: Box<[u64], TStackAlloc>,
     /// Allocator of the linear memory of the instance.
     memory_allocator: TMemAlloc,
+    /// See [`InstanceBuilder::set_max_incoming_messages`].
+    max_incoming_messages: usize,
+    /// See [`InstanceBuilder::set_max_unanswered_requests`].
+    max_unanswered_requests: usize,
 }
 
 impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
@@ -1070,7 +1239,33 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             interface_handlers: Vec::new(),
             stack,
             memory_allocator,
+            max_incoming_messages: 128,
+            max_unanswered_requests: 1024,
         }
+    }
+
+    /// Sets the maximum number of requests and notifications that can be waiting to be delivered
+    /// to the instance. Past this limit, requests sent to the instance fail, and notifications
+    /// are silently discarded. The default value is 128.
+    ///
+    /// The responses to the requests sent by the instance don't count towards this limit. See
+    /// [`InstanceBuilder::set_max_unanswered_requests`].
+    #[inline]
+    pub fn set_max_incoming_messages(&mut self, max_incoming_messages: usize) {
+        self.max_incoming_messages = max_incoming_messages;
+    }
+
+    /// Sets the maximum number of requests sent by the instance and whose response hasn't been
+    /// received by the instance yet. The instance is destroyed if it sends a request past this
+    /// limit. The default value is 1024.
+    ///
+    /// Space for the response is reserved when a request is sent. As such, the total number of
+    /// messages waiting to be delivered to the instance never exceeds the sum of this limit and
+    /// of [`InstanceBuilder::set_max_incoming_messages`], excluding the ones indicating that a
+    /// user has connected or terminated.
+    #[inline]
+    pub fn set_max_unanswered_requests(&mut self, max_unanswered_requests: usize) {
+        self.max_unanswered_requests = max_unanswered_requests;
     }
 
     /// Registers the program whose public key is `handler_public_key` as the handler of the
@@ -1156,7 +1351,10 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             .map_err(InstanceBuilderError::Vm)?;
 
         let mailbox = Arc::new(Mailbox {
+            public_key: self.public_key,
             queue: crossbeam_queue::SegQueue::new(),
+            num_incoming_messages: AtomicUsize::new(0),
+            max_incoming_messages: self.max_incoming_messages,
             owner: spin::Mutex::new(MailboxOwner::Running),
         });
         mailboxes.insert(self.public_key, Arc::clone(&mailbox));
@@ -1194,6 +1392,8 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 mailbox,
                 oversized_delivery: None,
                 pending_responses: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
+                num_unanswered_requests: 0,
+                max_unanswered_requests: self.max_unanswered_requests,
             },
             status: ReadyStatus::NotStarted,
         });
