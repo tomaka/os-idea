@@ -67,6 +67,8 @@ Format of messages in CBOR.
 
 Requests include an opaque 64bits number that serves as identifier and is passed back in the response. In principle this could be an opaque piece of data, but it is good to guarantee that the recipient doesn't have to dynamically allocate memory to store these numbers.
 
+If the recipient of a request has crashed or crashes before answering, an error is sent back in place of the response. Once a program has crashed, all future requests sent to it lead to an error, as requests are never redirected to a different program.
+
 Communication is intentionally unidirectional. The recipient can never request things from the sender. Things like callbacks are implemented by having the sender send requests and the recipient answers these requests only when necessary.
 For example in order to read from a socket, you send "read" requests and the TCP code answers requests one after the other every time some data arrives on the socket.
 
