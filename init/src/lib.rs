@@ -3,6 +3,7 @@ extern crate alloc;
 mod alloc_mmap;
 mod gpu;
 mod kernel_modules;
+mod message_tunneling;
 mod network;
 pub mod udp;
 
@@ -213,6 +214,12 @@ pub fn run(config: Config) -> ! {
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
             .unwrap_or_else(|_| unreachable!());
+        executor_builder
+            .register_native_interface(
+                message_tunneling::bindings::message_tunneling::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
         // TODO: the `test` interface is temporary, and should eventually be removed
         executor_builder
             .register_native_interface(
@@ -288,6 +295,7 @@ pub fn run(config: Config) -> ! {
     let mut next_timer_key = 0u64;
 
     let mut udp = udp::Udp::new();
+    let mut message_tunneling = message_tunneling::MessageTunneling::new();
 
     // Event loop. Runs the instances that are ready, answers the requests sent on the
     // interfaces implemented natively, and sleeps when nothing is ready.
@@ -474,6 +482,51 @@ pub fn run(config: Config) -> ! {
                 sender,
                 id,
                 message,
+            } if interface == message_tunneling::bindings::message_tunneling::HASH => {
+                match message_tunneling.request(&executor, sender, id, &message) {
+                    Ok(responses) => {
+                        for response in responses {
+                            executor.respond_native(
+                                &message_tunneling::bindings::message_tunneling::HASH,
+                                &response.requester,
+                                response.id,
+                                response.message,
+                            );
+                        }
+                    }
+                    // TODO: kill the sender?
+                    Err(message_tunneling::InvalidMessage) => {
+                        println!("Invalid message-tunneling request");
+                    }
+                }
+            }
+            // The `message-tunneling` interface doesn't have any notification.
+            // TODO: kill the sender?
+            executor::RunOutcome::NativeNotification { interface, .. }
+                if interface == message_tunneling::bindings::message_tunneling::HASH =>
+            {
+                println!("Invalid notification on the message-tunneling interface");
+            }
+            executor::RunOutcome::NativeUserTerminated { interface, user }
+                if interface == message_tunneling::bindings::message_tunneling::HASH =>
+            {
+                message_tunneling.user_terminated(&executor, &user);
+            }
+            executor::RunOutcome::ExternalMessageReady { program } => {
+                for response in message_tunneling.on_message_ready(&executor, &program) {
+                    executor.respond_native(
+                        &message_tunneling::bindings::message_tunneling::HASH,
+                        &response.requester,
+                        response.id,
+                        response.message,
+                    );
+                }
+            }
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
             } if interface == timer_interface::timer::HASH => {
                 if let Ok(timer_interface::timer::WakeUpInRequest {
                     tag: (),
@@ -654,7 +707,8 @@ pub fn run(config: Config) -> ! {
             }
             // None of the `test`, `timer`, `realtime-clock`, and `random` interfaces needs to
             // track its users. The timers of a terminated user are left in place, as the
-            // executor discards responses sent to instances that no longer exist.
+            // executor discards responses sent to instances that no longer exist. The
+            // `message-tunneling` interface doesn't need to know when a user connects.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.

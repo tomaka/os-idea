@@ -1,0 +1,104 @@
+; Makes it possible for programs that don't run on the local machine, called external programs,
+; to exchange messages with the local programs.
+;
+; The user of this interface registers external programs. From the point of view of the local
+; programs, an external program is then similar to any other program: it can be the handler of the
+; interfaces that they use, and it can use the interfaces that they handle.
+;
+; The user of this interface is responsible for transporting messages between the external
+; programs and the local machine: it queries the messages that local programs have sent to an
+; external program, and sends messages on behalf of an external program.
+;
+; Messages are carried in the format that programs receive messages in: a CBOR sequence of the
+; public key of the sender, the kind of message, the identifier of the request, and the message
+; itself. See the `program-mailbox` crate.
+;
+; An external program belongs to the program that has registered it. All the external programs of
+; a user terminate when this user terminates.
+;
+; Every message and every response starts with a tag that identifies its type. Tags are unique
+; across the whole interface.
+
+message =
+    [ new-program-request, new-program-response ] /
+    [ program-terminated-request, program-terminated-response ] /
+    [ next-message-request, next-message-response ] /
+    [ send-message-request, send-message-response ]
+
+; Notifies of the existence of a new external program.
+new-program-request = [
+    tag: 0,
+    ; Public key of the external program.
+    program: bytes .size 32,
+    ; Interfaces that the external program uses.
+    interfaces: interfaces,
+]
+
+new-program-response = [
+    tag: 1,
+    ; `true` if the external program is now registered. `false` if a program with the same public
+    ; key already exists, if one of the handlers doesn't exist, or if one of the interfaces is
+    ; implemented by the local system itself rather than by a program.
+    success: bool,
+]
+
+; Notifies that an external program previously registered by the sender has terminated. Requests
+; that it hasn't answered fail, and the programs handling the interfaces that it uses are notified.
+; Does nothing if the sender hasn't registered this program.
+program-terminated-request = [
+    tag: 2,
+    program: bytes .size 32,
+]
+
+program-terminated-response = [
+    tag: 3,
+]
+
+; Waits for the next message delivered to the given external program. If multiple requests are
+; waiting for a message for the same external program, the oldest one is answered first.
+next-message-request = [
+    tag: 4,
+    program: bytes .size 32,
+]
+
+next-message-response = next-message / program-not-registered
+
+next-message = [
+    tag: 5,
+    message: bytes,
+]
+
+; The sender hasn't registered this external program, or the program has terminated while the
+; request was pending.
+program-not-registered = [
+    tag: 6,
+]
+
+; Delivers a message sent by an external program to another program.
+send-message-request = [
+    tag: 7,
+    ; Program to deliver the message to.
+    recipient: bytes .size 32,
+    ; The sender indicated in the message must be an external program registered by the sender of
+    ; this request.
+    message: bytes,
+]
+
+send-message-response = [
+    tag: 8,
+    ; `true` if the message has been accepted, which doesn't mean that the recipient has received
+    ; it. `false` if the external program isn't allowed to send this message:
+    ;
+    ; - Notifications and requests can only be sent to the programs that handle the interfaces that
+    ;   the external program uses.
+    ; - Responses, and failures due to the handler having terminated, must correspond to a request
+    ;   previously returned by `next-message-request` and not answered yet.
+    ; - The other kinds of messages can't be sent. They are automatically delivered as a consequence
+    ;   of `new-program-request` and `program-terminated-request`.
+    success: bool,
+]
+
+interfaces = {
+    ; For each interface hash, the public key of the program that handles it
+    * bytes .size 32 => bytes .size 32
+}
