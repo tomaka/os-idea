@@ -473,6 +473,8 @@ fn interface_users_random() {
 /// instance does: users send a message or trap, while the handler answers a request or traps.
 /// Every message received by an instance is reported to the host. Checks that each request leads
 /// to exactly one response, or to exactly one failure if the handler has terminated.
+/// This includes situations where the handler answers a user that is itself suspended sending
+/// another message to the handler.
 #[test]
 fn terminated_handler_random() {
     // Both modules ask the host what to do by sending a request on interface 1, and report all
@@ -724,10 +726,7 @@ fn terminated_handler_random() {
                             if *key == [0x80; 32] {
                                 !received.is_empty() || (handler_can_trap && next_id < 60)
                             } else {
-                                // A user that is suspended sending a message to the handler while
-                                // the handler is suspended answering it would lead to a deadlock.
-                                // TODO: remove this once the executor doesn't have this problem
-                                next_id < 60 && !requests.keys().any(|(user, _)| user == key)
+                                next_id < 60
                             }
                         })
                         .collect::<Vec<_>>();
