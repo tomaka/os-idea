@@ -15,5 +15,6 @@ hashbrown = { version = "0.17.1", default-features = false }
 imbl = { version = "7.0.2", default-features = false }
 interface-bindings = { path = "../interface-bindings" }
 #io-uring = { version = "0.7.16" }      # TODO:
+program-mailbox = { path = "../program-mailbox" }
 syscalls = { version = "0.8.1", default-features = false }
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets"] }

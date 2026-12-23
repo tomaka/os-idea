@@ -40,8 +40,8 @@ static FOREIGN_MESSAGES: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
 unsafe extern "C" {
     /// Waits for a message, writes it to the `len` bytes starting at `ptr`, and returns its
     /// length. If the message is larger than `len`, nothing is written, and the same message is
-    /// returned by the next call. See the documentation of the executor for the format of
-    /// messages.
+    /// returned by the next call. See the documentation of the `program-mailbox` crate for the
+    /// format of messages.
     fn wait_for_message(ptr: *mut u8, len: usize) -> usize;
 }
 
@@ -733,56 +733,17 @@ fn next_response() -> (u32, Vec<u8>) {
             }
         };
 
-        // A message is a sequence of four CBOR items: the public key of the sender as a byte
-        // string, the kind of message, the identifier of the request, and the message itself
-        // as a byte string. The kind of message of a response is 2, and the one of a request
-        // that has failed is 5.
-        let Some(((0, kind), after_kind)) = cbor_head(&message)
-            .filter(|(head, _)| *head == (2, 32))
-            .and_then(|(_, after_head)| after_head.get(32..))
-            .and_then(cbor_head)
-        else {
+        let Ok(delivery) = program_mailbox::decode(&message) else {
             panic!()
         };
-        assert_ne!(kind, 5);
-        if kind != 2 {
-            continue;
-        }
-        let Some((id, response)) = cbor_head(after_kind).and_then(|(id_head, after_id)| {
-            let ((2, response_len), response) = cbor_head(after_id)? else {
-                return None;
-            };
-            let (0, id) = id_head else { return None };
-            if u64::try_from(response.len()).ok() != Some(response_len) {
-                return None;
+        match delivery.kind {
+            program_mailbox::DeliveryKind::Response { id } => {
+                return (id, delivery.message.to_vec());
             }
-            Some((u32::try_from(id).ok()?, response))
-        }) else {
-            panic!()
-        };
-        return (id, response.to_vec());
+            program_mailbox::DeliveryKind::HandlerTerminated { .. } => panic!(),
+            _ => {}
+        }
     }
-}
-
-/// Decodes the head of the CBOR item found at the start of `data`. Returns the major type of
-/// the item and the argument of its head, followed with what follows the head in `data`.
-///
-/// Returns `None` if `data` doesn't start with the head of an item of definite length.
-fn cbor_head(data: &[u8]) -> Option<((u8, u64), &[u8])> {
-    let (initial, after_initial) = data.split_first()?;
-    let argument_len = match initial & 0x1f {
-        argument @ 0..=23 => return Some(((initial >> 5, u64::from(argument)), after_initial)),
-        24 => 1,
-        25 => 2,
-        26 => 4,
-        27 => 8,
-        _ => return None,
-    };
-    let (argument, after_head) = after_initial.split_at_checked(argument_len)?;
-    let argument = argument
-        .iter()
-        .fold(0, |argument, byte| (argument << 8) | u64::from(*byte));
-    Some(((initial >> 5, argument), after_head))
 }
 
 /// Sends a UDP datagram from `local_port`, which must be bound by this program.

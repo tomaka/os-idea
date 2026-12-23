@@ -33,7 +33,7 @@ Standard interfaces:
 
 - **Artifacts provider**: Registers a function. This function can later be called with an artifact hash and returns the binary. The implementation of this interface is a "server", while users of this interface are the actual providers.
 - **Executor**: Starts and stops other programs.
-- **Message tunneling**: Can be notified of the presence of "external programs" that implement a specific interface. In order to send a message to one of these "external programs", a function is registered. Messages are encrypted by the implementer of the interface (i.e. ahead of the program doing the sending).
+- **Message tunneling**: Can be notified of the presence and termination of "external programs" that implement and use specific interfaces. In order to send a message to one of these "external programs", the implementer of the interface answers a request asking for the next message. Messages sent by an "external program" are injected with another request. Messages are encrypted by the implementer of the interface (i.e. ahead of the program doing the sending).
 - **TCP/IP**: Open TCP or UDP connections. Used by the core system, but shouldn't be used directly by programs unless when interacting with legacy software.
 - **Link**: Opens and maintains links to other programs identified by their public key.
 - **Cache**: Key-value store, where entries can disappear spontaneously.
