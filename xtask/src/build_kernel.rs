@@ -206,6 +206,11 @@ pub fn is_up_to_date(output: &Path, inputs: &[PathBuf]) -> Result<bool, io::Erro
 ///
 /// Must be called from within a tokio runtime.
 ///
+/// The image is built with BuildKit rather than with the classic builder of Docker. When Docker
+/// uses the containerd image store, the classic builder ignores the requested platform if the base
+/// image is already present locally for the platform of the host, and builds an image for the
+/// wrong platform. See <https://github.com/moby/moby/issues/47823>.
+///
 /// Each line of the output of the build is shown as the message of `bar`, or written to stderr if
 /// `bar` is hidden, which is the case when stderr isn't a terminal.
 pub async fn build_image(
@@ -241,21 +246,36 @@ pub async fn build_image(
                 platform: platform.to_string(),
                 dockerfile: "Dockerfile".to_string(),
                 rm: true,
+                version: bollard::query_parameters::BuilderVersion::BuilderBuildKit,
+                // BuildKit requires each build to have a unique session identifier.
+                session: Some(format!("{:032x}", rand::random::<u128>())),
                 ..Default::default()
             },
             None,
             Some(bollard::body_full(tar_data.into())),
         ),
         |info| async move {
-            for line in info.stream.as_deref().unwrap_or("").lines() {
-                let line = line.trim_end();
-                if line.is_empty() {
-                    continue;
+            let Some(bollard::models::BuildInfoAux::BuildKit(status)) = info.aux else {
+                return Ok(());
+            };
+            // The vertexes are the steps of the build, and are reported again when they finish.
+            let steps = status
+                .vertexes
+                .iter()
+                .filter(|vertex| vertex.started.is_some() && vertex.completed.is_none())
+                .map(|vertex| vertex.name.as_bytes());
+            let logs = status.logs.iter().map(|log| log.msg.as_slice());
+            for output in steps.chain(logs) {
+                for line in String::from_utf8_lossy(output).lines() {
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if bar.is_hidden() {
+                        eprintln!("{line}");
+                    }
+                    bar.set_message(format!("Docker image: {}", line.trim_start()));
                 }
-                if bar.is_hidden() {
-                    eprintln!("{line}");
-                }
-                bar.set_message(format!("Docker image: {}", line.trim_start()));
             }
             Ok(())
         },
