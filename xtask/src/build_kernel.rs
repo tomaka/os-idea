@@ -2,6 +2,7 @@ use crate::Target;
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::SystemTime,
 };
 
@@ -84,20 +85,19 @@ pub fn build_kernel(
         }
     }
 
+    // TODO: better image tag? don't use a tag at all?
+    bar.set_message("building Docker image");
+    build_image(
+        &bar,
+        &project_root.join("xtask").join("kernel-builder-Dockerfile"),
+        "kernel-builder:latest",
+        "amd64",
+    )?;
+
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let docker = bollard::Docker::connect_with_local_defaults()
             .expect("Failed to connect to Docker daemon");
 
-        // TODO: better image tag? don't use a tag at all?
-        bar.set_message("building Docker image");
-        build_image(
-            &bar,
-            &docker,
-            include_bytes!("../kernel-builder-Dockerfile"),
-            "kernel-builder:latest".to_string(),
-            "amd64",
-        )
-        .await?;
         bar.set_message("building kernel");
         actually_build_kernel(
             &bar,
@@ -201,92 +201,65 @@ pub fn is_up_to_date(output: &Path, inputs: &[PathBuf]) -> Result<bool, io::Erro
     Ok(output_mtime >= newest_input)
 }
 
-/// Builds a Docker image from the given Dockerfile for the given Docker platform (such as
-/// `amd64` or `arm64`), and gives it the given image tag.
+/// Builds a Docker image from the Dockerfile at the given path for the given Docker platform (such
+/// as `amd64` or `arm64`), and gives it the given image tag. The build doesn't have access to any
+/// local file.
 ///
-/// Must be called from within a tokio runtime.
-///
-/// The image is built with BuildKit rather than with the classic builder of Docker. When Docker
-/// uses the containerd image store, the classic builder ignores the requested platform if the base
-/// image is already present locally for the platform of the host, and builds an image for the
-/// wrong platform. See <https://github.com/moby/moby/issues/47823>.
+/// The image is built by running the `docker` command, which uses BuildKit, rather than through
+/// `bollard`. When Docker uses the containerd image store, its classic builder ignores the
+/// requested platform if the base image is already present locally for another platform, and builds
+/// an image for the wrong platform (see <https://github.com/moby/moby/issues/47823>). `bollard`
+/// supports BuildKit, but only by adding a gRPC and a TLS implementation to the dependencies.
 ///
 /// Each line of the output of the build is shown as the message of `bar`, or written to stderr if
 /// `bar` is hidden, which is the case when stderr isn't a terminal.
-pub async fn build_image(
+pub fn build_image(
     bar: &indicatif::ProgressBar,
-    docker: &bollard::Docker,
-    dockerfile_content: &[u8],
-    image_tag: String,
+    dockerfile: &Path,
+    image_tag: &str,
     platform: &str,
 ) -> Result<(), io::Error> {
-    let mut header = tar::Header::new_gnu();
-    header.set_size(0);
-    header.set_cksum();
+    let mut child = Command::new("docker")
+        // Use the same Docker daemon as `bollard`, which doesn't support contexts.
+        .args([
+            "--context",
+            "default",
+            "build",
+            "--load",
+            "--progress",
+            "plain",
+        ])
+        .args(["--platform", platform, "--tag", image_tag, "-"])
+        // Fail if BuildKit isn't available, rather than fall back to the classic builder.
+        .env("DOCKER_BUILDKIT", "1")
+        .stdin(fs::File::open(dockerfile)?)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| io::Error::new(err.kind(), format!("failed to run `docker`: {err}")))?;
 
-    let mut header = tar::Header::new_gnu();
-    header.set_size(dockerfile_content.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-
-    let mut tar_builder = tar::Builder::new(Vec::new());
-    tar_builder
-        .append_data(
-            &mut header,
-            "Dockerfile",
-            io::Cursor::new(dockerfile_content),
-        )
-        .unwrap();
-    let tar_data = tar_builder.into_inner()?;
-
-    match futures_util::TryStreamExt::try_for_each(
-        docker.build_image(
-            bollard::query_parameters::BuildImageOptions {
-                t: Some(image_tag),
-                platform: platform.to_string(),
-                dockerfile: "Dockerfile".to_string(),
-                rm: true,
-                version: bollard::query_parameters::BuilderVersion::BuilderBuildKit,
-                // BuildKit requires each build to have a unique session identifier.
-                session: Some(format!("{:032x}", rand::random::<u128>())),
-                ..Default::default()
-            },
-            None,
-            Some(bollard::body_full(tar_data.into())),
-        ),
-        |info| async move {
-            let Some(bollard::models::BuildInfoAux::BuildKit(status)) = info.aux else {
-                return Ok(());
-            };
-            // The vertexes are the steps of the build, and are reported again when they finish.
-            let steps = status
-                .vertexes
-                .iter()
-                .filter(|vertex| vertex.started.is_some() && vertex.completed.is_none())
-                .map(|vertex| vertex.name.as_bytes());
-            let logs = status.logs.iter().map(|log| log.msg.as_slice());
-            for output in steps.chain(logs) {
-                for line in String::from_utf8_lossy(output).lines() {
-                    let line = line.trim_end();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if bar.is_hidden() {
-                        eprintln!("{line}");
-                    }
-                    bar.set_message(format!("Docker image: {}", line.trim_start()));
-                }
-            }
-            Ok(())
-        },
-    )
-    .await
-    {
-        Ok(()) => {}
-        Err(err) => {
-            // TODO: print logs
-            panic!("{err}"); // TODO: don't panic?
+    // The progress of the build is written to stderr.
+    let Some(stderr) = child.stderr.take() else {
+        unreachable!()
+    };
+    let mut last_line = String::new();
+    for line in io::BufRead::split(io::BufReader::new(stderr), b'\n') {
+        let line = String::from_utf8_lossy(&line?).trim().to_owned();
+        if line.is_empty() {
+            continue;
         }
+        if bar.is_hidden() {
+            eprintln!("{line}");
+        }
+        bar.set_message(format!("Docker image: {line}"));
+        last_line = line;
+    }
+
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "`docker build` failed ({status}): {last_line}"
+        )));
     }
 
     Ok(())

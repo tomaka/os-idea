@@ -109,18 +109,18 @@ pub fn build_init_gpu_helper(
         mv /out/gpu.tmp /out/gpu
     "#;
 
+    bar.set_message("building Docker image");
+    build_kernel::build_image(
+        &bar,
+        &project_root
+            .join("xtask")
+            .join("init-gpu-helper-Dockerfile"),
+        &image_tag,
+        docker_platform,
+    )?;
+
     tokio::runtime::Runtime::new()?.block_on(async {
         let docker = bollard::Docker::connect_with_local_defaults().map_err(io::Error::other)?;
-
-        bar.set_message("building Docker image");
-        build_kernel::build_image(
-            &bar,
-            &docker,
-            include_bytes!("../init-gpu-helper-Dockerfile"),
-            image_tag.clone(),
-            docker_platform,
-        )
-        .await?;
 
         bar.set_message("building");
         let options = bollard::query_parameters::CreateContainerOptionsBuilder::default()
