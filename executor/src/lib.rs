@@ -1226,7 +1226,8 @@ pub enum RunOutcome {
     },
     /// An instance or external program that uses an interface implemented natively has been
     /// created. If [`Executor::run`] isn't called by multiple threads at the same
-    /// time, this is reported before any request or notification that this instance sends on this interface.
+    /// time, this is reported before any request or notification that this instance sends on
+    /// this interface.
     NativeUserConnected {
         /// Interface used by the instance.
         interface: [u8; 32],
@@ -1235,7 +1236,8 @@ pub enum RunOutcome {
     },
     /// An instance or external program that uses an interface implemented natively has been
     /// destroyed. If [`Executor::run`] isn't called by multiple threads at the same
-    /// time, this is reported after all the requests and notifications that this instance has sent on this interface.
+    /// time, this is reported after all the requests and notifications that this instance has
+    /// sent on this interface.
     /// Calling [`Executor::respond_native`] with this instance as the requester does nothing.
     NativeUserTerminated {
         /// Interface used by the instance.
