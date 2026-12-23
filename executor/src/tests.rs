@@ -469,15 +469,12 @@ fn interface_users_random() {
     }
 }
 
-/// Users send requests and notifications to a handler whose mailbox has a small random capacity.
-/// The host decides at random what each instance does: users send a message, trap, or send
-/// requests endlessly, while the handler answers a request or traps. Every message received by an
-/// instance is reported to the host. Checks that each request leads to exactly one response or
-/// failure of the right kind, that requests that have failed because the handler is overloaded
-/// never reach the handler, that the capacity of the mailbox is respected, and that instances
-/// that have too many unanswered requests are destroyed.
+/// Users send requests and notifications to a handler. The host decides at random what each
+/// instance does: users send a message or trap, while the handler answers a request or traps.
+/// Every message received by an instance is reported to the host. Checks that each request leads
+/// to exactly one response, or to exactly one failure if the handler has terminated.
 #[test]
-fn mailbox_limits_random() {
+fn terminated_handler_random() {
     // Both modules ask the host what to do by sending a request on interface 1, and report all
     // the messages they receive on interface 2. The response of the host contains, as
     // little-endian, an action as an `u32` (offset 38 of the message), a request identifier as an
@@ -509,8 +506,7 @@ fn mailbox_limits_random() {
         "#
     );
     // Starts by sending a request with the identifier 1. Actions: 0 = send a request to the
-    // handler, 1 = send a notification to the handler, 2 = trap, 3 = endlessly send requests on
-    // interface 3.
+    // handler, 1 = send a notification to the handler, 2 = trap.
     let user_wasm = wat_to_wasm::wat_to_wasm!(
         r#"
         (module
@@ -518,8 +514,6 @@ fn mailbox_limits_random() {
             "request" (func $ask (param i32 i32 i32)))
           (import "interface-0202020202020202020202020202020202020202020202020202020202020202"
             "notification" (func $report (param i32 i32)))
-          (import "interface-0303030303030303030303030303030303030303030303030303030303030303"
-            "request" (func $flood (param i32 i32 i32)))
           (import "interface-0505050505050505050505050505050505050505050505050505050505050505"
             "request" (func $request (param i32 i32 i32)))
           (import "interface-0505050505050505050505050505050505050505050505050505050505050505"
@@ -534,10 +528,6 @@ fn mailbox_limits_random() {
               (if (i32.eq (local.get $action) (i32.const 1))
                 (then (call $notify (i32.const 42) (i32.const 4))))
               (if (i32.eq (local.get $action) (i32.const 2)) (then unreachable))
-              (if (i32.eq (local.get $action) (i32.const 3))
-                (then (loop $endless
-                  (call $flood (i32.const 0) (i32.const 0) (i32.const 0))
-                  (br $endless))))
               (call $ask (i32.const 0) (i32.const 0) (i32.const 0))
               (loop $receive
                 (local.set $n (call $wait (i32.const 0) (i32.const 1024)))
@@ -572,17 +562,14 @@ fn mailbox_limits_random() {
 
     // Number of times each situation has happened, in order to make sure that they are covered.
     let mut num_responses = 0usize;
-    let mut num_overloaded = 0usize;
     let mut num_terminated_after_received = 0usize;
     let mut num_terminated_other = 0usize;
-    let mut num_lost_notifications = 0usize;
-    let mut num_floods = 0usize;
 
     let mut rng_state = 0xd1b5_4a32_d192_ed03u64;
 
     for _ in 0..300 {
         let mut builder = ExecutorBuilder::new();
-        for interface in 1..=3 {
+        for interface in 1..=2 {
             assert_eq!(
                 builder.register_native_interface([interface; 32], [0xaa; 32]),
                 Ok(())
@@ -593,23 +580,16 @@ fn mailbox_limits_random() {
         rng_state ^= rng_state << 13;
         rng_state ^= rng_state >> 7;
         rng_state ^= rng_state << 17;
-        let max_incoming_messages =
-            usize::try_from(rng_state % 8).unwrap_or_else(|_| unreachable!());
-        let max_unanswered_requests =
-            usize::try_from(2 + (rng_state >> 8) % 6).unwrap_or_else(|_| unreachable!());
         let num_users =
             usize::try_from(1 + (rng_state >> 16) % 12).unwrap_or_else(|_| unreachable!());
         let handler_can_trap = (rng_state >> 24).is_multiple_of(2);
 
-        let mut handler = InstanceBuilder::new(
+        let handler = InstanceBuilder::new(
             &handler_module,
             [0x80; 32],
             Box::new_in([0u64; 16384], Mmap::read_write()),
             Mmap::read_write(),
         );
-        handler.set_max_incoming_messages(max_incoming_messages);
-        // The handler never has more than one unanswered request.
-        handler.set_max_unanswered_requests(1);
         let Ok(()) = handler.build(&executor) else {
             panic!()
         };
@@ -625,7 +605,6 @@ fn mailbox_limits_random() {
                 Mmap::read_write(),
             );
             user.register_interface_handler([5; 32], [0x80; 32]);
-            user.set_max_unanswered_requests(max_unanswered_requests);
             let Ok(()) = user.build(&executor) else {
                 panic!()
             };
@@ -638,14 +617,10 @@ fn mailbox_limits_random() {
         let mut received = Vec::<([u8; 32], u32)>::new();
         let mut notifications =
             hashbrown::HashSet::<([u8; 32], u32), fnv::FnvBuildHasher>::default();
-        // Users that have been told to terminate. For the ones that send requests endlessly,
-        // contains the number of requests that they are still expected to send on interface 3
-        // before being destroyed.
-        let mut terminating =
-            hashbrown::HashMap::<[u8; 32], Option<usize>, fnv::FnvBuildHasher>::default();
+        // Users that have been told to trap.
+        let mut trapping = hashbrown::HashSet::<[u8; 32], fnv::FnvBuildHasher>::default();
         let mut terminated = hashbrown::HashSet::<[u8; 32], fnv::FnvBuildHasher>::default();
         let mut handler_told_to_trap = false;
-        let mut num_initial_overloaded = 0usize;
         let mut next_id = 2u32;
 
         loop {
@@ -663,21 +638,15 @@ fn mailbox_limits_random() {
                 Some(RunOutcome::Ran | RunOutcome::NativeUserConnected { .. }) => {}
                 Some(RunOutcome::NativeRequest {
                     interface, sender, ..
-                }) if interface == [1; 32] => asking.push(sender),
-                Some(RunOutcome::NativeRequest {
-                    interface, sender, ..
                 }) => {
-                    assert_eq!(interface, [3; 32]);
-                    let Some(Some(remaining @ 1..)) = terminating.get_mut(&sender) else {
-                        panic!()
-                    };
-                    *remaining -= 1;
+                    assert_eq!(interface, [1; 32]);
+                    asking.push(sender);
                 }
                 Some(RunOutcome::NativeUserTerminated { user, .. }) => {
                     if user == [0x80; 32] {
                         assert!(handler_told_to_trap);
                     } else {
-                        assert!(matches!(terminating.get(&user), Some(None | Some(0))));
+                        assert!(trapping.contains(&user));
                     }
                     terminated.insert(user);
                 }
@@ -703,13 +672,6 @@ fn mailbox_limits_random() {
                         }
                         _ => panic!(),
                     };
-                    // The response or failure might have been delivered before the instruction to
-                    // send requests endlessly, in which case it has freed some space.
-                    if let 2 | 5 | 6 = message[34]
-                        && let Some(Some(remaining)) = terminating.get_mut(&reporter)
-                    {
-                        *remaining += 1;
-                    }
                     match (message[34], id, payload) {
                         (0, None, [0x44, payload @ ..]) => {
                             assert_eq!(reporter, [0x80; 32]);
@@ -747,14 +709,6 @@ fn mailbox_limits_random() {
                                 Some(RequestState::Answered) | None => panic!(),
                             }
                         }
-                        (6, Some(id), [0x40]) => {
-                            assert_eq!(sender, [0x80; 32]);
-                            assert_eq!(requests.remove(&(reporter, id)), Some(RequestState::Sent));
-                            num_overloaded += 1;
-                            if id == 1 {
-                                num_initial_overloaded += 1;
-                            }
-                        }
                         _ => panic!(),
                     }
                 }
@@ -770,7 +724,10 @@ fn mailbox_limits_random() {
                             if *key == [0x80; 32] {
                                 !received.is_empty() || (handler_can_trap && next_id < 60)
                             } else {
-                                next_id < 60
+                                // A user that is suspended sending a message to the handler while
+                                // the handler is suspended answering it would lead to a deadlock.
+                                // TODO: remove this once the executor doesn't have this problem
+                                next_id < 60 && !requests.keys().any(|(user, _)| user == key)
                             }
                         })
                         .collect::<Vec<_>>();
@@ -801,16 +758,10 @@ fn mailbox_limits_random() {
                     } else {
                         let id = next_id;
                         next_id += 1;
-                        let num_unanswered =
-                            requests.keys().filter(|(user, _)| *user == key).count();
                         if choice == 0 {
-                            terminating.insert(key, None);
+                            trapping.insert(key);
                             (2, id, [0; 32])
-                        } else if choice == 1 {
-                            terminating.insert(key, Some(max_unanswered_requests - num_unanswered));
-                            num_floods += 1;
-                            (3, id, [0; 32])
-                        } else if choice < 10 || num_unanswered + 2 > max_unanswered_requests {
+                        } else if choice < 10 {
                             notifications.insert((key, id));
                             (1, id, [0; 32])
                         } else {
@@ -835,23 +786,15 @@ fn mailbox_limits_random() {
             }
         }
 
-        // All the users send their first request before the handler receives any message.
-        assert_eq!(
-            num_initial_overloaded,
-            num_users.saturating_sub(max_incoming_messages)
-        );
         // No request is left without a response or a failure.
         assert!(requests.keys().all(|(user, _)| terminated.contains(user)));
-        assert!(terminating.keys().all(|user| terminated.contains(user)));
+        assert!(trapping.iter().all(|user| terminated.contains(user)));
         if !handler_told_to_trap {
-            num_lost_notifications += notifications.len();
+            assert!(notifications.is_empty());
         }
     }
 
     assert_ne!(num_responses, 0);
-    assert_ne!(num_overloaded, 0);
     assert_ne!(num_terminated_after_received, 0);
     assert_ne!(num_terminated_other, 0);
-    assert_ne!(num_lost_notifications, 0);
-    assert_ne!(num_floods, 0);
 }

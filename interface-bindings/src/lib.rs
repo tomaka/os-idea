@@ -44,8 +44,8 @@ use quote::quote;
 ///   been sent. The response is later delivered to the program as a message, alongside the
 ///   identifier passed as parameter, whose meaning is entirely up to the caller. This makes it
 ///   possible to wait for the responses to multiple requests at the same time. If the handler of
-///   the interface has terminated or is overloaded, a message indicating that the request has
-///   failed is delivered in place of the response.
+///   the interface has terminated, a message indicating that the request has failed is delivered
+///   in place of the response.
 /// - A `decode(data)` function on every generated type, that decodes a value of that type from
 ///   its CBOR encoding, and a `DecodeError` type returned when decoding fails. Indefinite-length
 ///   CBOR items and tags aren't supported. A `decode_partial(data)` function is also generated,

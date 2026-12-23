@@ -69,8 +69,6 @@ Requests include an opaque 64bits number that serves as identifier and is passed
 
 If the recipient of a request has crashed or crashes before answering, an error is sent back in place of the response. Once a program has crashed, all future requests sent to it lead to an error, as requests are never redirected to a different program.
 
-The number of messages waiting to be received by a program is capped. Past this limit, an error is sent back for requests, and notifications are silently discarded. Space for the response is reserved in the buffer of the sender when it sends a request, so that responses are never lost. As a consequence, the number of requests that a program can send without receiving their response is capped as well, and a program that exceeds this limit is killed.
-
 Communication is intentionally unidirectional. The recipient can never request things from the sender. Things like callbacks are implemented by having the sender send requests and the recipient answers these requests only when necessary.
 For example in order to read from a socket, you send "read" requests and the TCP code answers requests one after the other every time some data arrives on the socket.
 

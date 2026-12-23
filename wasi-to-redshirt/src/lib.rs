@@ -101,7 +101,7 @@
 //! A replacement function traps if it receives a message, of any kind, that is larger than
 //! 131056 bytes, which is more than any message of the `timer`, `realtime-clock`, `random`,
 //! and `udp` interfaces. It also traps if its request fails, which happens if the program that
-//! handles the interface has terminated or is overloaded.
+//! handles the interface has terminated.
 //!
 //! If the signature of one of the functions above isn't the one expected, if the module
 //! doesn't have a 32-bit linear memory while the function needs to access memory, or if
@@ -1340,12 +1340,12 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
             .if_(wasm_encoder::BlockType::Empty)
             .unreachable()
             .end()
-            // Kinds 5 and 6 indicate that a request has failed, in which case there will never be
-            // any response.
+            // Kind 5 indicates that a request has failed, in which case there will never be any
+            // response.
             .local_get(0)
             .i32_load8_u(mem_arg(16 + 34))
             .i32_const(5)
-            .i32_ge_u()
+            .i32_eq()
             .local_get(0)
             .i32_load8_u(mem_arg(16 + 35))
             .i32_eqz()

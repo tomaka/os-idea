@@ -735,8 +735,8 @@ fn next_response() -> (u32, Vec<u8>) {
 
         // A message is a sequence of four CBOR items: the public key of the sender as a byte
         // string, the kind of message, the identifier of the request, and the message itself
-        // as a byte string. The kind of message of a response is 2, and the ones of a request
-        // that has failed are 5 and 6.
+        // as a byte string. The kind of message of a response is 2, and the one of a request
+        // that has failed is 5.
         let Some(((0, kind), after_kind)) = cbor_head(&message)
             .filter(|(head, _)| *head == (2, 32))
             .and_then(|(_, after_head)| after_head.get(32..))
@@ -744,7 +744,7 @@ fn next_response() -> (u32, Vec<u8>) {
         else {
             panic!()
         };
-        assert!(kind != 5 && kind != 6);
+        assert_ne!(kind, 5);
         if kind != 2 {
             continue;
         }
