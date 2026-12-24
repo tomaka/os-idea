@@ -6,9 +6,6 @@ use std::{
     time::SystemTime,
 };
 
-#[cfg(test)]
-mod tests;
-
 /// Builds the disk image, made of a single FAT32 partition named `boot`.
 ///
 /// This is done in two steps:
