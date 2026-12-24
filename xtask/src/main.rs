@@ -76,6 +76,8 @@ enum Gpu {
     None,
     /// virtio-gpu with Venus, which forwards Vulkan to the GPU of the host. Requires a QEMU
     /// built with virglrenderer with Venus support, and a host with a working Vulkan driver.
+    /// On macOS, the QEMU of Homebrew doesn't support this, and a patched QEMU must be passed
+    /// with `--qemu`.
     Venus,
 }
 
@@ -194,21 +196,57 @@ fn main() {
                     command.args(["-machine", machine, "-nographic"]);
                 }
                 Gpu::Venus => {
-                    // Venus needs blob resources, which need the memory of the guest to be
-                    // shareable with the host, and a display with OpenGL support. The console
+                    // QEMU only has this device when built with both OpenGL and virglrenderer.
+                    // Failing to start QEMU is reported below.
+                    if let Ok(output) = process::Command::new(&qemu)
+                        .args(["-device", "help"])
+                        .output()
+                        && !String::from_utf8_lossy(&output.stdout).contains("\"virtio-gpu-gl")
+                    {
+                        eprintln!(
+                            "`{}` doesn't support Venus, as it was built without OpenGL or \
+                             without virglrenderer. Please pass a different QEMU with `--qemu`, \
+                             or use `--gpu none`.",
+                            qemu.display()
+                        );
+                        if cfg!(target_os = "macos") {
+                            eprintln!(
+                                "On macOS, the QEMU of Homebrew doesn't support Venus, and a \
+                                 patched QEMU is necessary."
+                            );
+                        }
+                        process::exit(1);
+                    }
+
+                    // On Linux, the memory of the guest is made shareable with the host, so that
+                    // blob resources can be passed to the GPU without a copy. This backend doesn't
+                    // exist on other platforms, where QEMU doesn't need shareable memory for Venus.
+                    if cfg!(target_os = "linux") {
+                        command.args([
+                            "-object",
+                            "memory-backend-memfd,id=mem1,size=1G",
+                            "-machine",
+                            &format!("{machine},memory-backend=mem1"),
+                        ]);
+                    } else {
+                        command.args(["-machine", machine]);
+                    }
+
+                    // Venus needs blob resources, and a display with OpenGL support. On macOS,
+                    // OpenGL is provided by ANGLE, which only supports OpenGL ES. The console
                     // stays on the serial port.
                     // TODO: verify these options against the QEMU version in use
                     command.args([
-                        "-object",
-                        "memory-backend-memfd,id=mem1,size=1G",
-                        "-machine",
-                        &format!("{machine},memory-backend=mem1"),
                         "-device",
                         "virtio-gpu-gl,hostmem=4G,blob=true,venus=true",
                         "-vga",
                         "none",
                         "-display",
-                        "egl-headless",
+                        if cfg!(target_os = "macos") {
+                            "egl-headless,gl=es"
+                        } else {
+                            "egl-headless"
+                        },
                         "-serial",
                         "mon:stdio",
                     ]);
