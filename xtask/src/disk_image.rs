@@ -1,14 +1,33 @@
 use crate::Target;
 use core::{fmt, iter};
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
-/// Builds the disk image, made of a single FAT32 partition named `boot` containing the kernel
-/// at `EFI/BOOT/BOOTX64.EFI` or `EFI/BOOT/BOOTAA64.EFI` depending on the target, the `initramfs.cpio.gz` containing `init`, the Wasm programs at
-/// the root, the kernel modules of the GPU drivers in `modules`, the content of `gpu_dir` in
-/// `gpu`, and the content of `gpu_firmware_dir` in `firmware`.
+#[cfg(test)]
+mod tests;
+
+/// Builds the disk image, made of a single FAT32 partition named `boot`.
 ///
-/// `gpu_dir` and `gpu_firmware_dir` must only contain regular files and directories, as FAT32
-/// doesn't support symbolic links.
+/// This is done in two steps:
+///
+/// - First, the base image is created. It contains everything that doesn't originate from the
+///   source code of this repository: the kernel at `EFI/BOOT/BOOTX64.EFI` or
+///   `EFI/BOOT/BOOTAA64.EFI` depending on the target, the kernel modules of the GPU drivers in
+///   `modules`, the content of `gpu_libraries_dir` in `gpu/lib`, and the content of
+///   `gpu_firmware_dir` in `firmware`.
+/// - Then, the base image is copied to `disk_image_path`, and the programs compiled from this
+///   repository are added to the copy: the `initramfs.cpio.gz` containing `init`,
+///   `gpu/init-gpu-helper`, and the Wasm programs at the root.
+///
+/// The base image is kept in `base_image_dir`, and the first step is skipped if none of the files
+/// that the base image contains has changed since it was created. Files are considered as
+/// identical if they have the same path on the partition, size, and modification time.
+///
+/// `gpu_libraries_dir` and `gpu_firmware_dir` must only contain regular files and directories, as
+/// FAT32 doesn't support symbolic links.
 ///
 /// The size of the disk image depends on the size of its content, and is at least 1 GiB.
 ///
@@ -22,9 +41,11 @@ pub fn build_disk_image(
     kernel_file_path: impl AsRef<Path>,
     kernel_modules_dir: impl AsRef<Path>,
     init_program_path: impl AsRef<Path>,
-    gpu_dir: impl AsRef<Path>,
+    gpu_helper_path: impl AsRef<Path>,
+    gpu_libraries_dir: impl AsRef<Path>,
     gpu_firmware_dir: impl AsRef<Path>,
     wasm_programs: impl Iterator<Item = ([u8; 32], impl AsRef<Path>)>,
+    base_image_dir: impl AsRef<Path>,
     disk_image_path: impl AsRef<Path>,
 ) -> Result<(), io::Error> {
     let bar = multi.add(indicatif::ProgressBar::new_spinner());
@@ -32,17 +53,14 @@ pub fn build_disk_image(
         indicatif::ProgressStyle::with_template("{spinner:.green} {prefix:>14.bold} {wide_msg}")
             .unwrap_or_else(|_| unreachable!()),
     );
-    bar.set_prefix("Disk image");
+    bar.set_prefix("Base image");
     bar.enable_steady_tick(core::time::Duration::from_millis(100));
     bar.set_message("listing files");
 
-    // Directories to create on the partition and files to copy to the partition, as paths
-    // relative to the root of the partition that use `/` as separator. Each file is accompanied
-    // with the path of its content on the host. The parent directories of the files and of the
-    // directories are created as well.
+    // Content of the base image. See `write_to_partition`.
     let mut directories = vec![
         String::from("modules"),
-        String::from("gpu"),
+        String::from("gpu/lib"),
         String::from("firmware"),
     ];
     let mut files = vec![(
@@ -51,7 +69,7 @@ pub fn build_disk_image(
             Target::X86_64 => "EFI/BOOT/BOOTX64.EFI",
             Target::Aarch64 => "EFI/BOOT/BOOTAA64.EFI",
         }),
-        kernel_file_path.as_ref().to_path_buf(),
+        FileContent::HostFile(kernel_file_path.as_ref().to_path_buf()),
     )];
 
     let kernel_modules_dir = kernel_modules_dir.as_ref();
@@ -76,13 +94,19 @@ pub fn build_disk_image(
     }
     for relative_path in modules_to_copy {
         let host_path = kernel_modules_dir.join(&relative_path);
-        files.push((format!("modules/{relative_path}"), host_path));
+        files.push((
+            format!("modules/{relative_path}"),
+            FileContent::HostFile(host_path),
+        ));
     }
 
     // List the directories recursively. Each entry of the stack is a directory on the host and
     // the corresponding directory on the partition.
     let mut stack = vec![
-        (gpu_dir.as_ref().to_path_buf(), String::from("gpu")),
+        (
+            gpu_libraries_dir.as_ref().to_path_buf(),
+            String::from("gpu/lib"),
+        ),
         (
             gpu_firmware_dir.as_ref().to_path_buf(),
             String::from("firmware"),
@@ -103,7 +127,7 @@ pub fn build_disk_image(
                 directories.push(partition_path.clone());
                 stack.push((entry.path(), partition_path));
             } else if file_type.is_file() {
-                files.push((partition_path, entry.path()));
+                files.push((partition_path, FileContent::HostFile(entry.path())));
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -116,6 +140,21 @@ pub fn build_disk_image(
         }
     }
 
+    // The order in which the operating system lists the content of a directory is arbitrary.
+    directories.sort_unstable();
+    files.sort_unstable_by(|(path1, _), (path2, _)| path1.cmp(path2));
+
+    // Programs compiled from this repository, which aren't in the base image.
+    let mut programs = vec![
+        (
+            String::from("initramfs.cpio.gz"),
+            FileContent::Memory(initramfs(&fs::read(init_program_path)?)),
+        ),
+        (
+            String::from("gpu/init-gpu-helper"),
+            FileContent::HostFile(gpu_helper_path.as_ref().to_path_buf()),
+        ),
+    ];
     for (hash, program_path) in wasm_programs {
         let mut file_name = String::with_capacity(hash.len() * 2 + 5);
         for byte in hash {
@@ -123,10 +162,11 @@ pub fn build_disk_image(
                 .unwrap_or_else(|_| unreachable!());
         }
         file_name.push_str(".wasm");
-        files.push((file_name, program_path.as_ref().to_path_buf()));
+        programs.push((
+            file_name,
+            FileContent::HostFile(program_path.as_ref().to_path_buf()),
+        ));
     }
-
-    let initramfs = initramfs(&fs::read(init_program_path)?);
 
     // The size of the image is derived from what it contains. Each file occupies a whole number
     // of clusters of 4096 bytes, and one more cluster per file and per directory is counted for
@@ -134,30 +174,82 @@ pub fn build_disk_image(
     // tables, which are less than that, and 64 MiB for the partition table, for the reserved
     // areas of the file system, and in order to leave some free space. The image is at least
     // 1 GiB, which is far more than the minimum size of a FAT32 file system.
-    let mut content_size = u64::try_from(initramfs.len())
-        .unwrap_or_else(|_| unreachable!())
-        .next_multiple_of(4096)
-        + 4096;
-    for (_, host_path) in &files {
-        content_size += fs::metadata(host_path)?.len().next_multiple_of(4096) + 4096;
+    // The size of the programs is rounded up to a multiple of 256 MiB, as the base image would
+    // otherwise need to be created again with a different size every time a program changes.
+    let mut programs_size = 0;
+    for (_, content) in &programs {
+        let size = match content {
+            FileContent::HostFile(host_path) => fs::metadata(host_path)?.len(),
+            FileContent::Memory(data) => {
+                u64::try_from(data.len()).unwrap_or_else(|_| unreachable!())
+            }
+        };
+        programs_size += size.next_multiple_of(4096) + 4096;
     }
-    content_size += 4096 * u64::try_from(directories.len()).unwrap_or_else(|_| unreachable!());
+    let mut content_size = programs_size.next_multiple_of(256 * 1024 * 1024)
+        + 4096 * u64::try_from(directories.len()).unwrap_or_else(|_| unreachable!());
+
+    // The key identifies the content of the base image. It also covers this source file, as it
+    // determines how the image is laid out.
+    let mut key = blake3::Hasher::new();
+    key.update(blake3::hash(include_bytes!("disk_image.rs")).as_bytes());
+    for path in &directories {
+        key.update(path.as_bytes());
+        key.update(b"\0");
+    }
+    for (path, content) in &files {
+        let FileContent::HostFile(host_path) = content else {
+            unreachable!()
+        };
+        let metadata = fs::metadata(host_path)?;
+        content_size += metadata.len().next_multiple_of(4096) + 4096;
+        // Modification times older than the Unix epoch are all considered as identical.
+        let modified = metadata
+            .modified()?
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        key.update(path.as_bytes());
+        key.update(b"\0");
+        key.update(&metadata.len().to_le_bytes());
+        key.update(&modified.as_nanos().to_le_bytes());
+    }
     let image_size = (content_size + content_size / 16 + 64 * 1024 * 1024)
         .next_multiple_of(1024 * 1024)
         .max(1024 * 1024 * 1024);
+    key.update(&image_size.to_le_bytes());
+    let key = key.finalize().to_hex();
 
-    bar.set_message("creating partitions");
+    let base_image_dir = base_image_dir.as_ref();
+    let base_image_path = base_image_dir.join("base.img");
+    let key_path = base_image_dir.join("base.key");
+    let up_to_date = base_image_path.is_file()
+        && match fs::read(&key_path) {
+            Ok(existing_key) => existing_key == key.as_bytes(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+    if up_to_date {
+        bar.finish_with_message("up to date");
+    } else {
+        bar.set_message("creating partitions");
 
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(disk_image_path)?;
-    file.set_len(image_size)?;
-    file.sync_data()?;
+        // The key is removed first and written last, so that an interrupted build never leaves
+        // an up-to-date-looking base image.
+        fs::create_dir_all(base_image_dir)?;
+        match fs::remove_file(&key_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
 
-    let (mut file, start_sector, sectors_length) = {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&base_image_path)?;
+        file.set_len(image_size)?;
+
         // The protective MBR can't describe a disk of more than 2 TiB.
         let Ok(last_sector) = u32::try_from(image_size / 512 - 1) else {
             return Err(io::Error::other(
@@ -190,21 +282,15 @@ pub fn build_disk_image(
             None,
         )
         .unwrap(); // TODO: don't panic; convert error
-        let file = disk.write().unwrap(); // TODO: don't panic; convert error
-
-        (file, start_sector, sectors_length)
-    };
-
-    {
-        let mut partition_slice = fscommon::StreamSlice::new(
-            &mut file,
-            start_sector * 512,
-            (start_sector + sectors_length) * 512,
-        )?;
+        let mut file = disk.write().unwrap(); // TODO: don't panic; convert error
 
         bar.set_message("formatting");
         fatfs::format_volume(
-            &mut partition_slice,
+            &mut fscommon::StreamSlice::new(
+                &mut file,
+                start_sector * 512,
+                (start_sector + sectors_length) * 512,
+            )?,
             fatfs::FormatVolumeOptions::new()
                 .fat_type(fatfs::FatType::Fat32)
                 .bytes_per_cluster(4096)
@@ -213,50 +299,114 @@ pub fn build_disk_image(
                 .volume_label(*b"BOOT       "),
         )?;
 
-        {
-            let fs = fatfs::FileSystem::new(&mut partition_slice, fatfs::FsOptions::new())?;
-
-            {
-                let root_dir = fs.root_dir();
-
-                bar.set_message("writing initramfs");
-                let mut initramfs_writer = root_dir.create_file("initramfs.cpio.gz")?;
-                io::Write::write_all(&mut initramfs_writer, &initramfs)?;
-
-                // `create_dir` opens the directory if it already exists.
-                for path in &directories {
-                    let mut directory = root_dir.clone();
-                    for component in path.split('/') {
-                        directory = directory.create_dir(component)?;
-                    }
-                }
-
-                for (path, host_path) in &files {
-                    bar.set_message(format!("writing {path}"));
-                    let mut directory = root_dir.clone();
-                    let mut components = path.split('/').peekable();
-                    while let Some(component) = components.next() {
-                        if components.peek().is_some() {
-                            directory = directory.create_dir(component)?;
-                        } else {
-                            let mut writer = directory.create_file(component)?;
-                            writer.truncate()?;
-                            io::copy(&mut fs::File::open(host_path)?, &mut writer)?;
-                        }
-                    }
-                }
-            }
-
-            fs.unmount()?;
-        }
-
-        io::Write::flush(&mut partition_slice)?;
+        write_to_partition(&bar, &mut file, &directories, &files)?;
+        file.sync_data()?;
+        fs::write(&key_path, key.as_bytes())?;
+        bar.finish_with_message("done");
     }
 
-    io::Write::flush(&mut file)?;
+    let bar = multi.add(indicatif::ProgressBar::new_spinner());
+    bar.set_style(
+        indicatif::ProgressStyle::with_template("{spinner:.green} {prefix:>14.bold} {wide_msg}")
+            .unwrap_or_else(|_| unreachable!()),
+    );
+    bar.set_prefix("Disk image");
+    bar.enable_steady_tick(core::time::Duration::from_millis(100));
+    bar.set_message("copying the base image");
+
+    // Some file systems, such as the one of macOS, can copy a file instantaneously, but only if
+    // the destination doesn't exist.
+    let disk_image_path = disk_image_path.as_ref();
+    match fs::remove_file(disk_image_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    fs::copy(&base_image_path, disk_image_path)?;
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(disk_image_path)?;
+    write_to_partition(&bar, &mut file, &[], &programs)?;
     file.sync_data()?;
     bar.finish_with_message("done");
     Ok(())
+}
+
+/// Content of a file to write with [`write_to_partition`].
+enum FileContent {
+    /// The content is the one of the file at the given path on the host.
+    HostFile(PathBuf),
+    /// The content is the given bytes.
+    Memory(Vec<u8>),
+}
+
+/// Creates directories and files on the FAT32 partition of the given disk image, which must be
+/// its only partition.
+///
+/// Paths are relative to the root of the partition and use `/` as separator. The parent
+/// directories of the files and of the directories are created as well. Directories that already
+/// exist are left untouched, and files that already exist are overwritten.
+fn write_to_partition(
+    bar: &indicatif::ProgressBar,
+    mut image: &mut fs::File,
+    directories: &[String],
+    files: &[(String, FileContent)],
+) -> Result<(), io::Error> {
+    let (start, end) = {
+        let disk = gpt::GptConfig::new()
+            .writable(false)
+            .open_from_device(&mut image)
+            .map_err(io::Error::other)?;
+        let Some(partition) = disk.partitions().values().next() else {
+            return Err(io::Error::other("no partition in the disk image"));
+        };
+        let start = partition.bytes_start(*disk.logical_block_size())?;
+        (
+            start,
+            start + partition.bytes_len(*disk.logical_block_size())?,
+        )
+    };
+
+    let fs = fatfs::FileSystem::new(
+        fscommon::StreamSlice::new(image, start, end)?,
+        fatfs::FsOptions::new(),
+    )?;
+
+    {
+        let root_dir = fs.root_dir();
+
+        // `create_dir` opens the directory if it already exists.
+        for path in directories {
+            let mut directory = root_dir.clone();
+            for component in path.split('/') {
+                directory = directory.create_dir(component)?;
+            }
+        }
+
+        for (path, content) in files {
+            bar.set_message(format!("writing {path}"));
+            let mut directory = root_dir.clone();
+            let mut components = path.split('/').peekable();
+            while let Some(component) = components.next() {
+                if components.peek().is_some() {
+                    directory = directory.create_dir(component)?;
+                } else {
+                    let mut writer = directory.create_file(component)?;
+                    writer.truncate()?;
+                    match content {
+                        FileContent::HostFile(host_path) => {
+                            io::copy(&mut fs::File::open(host_path)?, &mut writer)?;
+                        }
+                        FileContent::Memory(data) => io::Write::write_all(&mut writer, data)?,
+                    }
+                }
+            }
+        }
+    }
+
+    fs.unmount()
 }
 
 /// Returns the `initramfs.cpio.gz`.
