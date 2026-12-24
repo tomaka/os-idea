@@ -16,7 +16,6 @@ RUN apk add --no-cache \
     mesa-vulkan-ati \
     mesa-vulkan-swrast \
     musl-dev \
-    pax-utils \
     rustup
 
 # TODO: don't do this in the future?
