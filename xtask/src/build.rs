@@ -10,9 +10,11 @@ pub struct BuildOutput {
     pub kernel_modules: PathBuf,
     /// Path to the init ramdisk.
     pub init: PathBuf,
-    /// Path to the directory containing `init-gpu-helper` and its shared libraries. See
+    /// Path to the `init-gpu-helper` executable.
+    pub gpu_helper: PathBuf,
+    /// Path to the directory containing the shared libraries of `init-gpu-helper`. See
     /// [`build_init_gpu_helper::build_init_gpu_helper`].
-    pub gpu: PathBuf,
+    pub gpu_libraries: PathBuf,
     /// Path to the directory containing the firmware of the GPUs.
     pub firmware: PathBuf,
     /// List of Wasm programs to include at the root.
@@ -44,8 +46,11 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
         modules: kernel_modules,
     } = build_kernel::build_kernel(multi, project_root, target).unwrap();
     overall.inc(1);
-    let build_init_gpu_helper::InitGpuHelperBuildOutput { gpu, firmware } =
-        build_init_gpu_helper::build_init_gpu_helper(multi, project_root, target).unwrap();
+    let build_init_gpu_helper::InitGpuHelperBuildOutput {
+        executable: gpu_helper,
+        libraries: gpu_libraries,
+        firmware,
+    } = build_init_gpu_helper::build_init_gpu_helper(multi, project_root, target).unwrap();
     overall.inc(1);
     let wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
     overall.inc(1);
@@ -73,7 +78,8 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
         kernel,
         kernel_modules,
         init,
-        gpu,
+        gpu_helper,
+        gpu_libraries,
         firmware,
         wasm_programs,
     }

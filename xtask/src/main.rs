@@ -122,7 +122,8 @@ fn main() {
         kernel,
         kernel_modules,
         init,
-        gpu,
+        gpu_helper,
+        gpu_libraries,
         firmware: gpu_firmware,
         wasm_programs,
     } = build::build(&multi, &project_root, target);
@@ -133,9 +134,14 @@ fn main() {
         kernel,
         kernel_modules,
         init,
-        gpu,
+        gpu_helper,
+        gpu_libraries,
         gpu_firmware,
         wasm_programs.into_iter(),
+        project_root
+            .join("target")
+            .join("base-image")
+            .join(target.name()),
         &image_path,
     )
     .unwrap();

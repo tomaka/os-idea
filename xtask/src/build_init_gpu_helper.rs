@@ -22,6 +22,10 @@ use crate::{Target, build_kernel};
 /// - `firmware` contains the firmware files of the GPUs, at the paths where the kernel looks for
 ///   them relative to its firmware directory. Symbolic links are replaced with copies.
 ///
+/// The shared libraries and the firmware keep the modification times that they have in the Alpine
+/// packages. Consequently, modifying the source code of `init-gpu-helper` doesn't modify them,
+/// which [`crate::disk_image::build_disk_image`] relies on in order to not copy them again.
+///
 /// Similar to `make`, the build is skipped entirely if the outputs are more recent than all the
 /// inputs (the source code of `init-gpu-helper`, the Dockerfile, and this source file).
 pub fn build_init_gpu_helper(
@@ -56,11 +60,10 @@ pub fn build_init_gpu_helper(
     };
     let image_tag = format!("init-gpu-helper-builder:{}", target.name());
     let output = InitGpuHelperBuildOutput {
-        gpu: out_dir.join("gpu"),
+        executable: out_dir.join("gpu").join("init-gpu-helper"),
+        libraries: out_dir.join("gpu").join("lib"),
         firmware: out_dir.join("firmware"),
     };
-    // Moved into place last by the container, and thus used as the stamp file.
-    let stamp = output.gpu.join("init-gpu-helper");
 
     let helper_dir = project_root.join("init-gpu-helper");
     let inputs = [
@@ -76,7 +79,8 @@ pub fn build_init_gpu_helper(
             .join("src")
             .join("build_init_gpu_helper.rs"),
     ];
-    if output.firmware.is_dir() && build_kernel::is_up_to_date(&stamp, &inputs)? {
+    // The executable is moved into place last by the container, and thus used as the stamp file.
+    if output.firmware.is_dir() && build_kernel::is_up_to_date(&output.executable, &inputs)? {
         bar.finish_with_message("up to date");
         return Ok(output);
     }
@@ -90,10 +94,10 @@ pub fn build_init_gpu_helper(
     // load the Vulkan drivers and can't be started through the dynamic loader.
     // `ldd` is the musl dynamic loader itself, and thus finds the exact same shared libraries as
     // when the helper runs. It prints one `name => path` line for each shared library that the
-    // given file depends on, recursively. `cp -L` copies the content of symbolic links rather than
+    // given file depends on, recursively. `-L` copies the content of symbolic links rather than
     // the links themselves, so each library ends up as a regular file named after the name under
-    // which it is looked up. The dynamic loader is copied explicitly, as `init` executes it
-    // directly.
+    // which it is looked up, and `-p` preserves the modification times. The dynamic loader is copied
+    // explicitly, as `init` executes it directly.
     let script = r#"
         set -e
         export CARGO_TARGET_DIR=/out/cargo-target
@@ -104,7 +108,7 @@ pub fn build_init_gpu_helper(
         mkdir -p /out/firmware.tmp
         for family in amdgpu i915 xe nvidia; do
             if [ -d "/lib/firmware/$family" ]; then
-                cp -rL "/lib/firmware/$family" /out/firmware.tmp/
+                cp -rpL "/lib/firmware/$family" /out/firmware.tmp/
             fi
         done
         rm -rf /out/firmware
@@ -112,7 +116,7 @@ pub fn build_init_gpu_helper(
 
         rm -rf /out/gpu.tmp
         mkdir -p /out/gpu.tmp/lib
-        cp -L /lib/ld-musl-*.so.1 /usr/lib/libvulkan_*.so /out/gpu.tmp/lib/
+        cp -pL /lib/ld-musl-*.so.1 /usr/lib/libvulkan_*.so /out/gpu.tmp/lib/
         for file in /out/cargo-target/release/init-gpu-helper /usr/lib/libvulkan_*.so; do
             # `ldd` also fails if a symbol is missing, which isn't necessarily a problem as
             # drivers are loaded lazily. Only missing libraries are treated as errors.
@@ -121,7 +125,7 @@ pub fn build_init_gpu_helper(
                 exit 1
             fi
             awk '$2 == "=>" { print $1, $3 }' /tmp/ldd.txt | while read -r name path; do
-                cp -L "$path" "/out/gpu.tmp/lib/$name"
+                cp -pL "$path" "/out/gpu.tmp/lib/$name"
             done
         done
         cp /out/cargo-target/release/init-gpu-helper /out/gpu.tmp/
@@ -226,7 +230,7 @@ pub fn build_init_gpu_helper(
         result
     })?;
 
-    if !stamp.is_file() || !output.firmware.is_dir() {
+    if !output.executable.is_file() || !output.firmware.is_dir() {
         bar.abandon_with_message("failed");
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -240,8 +244,10 @@ pub fn build_init_gpu_helper(
 
 /// Outcome of [`build_init_gpu_helper`].
 pub struct InitGpuHelperBuildOutput {
-    /// Directory to copy to `gpu` on the boot partition.
-    pub gpu: PathBuf,
+    /// Executable to copy to `gpu/init-gpu-helper` on the boot partition.
+    pub executable: PathBuf,
+    /// Directory to copy to `gpu/lib` on the boot partition.
+    pub libraries: PathBuf,
     /// Directory to copy to `firmware` on the boot partition.
     pub firmware: PathBuf,
 }
