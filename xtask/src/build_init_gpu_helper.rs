@@ -86,13 +86,18 @@ pub fn build_init_gpu_helper(
     // Runs inside of the container, with the project root mounted read-only at `/src` and
     // `out_dir` mounted at `/out`. The Cargo target directory is kept in `/out` so that
     // subsequent builds are incremental.
-    // `lddtree -l` prints the paths of the given files, of the dynamic loader, and of all the
-    // shared libraries that they depend on, recursively. `cp -L` copies the content of symbolic
-    // links rather than the links themselves, so each library ends up as a regular file named
-    // after the name under which it is looked up.
+    // Rust links executables statically by default on musl targets, but a static executable can't
+    // load the Vulkan drivers and can't be started through the dynamic loader.
+    // `ldd` is the musl dynamic loader itself, and thus finds the exact same shared libraries as
+    // when the helper runs. It prints one `name => path` line for each shared library that the
+    // given file depends on, recursively. `cp -L` copies the content of symbolic links rather than
+    // the links themselves, so each library ends up as a regular file named after the name under
+    // which it is looked up. The dynamic loader is copied explicitly, as `init` executes it
+    // directly.
     let script = r#"
         set -e
         export CARGO_TARGET_DIR=/out/cargo-target
+        export RUSTFLAGS="-C target-feature=-crt-static"
         cargo build --release --locked --manifest-path /src/init-gpu-helper/Cargo.toml
 
         rm -rf /out/firmware.tmp
@@ -107,11 +112,18 @@ pub fn build_init_gpu_helper(
 
         rm -rf /out/gpu.tmp
         mkdir -p /out/gpu.tmp/lib
-        for file in $(lddtree -l /out/cargo-target/release/init-gpu-helper /usr/lib/libvulkan_*.so | sort -u); do
-            cp -L "$file" /out/gpu.tmp/lib/
+        cp -L /lib/ld-musl-*.so.1 /usr/lib/libvulkan_*.so /out/gpu.tmp/lib/
+        for file in /out/cargo-target/release/init-gpu-helper /usr/lib/libvulkan_*.so; do
+            # `ldd` also fails if a symbol is missing, which isn't necessarily a problem as
+            # drivers are loaded lazily. Only missing libraries are treated as errors.
+            ldd "$file" > /tmp/ldd.txt 2>&1 || true
+            if grep "Error loading shared library" /tmp/ldd.txt; then
+                exit 1
+            fi
+            awk '$2 == "=>" { print $1, $3 }' /tmp/ldd.txt | while read -r name path; do
+                cp -L "$path" "/out/gpu.tmp/lib/$name"
+            done
         done
-        # `lddtree -l` also prints the executable itself.
-        rm -f /out/gpu.tmp/lib/init-gpu-helper
         cp /out/cargo-target/release/init-gpu-helper /out/gpu.tmp/
         rm -rf /out/gpu
         mv /out/gpu.tmp /out/gpu
