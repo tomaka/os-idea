@@ -1,4 +1,6 @@
-FROM --platform=amd64 ubuntu:24.04
+# This is the digest of the amd64 image of Ubuntu 24.04. See `build_image` in `build_kernel.rs` for
+# why the tag isn't enough.
+FROM ubuntu@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
 
 ENV DEBIAN_FRONTEND=noninteractive
 

@@ -42,9 +42,17 @@ pub fn build_init_gpu_helper(
         .join("target")
         .join("init-gpu-helper")
         .join(target.name());
-    let docker_platform = match target {
-        Target::X86_64 => "amd64",
-        Target::Aarch64 => "arm64",
+    // The digests are the ones of the images of `alpine:3.23` for each platform, as printed by
+    // `docker buildx imagetools inspect alpine:3.23`.
+    let (docker_platform, alpine_digest) = match target {
+        Target::X86_64 => (
+            "amd64",
+            "sha256:644c1ad8fc45cc581ab1b5ea7ec1bebc9b037fd4801ad697ca124deb3f9c9332",
+        ),
+        Target::Aarch64 => (
+            "arm64",
+            "sha256:5dda816445facf5f7282dc7689a333278834c74265ba25db2e2eb90509e3a9dd",
+        ),
     };
     let image_tag = format!("init-gpu-helper-builder:{}", target.name());
     let output = InitGpuHelperBuildOutput {
@@ -119,6 +127,7 @@ pub fn build_init_gpu_helper(
             include_bytes!("../init-gpu-helper-Dockerfile"),
             image_tag.clone(),
             docker_platform,
+            &[("ALPINE_DIGEST", alpine_digest)],
         )
         .await?;
 

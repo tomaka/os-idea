@@ -96,6 +96,7 @@ pub fn build_kernel(
             include_bytes!("../kernel-builder-Dockerfile"),
             "kernel-builder:latest".to_string(),
             "amd64",
+            &[],
         )
         .await?;
         bar.set_message("building kernel");
@@ -202,7 +203,13 @@ pub fn is_up_to_date(output: &Path, inputs: &[PathBuf]) -> Result<bool, io::Erro
 }
 
 /// Builds a Docker image from the given Dockerfile for the given Docker platform (such as
-/// `amd64` or `arm64`), and gives it the given image tag.
+/// `amd64` or `arm64`), and gives it the given image tag. `build_args` contains the names and values
+/// of the `ARG`s of the Dockerfile.
+///
+/// The Dockerfile must refer to its base image through the digest of the image specific to
+/// `platform`, rather than through a tag. The classic builder of Docker, which is the one used here,
+/// can ignore the requested platform if the tag is already present locally for another platform, and
+/// build an image for the wrong platform. See <https://github.com/moby/moby/issues/47823>.
 ///
 /// Must be called from within a tokio runtime.
 ///
@@ -214,6 +221,7 @@ pub async fn build_image(
     dockerfile_content: &[u8],
     image_tag: String,
     platform: &str,
+    build_args: &[(&str, &str)],
 ) -> Result<(), io::Error> {
     let mut header = tar::Header::new_gnu();
     header.set_size(0);
@@ -240,6 +248,12 @@ pub async fn build_image(
                 t: Some(image_tag),
                 platform: platform.to_string(),
                 dockerfile: "Dockerfile".to_string(),
+                buildargs: Some(
+                    build_args
+                        .iter()
+                        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                        .collect(),
+                ),
                 rm: true,
                 ..Default::default()
             },

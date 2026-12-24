@@ -6,8 +6,10 @@
 # the Alpine release.
 #
 # The platform of the image, which is the architecture that `init-gpu-helper` is built for, is
-# chosen by `xtask`.
-FROM alpine:3.23
+# chosen by `xtask`, which passes the digest of the image of Alpine 3.23 for this platform. See
+# `build_image` in `build_kernel.rs` for why the tag isn't enough.
+ARG ALPINE_DIGEST
+FROM alpine@${ALPINE_DIGEST}
 
 RUN apk add --no-cache \
     gcc \
