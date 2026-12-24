@@ -90,9 +90,13 @@ pub fn build_init_gpu_helper(
     // shared libraries that they depend on, recursively. `cp -L` copies the content of symbolic
     // links rather than the links themselves, so each library ends up as a regular file named
     // after the name under which it is looked up.
+    // Rust links executables statically by default on musl targets, but a static executable can't
+    // load the Vulkan drivers and can't be started through the dynamic loader. The dynamic loader
+    // is copied explicitly, as `init` executes it directly.
     let script = r#"
         set -e
         export CARGO_TARGET_DIR=/out/cargo-target
+        export RUSTFLAGS="-C target-feature=-crt-static"
         cargo build --release --locked --manifest-path /src/init-gpu-helper/Cargo.toml
 
         rm -rf /out/firmware.tmp
@@ -110,6 +114,7 @@ pub fn build_init_gpu_helper(
         for file in $(lddtree -l /out/cargo-target/release/init-gpu-helper /usr/lib/libvulkan_*.so | sort -u); do
             cp -L "$file" /out/gpu.tmp/lib/
         done
+        cp -L /lib/ld-musl-*.so.1 /out/gpu.tmp/lib/
         # `lddtree -l` also prints the executable itself.
         rm -f /out/gpu.tmp/lib/init-gpu-helper
         cp /out/cargo-target/release/init-gpu-helper /out/gpu.tmp/
