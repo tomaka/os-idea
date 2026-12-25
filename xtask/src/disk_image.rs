@@ -17,7 +17,7 @@ use std::{
 ///   `gpu_firmware_dir` in `firmware`.
 /// - Then, the base image is copied to `disk_image_path`, and the programs compiled from this
 ///   repository are added to the copy: the `initramfs.cpio.gz` containing `init`,
-///   `gpu/init-gpu-helper`, and the Wasm programs at the root.
+///   `init2.wasm`, `gpu/init-gpu-helper`, and the Wasm programs at the root.
 ///
 /// The base image is kept in `base_image_dir`, and the first step is skipped if none of the files
 /// that the base image contains has changed since it was created. Files are considered as
@@ -38,6 +38,7 @@ pub fn build_disk_image(
     kernel_file_path: impl AsRef<Path>,
     kernel_modules_dir: impl AsRef<Path>,
     init_program_path: impl AsRef<Path>,
+    init2_program: Vec<u8>,
     gpu_helper_path: impl AsRef<Path>,
     gpu_libraries_dir: impl AsRef<Path>,
     gpu_firmware_dir: impl AsRef<Path>,
@@ -146,6 +147,10 @@ pub fn build_disk_image(
         (
             String::from("initramfs.cpio.gz"),
             FileContent::Memory(initramfs(&fs::read(init_program_path)?)),
+        ),
+        (
+            String::from("init2.wasm"),
+            FileContent::Memory(init2_program),
         ),
         (
             String::from("gpu/init-gpu-helper"),
