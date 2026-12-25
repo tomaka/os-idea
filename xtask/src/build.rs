@@ -13,7 +13,8 @@ pub struct BuildOutput {
     pub kernel_modules: PathBuf,
     /// Path to the init ramdisk.
     pub init: PathBuf,
-    /// Wasm program that starts the other Wasm programs. See [`build_init2::build_init2`].
+    /// Wasm program that starts the other Wasm programs. See
+    /// [`start_programs_document_exec::build_init2`].
     pub init2: Vec<u8>,
     /// Path to the `init-gpu-helper` executable.
     pub gpu_helper: PathBuf,
@@ -119,8 +120,8 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
     .map(|interface| (interface, init_public_key.to_bytes()))
     .collect::<BTreeMap<_, _>>();
 
-    let init2 =
-        build_init2::build_init2(&startup_programs, &system_programs).unwrap_or_else(|err| {
+    let init2 = start_programs_document_exec::build_init2(&startup_programs, &system_programs)
+        .unwrap_or_else(|err| {
             panic!(
                 "invalid list of startup programs: {}",
                 startup_programs_document::Diagnostic {

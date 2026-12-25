@@ -181,18 +181,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "build-init2"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "interface-bindings",
- "program-mailbox",
- "startup-programs-document",
- "wasm-encoder 0.263.0",
- "wasmi",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1474,6 +1462,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "start-programs-document-exec"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "interface-bindings",
+ "program-mailbox",
+ "startup-programs-document",
+ "wasm-encoder 0.263.0",
+ "wasmi",
+]
+
+[[package]]
 name = "startup-programs-document"
 version = "0.1.0"
 dependencies = [
@@ -2273,7 +2273,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bollard",
- "build-init2",
  "clap",
  "cpio",
  "fatfs",
@@ -2284,6 +2283,7 @@ dependencies = [
  "indicatif",
  "interface-bindings",
  "rand",
+ "start-programs-document-exec",
  "startup-programs-document",
  "tar",
  "tempfile",

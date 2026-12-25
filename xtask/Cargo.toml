@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 blake3 = "1.8.7"
 bollard = { version = "0.21.0", default-features = false, features = ["pipe"] }
-build-init2 = { path = "../build-init2" }
 clap = { version = "4.6.10", features = ["derive"] }
 cpio = "0.4.1"
 fatfs = "0.3.6"
@@ -17,6 +16,7 @@ gpt = "4.0"
 indicatif = "0.18"
 interface-bindings = { path = "../interface-bindings" }
 rand = "0.10.3"
+start-programs-document-exec = { path = "../start-programs-document-exec" }
 startup-programs-document = { path = "../startup-programs-document" }
 tar = "0.4.45"
 tempfile = "3"
