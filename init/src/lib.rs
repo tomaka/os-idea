@@ -429,10 +429,67 @@ pub fn run(config: Config) -> ! {
                             }
                             // The request is never answered if the program can't be found.
                             Err(executor_interface::StartProgramError::Unavailable(_)) => continue,
-                            Err(_) => {
-                                executor_interface::bindings::executor::StartFailed { tag: () }
+                            Err(
+                                executor_interface::StartProgramError::OutOfMemory
+                                | executor_interface::StartProgramError::Compile(
+                                    executor::ModuleBuilderError::Vm(
+                                        executor::low_level_vm::Error::Allocation,
+                                    ),
+                                )
+                                | executor_interface::StartProgramError::Instantiate(
+                                    executor::InstanceBuilderError::Vm(
+                                        executor::low_level_vm::Error::Allocation,
+                                    ),
+                                ),
+                            ) => {
+                                executor_interface::bindings::executor::OutOfMemory { tag: () }
                                     .encode_into(|bytes| response.extend_from_slice(bytes));
                             }
+                            Err(
+                                executor_interface::StartProgramError::Compile(_)
+                                | executor_interface::StartProgramError::Instantiate(
+                                    executor::InstanceBuilderError::Vm(_),
+                                ),
+                            ) => {
+                                executor_interface::bindings::executor::InvalidProgram { tag: () }
+                                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                            }
+                            Err(executor_interface::StartProgramError::MissingInterface {
+                                interface,
+                            }) => {
+                                executor_interface::bindings::executor::InterfaceNotBound {
+                                    tag: (),
+                                    interface,
+                                }
+                                .encode_into(|bytes| response.extend_from_slice(bytes));
+                            }
+                            // `MissingInterfaceHandler` happens if the interface is bound to
+                            // `init`, but `init` doesn't implement it.
+                            Err(executor_interface::StartProgramError::Instantiate(
+                                executor::InstanceBuilderError::NativeInterfaceHandler {
+                                    interface,
+                                }
+                                | executor::InstanceBuilderError::UnknownInterfaceHandler {
+                                    interface,
+                                    ..
+                                }
+                                | executor::InstanceBuilderError::MissingInterfaceHandler {
+                                    interface,
+                                },
+                            )) => {
+                                executor_interface::bindings::executor::InvalidInterfaceHandler {
+                                    tag: (),
+                                    interface,
+                                }
+                                .encode_into(|bytes| response.extend_from_slice(bytes));
+                            }
+                            // The interfaces come from a map, and the public key is random.
+                            Err(executor_interface::StartProgramError::Instantiate(
+                                executor::InstanceBuilderError::DuplicateInterfaceHandler {
+                                    ..
+                                }
+                                | executor::InstanceBuilderError::DuplicatePublicKey,
+                            )) => unreachable!(),
                         }
                         executor.respond_native(
                             &executor_interface::bindings::executor::HASH,

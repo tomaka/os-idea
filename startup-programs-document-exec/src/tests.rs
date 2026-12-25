@@ -14,9 +14,9 @@ fn fuzz() {
         started: Vec<executor::StartRequest>,
         /// Index in `started` of the request that must fail, if any.
         failure: Option<usize>,
-        /// `true` if the failure is a response indicating that the program can't be started,
-        /// `false` if it is due to the termination of the handler.
-        failure_response: bool,
+        /// Response indicating the reason of the failure, or `None` if the failure is due to the
+        /// termination of the handler.
+        failure_response: Option<executor::StartResponse>,
         /// Messages waiting to be delivered by `wait_for_message`.
         messages: VecDeque<Vec<u8>>,
     }
@@ -109,7 +109,27 @@ fn fuzz() {
             &engine,
             State {
                 failure,
-                failure_response: picks[3] % 2 == 0,
+                failure_response: match picks[3] % 5 {
+                    0 => Some(executor::StartResponse::InvalidProgram(
+                        executor::InvalidProgram { tag: () },
+                    )),
+                    1 => Some(executor::StartResponse::OutOfMemory(
+                        executor::OutOfMemory { tag: () },
+                    )),
+                    2 => Some(executor::StartResponse::InterfaceNotBound(
+                        executor::InterfaceNotBound {
+                            tag: (),
+                            interface: [0xc0; 32],
+                        },
+                    )),
+                    3 => Some(executor::StartResponse::InvalidInterfaceHandler(
+                        executor::InvalidInterfaceHandler {
+                            tag: (),
+                            interface: [0xc0; 32],
+                        },
+                    )),
+                    _ => None,
+                },
                 ..State::default()
             },
         );
@@ -147,14 +167,13 @@ fn fuzz() {
                             program: public_key,
                         }
                         .encode_into(|bytes| response.extend_from_slice(bytes));
-                    } else if state.failure_response {
-                        executor::StartFailed { tag: () }
-                            .encode_into(|bytes| response.extend_from_slice(bytes));
+                    } else if let Some(failure_response) = state.failure_response.clone() {
+                        failure_response.encode_into(|bytes| response.extend_from_slice(bytes));
                     }
                     let mut message = Vec::new();
                     Delivery {
                         sender_public_key: &[0xee; 32],
-                        kind: if failed && !state.failure_response {
+                        kind: if failed && state.failure_response.is_none() {
                             DeliveryKind::HandlerTerminated { id }
                         } else {
                             DeliveryKind::Response { id }
