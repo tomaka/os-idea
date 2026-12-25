@@ -110,6 +110,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
     // All the interfaces built in the system are implemented by `init`. This list must match the
     // interfaces that `init` registers.
     let system_programs = [
+        executor::HASH,
         message_tunneling::HASH,
         random::HASH,
         realtime_clock::HASH,

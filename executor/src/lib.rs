@@ -1472,6 +1472,15 @@ pub struct Module<TCodeAlloc: Allocator> {
     used_interfaces: Arc<[[u8; 32]]>,
 }
 
+impl<TCodeAlloc: Allocator> Module<TCodeAlloc> {
+    /// Returns the interfaces that the module sends requests or notifications on, in no
+    /// particular order and without duplicates.
+    #[inline]
+    pub fn used_interfaces_unordered(&self) -> impl ExactSizeIterator<Item = &[u8; 32]> {
+        self.used_interfaces.iter()
+    }
+}
+
 impl<TCodeAlloc: Allocator> Clone for Module<TCodeAlloc> {
     #[inline]
     fn clone(&self) -> Self {
