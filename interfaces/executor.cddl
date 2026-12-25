@@ -1,13 +1,25 @@
 message =
     [ start-request, start-response ]
 
+; Starts a program. If no program with the given hash can be found, the request isn't answered.
 start-request = [
     bytes .size 32,     ; BLAKE3 hash
     interfaces
 ]
 
-start-response = [
-    bytes .size 32     ; Public key of the spawned program
+start-response = program-started / start-failed
+
+program-started = [
+    tag: 0,
+    ; Public key of the spawned program.
+    program: bytes .size 32,
+]
+
+; The program has been found but can't be started. For example, it is malformed, there isn't enough
+; memory, it uses an interface that isn't in `interfaces`, or the handler of an interface doesn't
+; exist.
+start-failed = [
+    tag: 1,
 ]
 
 interfaces = {

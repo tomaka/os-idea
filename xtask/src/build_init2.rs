@@ -95,6 +95,18 @@ pub fn build_init2(
         .unwrap_or_else(|_| unreachable!())
         .cast_signed();
 
+    // Length of a message containing a successful response: the public key of the sender takes 34
+    // bytes, the kind of message and the identifier of the request 1 byte each, and the length of
+    // the response 2 bytes. See the `program-mailbox` crate.
+    let mut success_len = 38i32;
+    executor::ProgramStarted {
+        tag: (),
+        program: [0; 32],
+    }
+    .encode_into(|bytes| {
+        success_len += i32::try_from(bytes.len()).unwrap_or_else(|_| unreachable!());
+    });
+
     let mut types = wasm_encoder::TypeSection::new();
     // Type of `request`.
     types.ty().function([wasm_encoder::ValType::I32; 3], []);
@@ -160,9 +172,10 @@ pub fn build_init2(
             .i32_const(i32::from(RESPONSE_BUFFER_LEN))
             .call(1)
             .local_tee(0)
-            // Trap if the message didn't fit in the buffer, in which case nothing was written.
-            .i32_const(i32::from(RESPONSE_BUFFER_LEN))
-            .i32_gt_u()
+            // Trap if the message doesn't have the length of a successful response. This is the case
+            // if the program couldn't be started, or if the message didn't fit in the buffer.
+            .i32_const(success_len)
+            .i32_ne()
             .if_(wasm_encoder::BlockType::Empty)
             .unreachable()
             .end()
@@ -281,6 +294,9 @@ mod tests {
             started: Vec<executor::StartRequest>,
             /// Index in `started` of the request that must fail, if any.
             failure: Option<usize>,
+            /// `true` if the failure is a response indicating that the program can't be started,
+            /// `false` if it is due to the termination of the handler.
+            failure_response: bool,
             /// Messages waiting to be delivered by `wait_for_message`.
             messages: VecDeque<Vec<u8>>,
         }
@@ -375,6 +391,7 @@ mod tests {
                 &engine,
                 State {
                     failure,
+                    failure_response: picks[3] % 2 == 0,
                     ..State::default()
                 },
             );
@@ -407,18 +424,26 @@ mod tests {
                             *blake3::hash(format!("key {}", state.started.len()).as_bytes())
                                 .as_bytes();
                         let mut response = Vec::new();
-                        executor::StartResponse(public_key)
-                            .encode_into(|bytes| response.extend_from_slice(bytes));
                         let failed = state.failure == Some(state.started.len());
+                        if !failed {
+                            executor::ProgramStarted {
+                                tag: (),
+                                program: public_key,
+                            }
+                            .encode_into(|bytes| response.extend_from_slice(bytes));
+                        } else if state.failure_response {
+                            executor::StartFailed { tag: () }
+                                .encode_into(|bytes| response.extend_from_slice(bytes));
+                        }
                         let mut message = Vec::new();
                         Delivery {
                             sender_public_key: &[0xee; 32],
-                            kind: if failed {
+                            kind: if failed && !state.failure_response {
                                 DeliveryKind::HandlerTerminated { id }
                             } else {
                                 DeliveryKind::Response { id }
                             },
-                            message: if failed { &[] } else { &response },
+                            message: &response,
                         }
                         .encode_into(|bytes| message.extend_from_slice(bytes));
                         state.messages.push_back(message);

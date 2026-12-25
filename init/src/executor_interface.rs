@@ -27,7 +27,10 @@ pub fn start_program(
     path: &Path,
     interfaces: &BTreeMap<[u8; 32], [u8; 32]>,
 ) -> Result<[u8; 32], StartProgramError> {
-    let wasm = std::fs::read(path).map_err(StartProgramError::Read)?;
+    let wasm = std::fs::read(path).map_err(|err| match err.kind() {
+        std::io::ErrorKind::OutOfMemory => StartProgramError::OutOfMemory,
+        _ => StartProgramError::Unavailable(err),
+    })?;
     let module = executor::ModuleBuilder::new(&wasm, Mmap::read_write_exec())
         .build()
         .map_err(StartProgramError::Compile)?;
@@ -60,7 +63,10 @@ pub fn start_program(
         x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(private_key)).to_bytes();
 
     // Wasm stack of 1 MiB.
-    let mut stack = Vec::with_capacity_in(131_072, Mmap::read_write());
+    let mut stack = Vec::new_in(Mmap::read_write());
+    stack
+        .try_reserve_exact(131_072)
+        .map_err(|_| StartProgramError::OutOfMemory)?;
     stack.resize(131_072, 0u64);
     let mut instance = executor::InstanceBuilder::new(
         &module,
@@ -84,8 +90,10 @@ pub fn start_program(
 /// Error returned by [`start_program`].
 #[derive(Debug)]
 pub enum StartProgramError {
-    /// Failed to read the program from the disk.
-    Read(std::io::Error),
+    /// The program doesn't exist on the disk or can't be read.
+    Unavailable(std::io::Error),
+    /// Not enough memory to load the program or to allocate its stack.
+    OutOfMemory,
     /// Failed to compile the program.
     Compile(executor::ModuleBuilderError),
     /// The program uses an interface that it hasn't been given access to.
@@ -102,7 +110,8 @@ pub enum StartProgramError {
 impl fmt::Display for StartProgramError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StartProgramError::Read(err) => write!(f, "failed to read: {err}"),
+            StartProgramError::Unavailable(err) => write!(f, "failed to read: {err}"),
+            StartProgramError::OutOfMemory => write!(f, "not enough memory"),
             StartProgramError::Compile(err) => write!(f, "failed to compile: {err}"),
             StartProgramError::MissingInterface { interface } => {
                 write!(f, "no handler provided for interface: ")?;
@@ -150,7 +159,7 @@ mod tests {
         // The file doesn't exist yet.
         assert!(matches!(
             start_program(&executor, NATIVE_PUBLIC_KEY, &path, &BTreeMap::new()),
-            Err(StartProgramError::Read(_))
+            Err(StartProgramError::Unavailable(_))
         ));
 
         // Public keys of the programs that have been started.

@@ -54,10 +54,6 @@ struct Timex {
 pub struct Config {
     /// Secret key of the program.
     pub secret_key: [u8; 32],
-
-    /// Messages initially delivered to the implementer of the `executor` interface.
-    /// Contains zero or more messages concatenated together with no separator in-between.
-    pub initial_executor_messages: &'static [u8],
 }
 
 /// Entry point of the init program. Starts `init2.wasm`, which is found on the boot partition and is
@@ -413,27 +409,37 @@ pub fn run(config: Config) -> ! {
                         path.push_str(".wasm");
 
                         // TODO: this blocks all the programs while the new one is being compiled
-                        match executor_interface::start_program(
+                        let outcome = executor_interface::start_program(
                             &executor,
                             x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
                             std::path::Path::new(&path),
                             &interfaces,
-                        ) {
-                            Ok(public_key) => {
-                                let mut response = Vec::new();
-                                executor_interface::bindings::executor::StartResponse(public_key)
-                                    .encode_into(|bytes| response.extend_from_slice(bytes));
-                                executor.respond_native(
-                                    &executor_interface::bindings::executor::HASH,
-                                    &sender,
-                                    id,
-                                    response,
-                                );
-                            }
-                            // TODO: the interface has no way to report a failure, and the request
-                            // is thus never answered
-                            Err(err) => println!("Failed to start {path}: {err}"),
+                        );
+                        if let Err(err) = &outcome {
+                            println!("Failed to start {path}: {err}");
                         }
+                        let mut response = Vec::new();
+                        match outcome {
+                            Ok(program) => {
+                                executor_interface::bindings::executor::ProgramStarted {
+                                    tag: (),
+                                    program,
+                                }
+                                .encode_into(|bytes| response.extend_from_slice(bytes));
+                            }
+                            // The request is never answered if the program can't be found.
+                            Err(executor_interface::StartProgramError::Unavailable(_)) => continue,
+                            Err(_) => {
+                                executor_interface::bindings::executor::StartFailed { tag: () }
+                                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                            }
+                        }
+                        executor.respond_native(
+                            &executor_interface::bindings::executor::HASH,
+                            &sender,
+                            id,
+                            response,
+                        );
                     }
                     // TODO: kill the sender?
                     Err(err) => println!("Invalid executor request: {err:?}"),

@@ -2,7 +2,6 @@ use crate::{
     Target, build_init, build_init_gpu_helper, build_init2, build_kernel, build_wasm_programs,
 };
 use alloc::collections::BTreeMap;
-use core::iter;
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -134,20 +133,11 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
             )
         });
 
-    let messages = iter::once(executor::StartRequest(
-        [0; 32],
-        executor::Interfaces(Default::default()),
-    ));
-
     let init = build_init::build_init(
         multi,
         build_init::Config {
             target,
             secret_key: *init_secret_key.as_bytes(),
-            initial_executor_messages: messages.fold(Vec::new(), |mut out_buffer, message| {
-                message.encode_into(|slice| out_buffer.extend_from_slice(slice));
-                out_buffer
-            }),
         },
     );
     overall.inc(1);
