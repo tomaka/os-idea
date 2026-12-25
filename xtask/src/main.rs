@@ -7,7 +7,6 @@ use std::{
 
 mod build;
 mod build_init;
-mod build_init2;
 mod build_init_gpu_helper;
 mod build_kernel;
 mod build_wasm_programs;
