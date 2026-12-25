@@ -1,13 +1,13 @@
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::{fmt, ops::Range};
-use startup_programs::Handler;
+use startup_programs_document::Handler;
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 
 /// Generates a Wasm program that starts all the programs of the given document, by sending
 /// requests on the `executor` interface.
 ///
-/// See the documentation of the `startup_programs` crate for the format of the document.
+/// See the documentation of the `startup_programs_document` crate for the format of the document.
 ///
 /// `system_programs` contains, for each interface implemented by a program built in the system,
 /// the public key of that program.
@@ -26,7 +26,8 @@ pub fn build_init2(
     // Size of the buffer where the responses are written. Much larger than any valid response.
     const RESPONSE_BUFFER_LEN: u16 = 256;
 
-    let document = startup_programs::parse(document).map_err(BuildInit2Error::InvalidDocument)?;
+    let document =
+        startup_programs_document::parse(document).map_err(BuildInit2Error::InvalidDocument)?;
     let programs = document
         .programs_by_start_order()
         .map_err(BuildInit2Error::InvalidDocument)?;
@@ -224,11 +225,11 @@ pub fn build_init2(
 /// Error returned by [`build_init2`].
 ///
 /// The implementation of `Display` doesn't mention the location of the error. Use
-/// [`startup_programs::Diagnostic`] in order to show it.
+/// [`startup_programs_document::Diagnostic`] in order to show it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildInit2Error {
     /// The document can't be parsed or isn't valid.
-    InvalidDocument(startup_programs::Error),
+    InvalidDocument(startup_programs_document::Error),
     /// The document binds an interface to the system, but no program built in the system
     /// implements this interface.
     UnknownSystemProgram {

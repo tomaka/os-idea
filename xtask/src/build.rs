@@ -125,7 +125,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
         build_init2::build_init2(&startup_programs, &system_programs).unwrap_or_else(|err| {
             panic!(
                 "invalid list of startup programs: {}",
-                startup_programs::Diagnostic {
+                startup_programs_document::Diagnostic {
                     source: &startup_programs,
                     span: err.span(),
                     message: &err,

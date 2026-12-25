@@ -16,7 +16,7 @@ gpt = "4.0"
 indicatif = "0.18"
 interface-bindings = { path = "../interface-bindings" }
 rand = "0.10.3"
-startup-programs = { path = "../startup-programs" }
+startup-programs-document = { path = "../startup-programs-document" }
 tar = "0.4.45"
 tempfile = "3"
 tokio = { version = "1.52", features = ["rt-multi-thread"] }

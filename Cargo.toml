@@ -6,7 +6,7 @@ members = [
     "interface-bindings",
     "interface-parser",
     "program-mailbox",
-    "startup-programs",
+    "startup-programs-document",
     "wasi-to-redshirt",
     "wat-to-wasm",
     "xtask"
