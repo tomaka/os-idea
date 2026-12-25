@@ -1,6 +1,7 @@
 extern crate alloc;
 
 mod alloc_mmap;
+mod executor_interface;
 mod gpu;
 mod kernel_modules;
 mod message_tunneling;
@@ -53,13 +54,11 @@ struct Timex {
 pub struct Config {
     /// Secret key of the program.
     pub secret_key: [u8; 32],
-
-    /// Messages initially delivered to the implementer of the `executor` interface.
-    /// Contains zero or more messages concatenated together with no separator in-between.
-    pub initial_executor_messages: &'static [u8],
 }
 
-/// Entry point of the init program. Runs the available programs and then pauses forever.
+/// Entry point of the init program. Starts `init2.wasm`, which is found on the boot partition and is
+/// expected to start all the other programs through the `executor` interface, then runs the programs
+/// forever.
 pub fn run(config: Config) -> ! {
     // The programs are stored on the boot partition, which is mounted read-only at `/boot`.
     // In order to find it, mount `sysfs` and `devtmpfs`, then look for the block device whose
@@ -164,9 +163,6 @@ pub fn run(config: Config) -> ! {
         })
         .collect::<Vec<_>>();
 
-    let available_programs = scan_available_programs_unordered(std::path::Path::new("/boot"))
-        .collect::<hashbrown::HashSet<_, fnv::FnvBuildHasher>>();
-
     let secret_key = x25519_dalek::StaticSecret::from(config.secret_key);
 
     println!("Hello world");
@@ -190,6 +186,12 @@ pub fn run(config: Config) -> ! {
     // `init` itself is the handler of the interfaces implemented natively.
     let executor = {
         let mut executor_builder = executor::ExecutorBuilder::new();
+        executor_builder
+            .register_native_interface(
+                executor_interface::bindings::executor::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
         executor_builder
             .register_native_interface(
                 timer_interface::timer::HASH,
@@ -230,62 +232,18 @@ pub fn run(config: Config) -> ! {
         executor_builder.build()
     };
 
-    // Instantiate each available program.
-    for program in &available_programs {
-        let mut path = String::from("/boot/");
-        for byte in program {
-            path.push_str(&format!("{byte:02x}"));
-        }
-        path.push_str(".wasm");
-
-        let wasm = match std::fs::read(&path) {
-            Ok(wasm) => wasm,
-            Err(err) => {
-                println!("Program {path}: failed to read: {err}");
-                continue;
-            }
-        };
-
-        let module = match executor::ModuleBuilder::new(&wasm, alloc_mmap::Mmap::read_write_exec())
-            .build()
-        {
-            Ok(module) => module,
-            Err(err) => {
-                println!("Program {path}: failed to compile: {err}");
-                continue;
-            }
-        };
-
-        // TODO: the private key should be generated when the program is launched for
-        // the first time, and then persisted
-        let mut private_key = [0u8; 32];
-        // SAFETY: `private_key` is a valid writable buffer of the given length.
-        if let Err(err) = unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::getrandom,
-                private_key.as_mut_ptr(),
-                private_key.len(),
-                0
-            )
-        } {
-            println!("Program {path}: failed to generate private key: {err}");
-            continue;
-        }
-        let public_key =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(private_key));
-
-        // Wasm stack of 1 MiB.
-        let mut stack = Vec::with_capacity_in(131_072, alloc_mmap::Mmap::read_write());
-        stack.resize(131_072, 0u64);
-        let instance = executor::InstanceBuilder::new(
-            &module,
-            public_key.to_bytes(),
-            stack.into_boxed_slice(),
-            alloc_mmap::Mmap::read_write(),
-        );
-        if let Err(err) = instance.build(&executor) {
-            println!("Program {path}: failed to instantiate: {err}");
-        }
+    // `init2.wasm` is the only program started by `init` itself. It only has access to the
+    // `executor` interface.
+    if let Err(err) = executor_interface::start_program(
+        &executor,
+        x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+        std::path::Path::new("/boot/init2.wasm"),
+        &alloc::collections::BTreeMap::from([(
+            executor_interface::bindings::executor::HASH,
+            x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+        )]),
+    ) {
+        println!("Failed to start /boot/init2.wasm: {err}");
     }
 
     // Requests sent on the timer interface and not answered yet, indexed by the moment when
@@ -431,6 +389,68 @@ pub fn run(config: Config) -> ! {
                 for helper in &mut gpu_helpers {
                     helper.process_events();
                 }
+            }
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
+            } if interface == executor_interface::bindings::executor::HASH => {
+                match executor_interface::bindings::executor::StartRequest::decode(&message) {
+                    Ok(executor_interface::bindings::executor::StartRequest(
+                        hash,
+                        executor_interface::bindings::executor::Interfaces(interfaces),
+                    )) => {
+                        // The programs are stored at the root of the boot partition.
+                        let mut path = String::from("/boot/");
+                        for byte in hash {
+                            path.push_str(&format!("{byte:02x}"));
+                        }
+                        path.push_str(".wasm");
+
+                        // TODO: this blocks all the programs while the new one is being compiled
+                        let outcome = executor_interface::start_program(
+                            &executor,
+                            x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+                            std::path::Path::new(&path),
+                            &interfaces,
+                        );
+                        if let Err(err) = &outcome {
+                            println!("Failed to start {path}: {err}");
+                        }
+                        let mut response = Vec::new();
+                        match outcome {
+                            Ok(program) => {
+                                executor_interface::bindings::executor::ProgramStarted {
+                                    tag: (),
+                                    program,
+                                }
+                                .encode_into(|bytes| response.extend_from_slice(bytes));
+                            }
+                            // The request is never answered if the program can't be found.
+                            Err(executor_interface::StartProgramError::Unavailable(_)) => continue,
+                            Err(_) => {
+                                executor_interface::bindings::executor::StartFailed { tag: () }
+                                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                            }
+                        }
+                        executor.respond_native(
+                            &executor_interface::bindings::executor::HASH,
+                            &sender,
+                            id,
+                            response,
+                        );
+                    }
+                    // TODO: kill the sender?
+                    Err(err) => println!("Invalid executor request: {err:?}"),
+                }
+            }
+            // The `executor` interface doesn't have any notification.
+            // TODO: kill the sender?
+            executor::RunOutcome::NativeNotification { interface, .. }
+                if interface == executor_interface::bindings::executor::HASH =>
+            {
+                println!("Invalid notification on the executor interface");
             }
             executor::RunOutcome::NativeRequest {
                 interface,
@@ -712,9 +732,9 @@ pub fn run(config: Config) -> ! {
             {
                 println!("Invalid notification on the random interface");
             }
-            // None of the `test`, `realtime-clock`, and `random` interfaces needs to track its
-            // users, and the `timer` and `message-tunneling` interfaces don't need to know when a
-            // user connects.
+            // None of the `executor`, `test`, `realtime-clock`, and `random` interfaces needs to
+            // track its users, and the `timer` and `message-tunneling` interfaces don't need to
+            // know when a user connects.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.
@@ -722,45 +742,4 @@ pub fn run(config: Config) -> ! {
             | executor::RunOutcome::NativeNotification { .. } => unreachable!(),
         }
     }
-}
-
-/// Scans the given directory for files named `<hash>.wasm`, where `<hash>` is the lowercase
-/// hexadecimal representation of 32 bytes, and yields these 32 bytes in no particular order.
-///
-/// Files whose name doesn't match this format are ignored. Errors while reading the directory or
-/// its entries are silently ignored as well.
-pub fn scan_available_programs_unordered(
-    directory: &std::path::Path,
-) -> impl Iterator<Item = [u8; 32]> {
-    std::fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let file_name = entry.file_name();
-            let hex = file_name.as_encoded_bytes().strip_suffix(b".wasm")?;
-            if hex.len() != 64 {
-                return None;
-            }
-
-            let mut hash = [0u8; 32];
-            for (byte, digits) in hash.iter_mut().zip(hex.chunks_exact(2)) {
-                for digit in digits {
-                    let nibble = match digit {
-                        b'0'..=b'9' => digit - b'0',
-                        b'a'..=b'f' => digit - b'a' + 10,
-                        _ => return None,
-                    };
-                    *byte = (*byte << 4) | nibble;
-                }
-            }
-
-            // Checked last in order to avoid a system call for unrelated directory entries.
-            // Note that this follows symbolic links.
-            if !entry.path().is_file() {
-                return None;
-            }
-
-            Some(hash)
-        })
 }

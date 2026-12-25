@@ -7,8 +7,6 @@ pub struct Config {
     pub target: Target,
     /// Secret key embedded in the init program and passed to `init::run()`.
     pub secret_key: [u8; 32],
-    /// Messages embedded in the init program and passed to `init::run()`.
-    pub initial_executor_messages: Vec<u8>,
 }
 
 /// Builds the init program and returns the path to the resulting executable.
@@ -72,11 +70,6 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
     fs::create_dir(tmp.path().join("src"))
         .unwrap_or_else(|err| panic!("failed to create src directory: {err}"));
     fs::write(
-        tmp.path().join("src").join("initial_executor_messages.bin"),
-        &config.initial_executor_messages,
-    )
-    .unwrap_or_else(|err| panic!("failed to write initial_executor_messages.bin: {err}"));
-    fs::write(
         tmp.path().join("src").join("secret_key.bin"),
         config.secret_key,
     )
@@ -85,8 +78,7 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
         tmp.path().join("src").join("main.rs"),
         "fn main() {\n    \
              init::run(init::Config {\n        \
-                 secret_key: *include_bytes!(\"secret_key.bin\"),\n        \
-                 initial_executor_messages: include_bytes!(\"initial_executor_messages.bin\"),\n    \
+                 secret_key: *include_bytes!(\"secret_key.bin\"),\n    \
              })\n\
          }\n",
     )
