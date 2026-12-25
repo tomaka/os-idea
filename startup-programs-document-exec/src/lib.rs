@@ -185,8 +185,8 @@ pub fn build_init2(
             .i32_const(i32::from(RESPONSE_BUFFER_LEN))
             .call(1)
             .local_tee(0)
-            // Trap if the message doesn't have the length of a successful response. This is the case
-            // if the program couldn't be started, or if the message didn't fit in the buffer.
+            // Trap if the message doesn't have the length of a successful response, which includes
+            // the case where it didn't fit in the buffer and nothing was written.
             .i32_const(success_len)
             .i32_ne()
             .if_(wasm_encoder::BlockType::Empty)
@@ -204,6 +204,19 @@ pub fn build_init2(
             })
             .i32_const(2)
             .i32_ne()
+            .if_(wasm_encoder::BlockType::Empty)
+            .unreachable()
+            .end()
+            // The response starts at offset 38 with the header of the array, followed with the tag.
+            // Trap if the tag isn't 0, which indicates that the program has been started. Some of
+            // the other responses have the same length.
+            .i32_const(response_ptr)
+            .i32_load8_u(wasm_encoder::MemArg {
+                offset: 39,
+                align: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
+            })
             .if_(wasm_encoder::BlockType::Empty)
             .unreachable()
             .end();

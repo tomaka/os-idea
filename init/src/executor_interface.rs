@@ -21,6 +21,11 @@ pub mod bindings {
 ///
 /// Returns an error if the program uses an interface that isn't in `interfaces`, even if this
 /// interface is implemented natively. Interfaces that the program doesn't use are allowed.
+///
+/// # Panic
+///
+/// Panics if the kernel fails to provide random bytes, which can't happen on the kernels that this
+/// program runs on.
 pub fn start_program(
     executor: &executor::Executor<Mmap, Mmap, Mmap>,
     native_public_key: [u8; 32],
@@ -58,7 +63,7 @@ pub fn start_program(
             0
         )
     }
-    .map_err(StartProgramError::GeneratePrivateKey)?;
+    .unwrap_or_else(|err| panic!("getrandom failed: {err}"));
     let public_key =
         x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(private_key)).to_bytes();
 
@@ -101,8 +106,6 @@ pub enum StartProgramError {
         /// The offending interface.
         interface: [u8; 32],
     },
-    /// Failed to generate the private key of the instance.
-    GeneratePrivateKey(syscalls::Errno),
     /// Failed to instantiate the program.
     Instantiate(executor::InstanceBuilderError),
 }
@@ -119,9 +122,6 @@ impl fmt::Display for StartProgramError {
                     write!(f, "{byte:02x}")?;
                 }
                 Ok(())
-            }
-            StartProgramError::GeneratePrivateKey(err) => {
-                write!(f, "failed to generate private key: {err}")
             }
             StartProgramError::Instantiate(err) => write!(f, "failed to instantiate: {err}"),
         }

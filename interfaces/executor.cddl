@@ -1,13 +1,21 @@
 message =
     [ start-request, start-response ]
 
-; Starts a program. If no program with the given hash can be found, the request isn't answered.
+; Starts a program.
+;
+; Not finding any program with the given hash isn't a failure: the program waits forever for a source
+; to provide it, and the request isn't answered in the meantime.
 start-request = [
     bytes .size 32,     ; BLAKE3 hash
     interfaces
 ]
 
-start-response = program-started / start-failed
+start-response =
+    program-started /
+    invalid-program /
+    out-of-memory /
+    interface-not-bound /
+    invalid-interface-handler
 
 program-started = [
     tag: 0,
@@ -15,11 +23,27 @@ program-started = [
     program: bytes .size 32,
 ]
 
-; The program has been found but can't be started. For example, it is malformed, there isn't enough
-; memory, it uses an interface that isn't in `interfaces`, or the handler of an interface doesn't
-; exist.
-start-failed = [
+; The program is malformed, or uses features or functions that aren't supported.
+invalid-program = [
     tag: 1,
+]
+
+; There isn't enough memory to start the program.
+out-of-memory = [
+    tag: 2,
+]
+
+; The program uses an interface that isn't in `interfaces`.
+interface-not-bound = [
+    tag: 3,
+    interface: bytes .size 32,
+]
+
+; The handler indicated in `interfaces` for this interface doesn't exist, or can't handle it.
+; TODO: needs further thought as to whether this is actually an error
+invalid-interface-handler = [
+    tag: 4,
+    interface: bytes .size 32,
 ]
 
 interfaces = {
