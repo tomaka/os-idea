@@ -40,6 +40,7 @@ interface-not-bound = [
 ]
 
 ; The handler indicated in `interfaces` for this interface doesn't exist, or can't handle it.
+; TODO: needs further thought as to whether this is actually an error
 invalid-interface-handler = [
     tag: 4,
     interface: bytes .size 32,
