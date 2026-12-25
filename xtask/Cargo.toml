@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 blake3 = "1.8.7"
 bollard = { version = "0.21.0", default-features = false, features = ["pipe"] }
+build-init2 = { path = "../build-init2" }
 clap = { version = "4.6.10", features = ["derive"] }
 cpio = "0.4.1"
 fatfs = "0.3.6"
@@ -22,9 +23,4 @@ tempfile = "3"
 tokio = { version = "1.52", features = ["rt-multi-thread"] }
 uuid = "1"
 wasi-to-redshirt = { path = "../wasi-to-redshirt" }
-wasm-encoder = { version = "0.263.0", default-features = false }
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets"] }
-
-[dev-dependencies]
-program-mailbox = { path = "../program-mailbox" }
-wasmi = "2.0.5"

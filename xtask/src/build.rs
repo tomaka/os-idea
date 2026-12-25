@@ -1,6 +1,4 @@
-use crate::{
-    Target, build_init, build_init_gpu_helper, build_init2, build_kernel, build_wasm_programs,
-};
+use crate::{Target, build_init, build_init_gpu_helper, build_kernel, build_wasm_programs};
 use alloc::collections::BTreeMap;
 use std::{
     ffi::OsStr,
