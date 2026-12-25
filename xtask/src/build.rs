@@ -1,6 +1,12 @@
-use crate::{Target, build_init, build_init_gpu_helper, build_kernel, build_wasm_programs};
+use crate::{
+    Target, build_init, build_init_gpu_helper, build_init2, build_kernel, build_wasm_programs,
+};
+use alloc::collections::BTreeMap;
 use core::iter;
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 /// Outcome of [`build`].
 pub struct BuildOutput {
@@ -10,6 +16,8 @@ pub struct BuildOutput {
     pub kernel_modules: PathBuf,
     /// Path to the init ramdisk.
     pub init: PathBuf,
+    /// Wasm program that starts the other Wasm programs. See [`build_init2::build_init2`].
+    pub init2: Vec<u8>,
     /// Path to the `init-gpu-helper` executable.
     pub gpu_helper: PathBuf,
     /// Path to the directory containing the shared libraries of `init-gpu-helper`. See
@@ -22,13 +30,20 @@ pub struct BuildOutput {
 }
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/message-tunneling.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/test.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/udp.cddl");
 
 /// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs, for the given
 /// target.
 ///
 /// # Panic
 ///
-/// Panics if building the kernel, `init-gpu-helper`, or the Wasm programs fails.
+/// Panics if building the kernel, `init-gpu-helper`, or the Wasm programs fails, or if the list of
+/// programs to start is invalid.
 pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Target) -> BuildOutput {
     let overall = multi.add(indicatif::ProgressBar::new(4));
     overall.set_style(
@@ -55,6 +70,69 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
     let wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
     overall.inc(1);
 
+    // Document that describes the programs to start. It is generated, as the hashes of the programs
+    // are only known after they have been built.
+    // `http3-test` also uses the interfaces that WASI functions are converted to.
+    let mut startup_programs = String::new();
+    for (name, interfaces) in [
+        (
+            "http3-test",
+            &[
+                random::HASH,
+                realtime_clock::HASH,
+                test::HASH,
+                timer::HASH,
+                udp::HASH,
+            ][..],
+        ),
+        ("test", &[test::HASH][..]),
+        ("udp-test", &[test::HASH, udp::HASH][..]),
+    ] {
+        let Some((hash, _)) = wasm_programs
+            .iter()
+            .find(|(_, path)| path.file_stem() == Some(OsStr::new(name)))
+        else {
+            panic!("no Wasm program named {name}")
+        };
+        startup_programs.push_str(&format!(
+            "[programs.{name}]\nhash = \"{}\"\n\n[programs.{name}.interfaces]\n",
+            blake3::Hash::from_bytes(*hash)
+        ));
+        for interface in interfaces {
+            startup_programs.push_str(&format!(
+                "{} = {{ type = \"system\" }}\n",
+                blake3::Hash::from_bytes(*interface)
+            ));
+        }
+        startup_programs.push('\n');
+    }
+
+    // All the interfaces built in the system are implemented by `init`. This list must match the
+    // interfaces that `init` registers.
+    let system_programs = [
+        message_tunneling::HASH,
+        random::HASH,
+        realtime_clock::HASH,
+        test::HASH,
+        timer::HASH,
+        udp::HASH,
+    ]
+    .into_iter()
+    .map(|interface| (interface, init_public_key.to_bytes()))
+    .collect::<BTreeMap<_, _>>();
+
+    let init2 =
+        build_init2::build_init2(&startup_programs, &system_programs).unwrap_or_else(|err| {
+            panic!(
+                "invalid list of startup programs: {}",
+                startup_programs::Diagnostic {
+                    source: &startup_programs,
+                    span: err.span(),
+                    message: &err,
+                }
+            )
+        });
+
     let messages = iter::once(executor::StartRequest(
         [0; 32],
         executor::Interfaces(Default::default()),
@@ -78,6 +156,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
         kernel,
         kernel_modules,
         init,
+        init2,
         gpu_helper,
         gpu_libraries,
         firmware,

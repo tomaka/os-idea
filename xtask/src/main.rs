@@ -1,3 +1,5 @@
+extern crate alloc;
+
 use std::{
     path::{Path, PathBuf},
     process,
@@ -5,6 +7,7 @@ use std::{
 
 mod build;
 mod build_init;
+mod build_init2;
 mod build_init_gpu_helper;
 mod build_kernel;
 mod build_wasm_programs;
@@ -122,6 +125,7 @@ fn main() {
         kernel,
         kernel_modules,
         init,
+        init2,
         gpu_helper,
         gpu_libraries,
         firmware: gpu_firmware,
@@ -134,6 +138,7 @@ fn main() {
         kernel,
         kernel_modules,
         init,
+        init2,
         gpu_helper,
         gpu_libraries,
         gpu_firmware,
