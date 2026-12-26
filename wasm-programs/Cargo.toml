@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "http3-test",
+    "p2p-quic",
     "test",
     "udp-test"
 ]
