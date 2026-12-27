@@ -1,7 +1,13 @@
 # Runs Redshirt on a Scaleway Instance, using OpenTofu.
 #
-# Requires the `SCW_ACCESS_KEY`, `SCW_SECRET_KEY`, and `SCW_DEFAULT_PROJECT_ID` environment
-# variables. From the root of the repository:
+# First, create a file named `terraform.tfvars` next to this one. It is ignored by git, and can also
+# contain any of the other variables below:
+#
+#     access_key = "..."
+#     secret_key = "..."
+#     project_id = "..."
+#
+# Then, from the root of the repository:
 #
 #     cargo run -- build --target x86_64-uefi-qcow2
 #     tofu -chdir=deploy/scaleway init
@@ -21,6 +27,22 @@ terraform {
       version = "~> 2.96"
     }
   }
+}
+
+variable "access_key" {
+  description = "Access key of the Scaleway API key."
+  type        = string
+}
+
+variable "secret_key" {
+  description = "Secret key of the Scaleway API key."
+  type        = string
+  sensitive   = true
+}
+
+variable "project_id" {
+  description = "ID of the Scaleway Project where everything is created."
+  type        = string
 }
 
 variable "zone" {
@@ -46,7 +68,10 @@ locals {
 }
 
 provider "scaleway" {
-  zone = var.zone
+  access_key = var.access_key
+  secret_key = var.secret_key
+  project_id = var.project_id
+  zone       = var.zone
   # A snapshot can only be imported from a bucket of the same region. The region is the zone
   # without its number.
   region = join("-", slice(split("-", var.zone), 0, 2))
