@@ -1,10 +1,10 @@
-use crate::{Target, cargo};
+use crate::{Architecture, cargo};
 use std::{fs, path::Path, path::PathBuf, process};
 
 /// Configuration passed to [`build_init`].
 pub struct Config {
     /// Architecture to build the init program for.
-    pub target: Target,
+    pub architecture: Architecture,
     /// Secret key embedded in the init program and passed to `init::run()`.
     pub secret_key: [u8; 32],
 }
@@ -36,9 +36,9 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
         .to_path_buf();
     let init_dir = project_root.join("init");
     let target_dir = project_root.join("target");
-    let rust_target = match config.target {
-        Target::X86_64 => "x86_64-unknown-linux-musl",
-        Target::Aarch64 => "aarch64-unknown-linux-musl",
+    let rust_target = match config.architecture {
+        Architecture::X86_64 => "x86_64-unknown-linux-musl",
+        Architecture::Aarch64 => "aarch64-unknown-linux-musl",
     };
 
     let tmp = tempfile::tempdir()

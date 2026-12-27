@@ -11,6 +11,8 @@ pub struct BuildOutput {
     pub kernel: PathBuf,
     /// Path to the directory containing the kernel modules. See [`build_kernel::build_kernel`].
     pub kernel_modules: PathBuf,
+    /// Paths to the device trees of the target. See [`build_kernel::build_kernel`].
+    pub device_trees: Vec<PathBuf>,
     /// Path to the init ramdisk.
     pub init: PathBuf,
     /// Wasm program that starts the other Wasm programs. See
@@ -57,6 +59,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
     let build_kernel::KernelBuildOutput {
         kernel,
         modules: kernel_modules,
+        device_trees,
     } = build_kernel::build_kernel(multi, project_root, target).unwrap();
     overall.inc(1);
     let build_init_gpu_helper::InitGpuHelperBuildOutput {
@@ -135,7 +138,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
     let init = build_init::build_init(
         multi,
         build_init::Config {
-            target,
+            architecture: target.architecture(),
             secret_key: *init_secret_key.as_bytes(),
         },
     );
@@ -145,6 +148,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
     BuildOutput {
         kernel,
         kernel_modules,
+        device_trees,
         init,
         init2,
         gpu_helper,

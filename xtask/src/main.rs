@@ -28,7 +28,7 @@ enum Command {
         #[arg(long, value_enum)]
         target: Target,
     },
-    /// Builds the disk image, then boots it with QEMU.
+    /// Builds the disk image, then boots it with QEMU. Only for the targets that boot with UEFI.
     Run {
         /// Architecture and firmware of the machine that the disk image boots on. Defaults to
         /// UEFI with the architecture of the machine running this program, if it is supported.
@@ -53,10 +53,13 @@ enum Command {
 pub enum Target {
     /// x86-64 machines booting with UEFI.
     #[value(name = "x86_64-uefi")]
-    X86_64,
+    X86_64Uefi,
     /// AArch64 machines booting with UEFI.
     #[value(name = "aarch64-uefi")]
-    Aarch64,
+    Aarch64Uefi,
+    /// Raspberry Pi 5 Model B, booting from an SD card or a USB drive.
+    #[value(name = "raspberrypi5")]
+    RaspberryPi5,
 }
 
 impl Target {
@@ -65,10 +68,59 @@ impl Target {
     #[inline]
     pub fn name(self) -> &'static str {
         match self {
-            Target::X86_64 => "x86_64-uefi",
-            Target::Aarch64 => "aarch64-uefi",
+            Target::X86_64Uefi => "x86_64-uefi",
+            Target::Aarch64Uefi => "aarch64-uefi",
+            Target::RaspberryPi5 => "raspberrypi5",
         }
     }
+
+    /// Returns the architecture of the processor of the machines.
+    #[inline]
+    pub fn architecture(self) -> Architecture {
+        match self {
+            Target::X86_64Uefi => Architecture::X86_64,
+            Target::Aarch64Uefi | Target::RaspberryPi5 => Architecture::Aarch64,
+        }
+    }
+
+    /// Returns how the machines load the kernel.
+    #[inline]
+    pub fn boot_method(self) -> BootMethod {
+        match self {
+            Target::X86_64Uefi | Target::Aarch64Uefi => BootMethod::Uefi,
+            Target::RaspberryPi5 => BootMethod::RaspberryPi,
+        }
+    }
+
+    /// Returns the file names of the device trees that describe the hardware of the machines, as
+    /// named by the Linux kernel. The firmware of the machine chooses between them. Empty if it is
+    /// the firmware that provides the description of the hardware.
+    pub fn device_trees_unordered(self) -> &'static [&'static str] {
+        match self {
+            Target::X86_64Uefi | Target::Aarch64Uefi => &[],
+            // The second one is for the boards that have the D0 revision of the processor.
+            Target::RaspberryPi5 => &["bcm2712-rpi-5-b.dtb", "bcm2712-d-rpi-5-b.dtb"],
+        }
+    }
+}
+
+/// Architecture of a processor. See [`Target::architecture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Architecture {
+    /// 64-bit x86.
+    X86_64,
+    /// 64-bit ARM.
+    Aarch64,
+}
+
+/// How a machine loads the kernel. See [`Target::boot_method`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootMethod {
+    /// The kernel is an EFI executable loaded by a UEFI firmware.
+    Uefi,
+    /// The kernel is loaded by the firmware of the Raspberry Pis, which is configured by the
+    /// `config.txt` file.
+    RaspberryPi,
 }
 
 /// See the `--gpu` option of [`Command::Run`].
@@ -100,9 +152,9 @@ fn main() {
         } => target,
         Command::Run { target: None, .. } => {
             if cfg!(target_arch = "x86_64") {
-                Target::X86_64
+                Target::X86_64Uefi
             } else if cfg!(target_arch = "aarch64") {
-                Target::Aarch64
+                Target::Aarch64Uefi
             } else {
                 eprintln!(
                     "The architecture of this machine ({}) isn't supported as a target. Please \
@@ -114,6 +166,15 @@ fn main() {
         }
     };
 
+    if matches!(cli.command, Command::Run { .. }) && target.boot_method() != BootMethod::Uefi {
+        eprintln!(
+            "QEMU can't run the disk image of `{name}`. Please use `build --target {name}` instead, \
+             then write `target/image-{name}.img` to an SD card.",
+            name = target.name()
+        );
+        process::exit(1);
+    }
+
     let image_path = project_root
         .join("target")
         .join(format!("image-{}.img", target.name()));
@@ -123,6 +184,7 @@ fn main() {
     let build::BuildOutput {
         kernel,
         kernel_modules,
+        device_trees,
         init,
         init2,
         gpu_helper,
@@ -136,6 +198,7 @@ fn main() {
         target,
         kernel,
         kernel_modules,
+        device_trees,
         init,
         init2,
         gpu_helper,
@@ -158,14 +221,14 @@ fn main() {
             gpu,
             ..
         } => {
-            let qemu = qemu.unwrap_or_else(|| match target {
-                Target::X86_64 => PathBuf::from("qemu-system-x86_64"),
-                Target::Aarch64 => PathBuf::from("qemu-system-aarch64"),
+            let qemu = qemu.unwrap_or_else(|| match target.architecture() {
+                Architecture::X86_64 => PathBuf::from("qemu-system-x86_64"),
+                Architecture::Aarch64 => PathBuf::from("qemu-system-aarch64"),
             });
             let firmware = match firmware {
                 Some(firmware) => firmware,
                 None => {
-                    let Some(firmware) = find_firmware(&qemu, target) else {
+                    let Some(firmware) = find_firmware(&qemu, target.architecture()) else {
                         eprintln!(
                             "Could not find a UEFI firmware for QEMU. Please pass one with `--firmware`."
                         );
@@ -194,9 +257,9 @@ fn main() {
             // `virt` is a machine that doesn't correspond to any real hardware, which is the
             // usual choice for AArch64 virtual machines. Its default CPU is 32-bit only, so a
             // CPU must be chosen explicitly.
-            let machine = match target {
-                Target::X86_64 => "q35",
-                Target::Aarch64 => {
+            let machine = match target.architecture() {
+                Architecture::X86_64 => "q35",
+                Architecture::Aarch64 => {
                     command.args(["-cpu", "max"]);
                     "virt"
                 }
@@ -276,11 +339,11 @@ fn main() {
     }
 }
 
-/// Tries to find a UEFI firmware file for the given target usable by QEMU.
+/// Tries to find a UEFI firmware file for the given architecture usable by QEMU.
 ///
 /// Looks first in the `share/qemu` directory next to the QEMU binary (which is where Homebrew
 /// installs it), then in common Linux distribution locations.
-fn find_firmware(qemu: &Path, target: Target) -> Option<PathBuf> {
+fn find_firmware(qemu: &Path, architecture: Architecture) -> Option<PathBuf> {
     let qemu_path = if qemu.components().count() > 1 {
         Some(qemu.to_path_buf())
     } else {
@@ -296,22 +359,22 @@ fn find_firmware(qemu: &Path, target: Target) -> Option<PathBuf> {
         .and_then(|path| path.canonicalize().ok())
         .and_then(|path| path.ancestors().nth(2).map(Path::to_path_buf))
     {
-        candidates.push(prefix.join("share").join("qemu").join(match target {
-            Target::X86_64 => "edk2-x86_64-code.fd",
-            Target::Aarch64 => "edk2-aarch64-code.fd",
+        candidates.push(prefix.join("share").join("qemu").join(match architecture {
+            Architecture::X86_64 => "edk2-x86_64-code.fd",
+            Architecture::Aarch64 => "edk2-aarch64-code.fd",
         }));
     }
     // On AArch64, the files used with `-drive if=pflash` must be exactly 64 MiB, which is the
     // case of all the files below but not of for example `/usr/share/qemu-efi-aarch64/QEMU_EFI.fd`.
-    let system_candidates: &[&str] = match target {
-        Target::X86_64 => &[
+    let system_candidates: &[&str] = match architecture {
+        Architecture::X86_64 => &[
             "/usr/share/qemu/edk2-x86_64-code.fd",
             "/usr/share/OVMF/OVMF_CODE.fd",
             "/usr/share/OVMF/OVMF_CODE_4M.fd",
             "/usr/share/edk2/x64/OVMF_CODE.fd",
             "/usr/share/edk2/ovmf/OVMF_CODE.fd",
         ],
-        Target::Aarch64 => &[
+        Architecture::Aarch64 => &[
             "/usr/share/qemu/edk2-aarch64-code.fd",
             "/usr/share/AAVMF/AAVMF_CODE.fd",
             "/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw",

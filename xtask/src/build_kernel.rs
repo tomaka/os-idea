@@ -1,5 +1,6 @@
-use crate::Target;
+use crate::{Architecture, BootMethod, Target};
 use std::{
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -33,6 +34,10 @@ use std::{
 /// The kernel modules are installed in `target/kernel/<target>/modules`, which contains
 /// `modules.dep`, `modules.alias`, and the `.ko` files at the paths listed in `modules.dep`.
 /// They can only be loaded by the kernel built alongside them.
+///
+/// All the targets that boot with the firmware of the Raspberry Pis share the same kernel, in which
+/// case `<target>` is `raspberrypi`. The device trees of all the Raspberry Pis are extracted in
+/// `device-trees`, next to the kernel.
 pub fn build_kernel(
     multi: &indicatif::MultiProgress,
     project_root: impl AsRef<Path>,
@@ -49,13 +54,22 @@ pub fn build_kernel(
     let out_dir = project_root
         .join("target")
         .join("kernel")
-        .join(target.name());
+        .join(match target.boot_method() {
+            BootMethod::Uefi => target.name(),
+            BootMethod::RaspberryPi => "raspberrypi",
+        });
     let kernel_tar_name = "linux-7.3.10.tar.gz";
     let kernel_tar = project_root.join("xtask").join(kernel_tar_name);
     let artifacts_name = format!("build-artifacts-{kernel_tar_name}");
     let artifacts = out_dir.join(&artifacts_name);
     let kernel = out_dir.join("kernel.efi");
     let modules = out_dir.join("modules");
+    let device_trees_dir = out_dir.join("device-trees");
+    let device_trees = target
+        .device_trees_unordered()
+        .iter()
+        .map(|file_name| device_trees_dir.join(file_name))
+        .collect::<Vec<_>>();
 
     let inputs = [
         kernel_tar.clone(),
@@ -65,11 +79,18 @@ pub fn build_kernel(
             .join("src")
             .join("build_kernel.rs"),
     ];
-    // The modules are extracted before the kernel, so their presence doesn't need to be
-    // compared with the inputs.
-    if modules.is_dir() && is_up_to_date(&kernel, &inputs)? {
+    // The modules and the device trees are extracted before the kernel, so their modification times
+    // don't need to be compared with the inputs.
+    if modules.is_dir()
+        && device_trees.iter().all(|path| path.is_file())
+        && is_up_to_date(&kernel, &inputs)?
+    {
         bar.finish_with_message("up to date");
-        return Ok(KernelBuildOutput { kernel, modules });
+        return Ok(KernelBuildOutput {
+            kernel,
+            modules,
+            device_trees,
+        });
     }
 
     fs::create_dir_all(&out_dir)?;
@@ -113,13 +134,18 @@ pub fn build_kernel(
 
     // Extract the modules. The archive contains them under
     // `modules-install/lib/modules/<kernel release>/`, and the kernel release component is
-    // removed.
+    // removed. The device trees are at `arch/arm64/boot/dts/broadcom/`.
     bar.set_message("extracting modules");
     let modules_tmp = out_dir.join("modules.tmp");
     if modules_tmp.exists() {
         fs::remove_dir_all(&modules_tmp)?;
     }
     fs::create_dir_all(&modules_tmp)?;
+    let device_trees_tmp = out_dir.join("device-trees.tmp");
+    if device_trees_tmp.exists() {
+        fs::remove_dir_all(&device_trees_tmp)?;
+    }
+    fs::create_dir_all(&device_trees_tmp)?;
     {
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(io::BufReader::new(
             fs::File::open(&artifacts)?,
@@ -130,6 +156,14 @@ pub fn build_kernel(
                 continue;
             }
             let path = entry.path()?.into_owned();
+            if target.boot_method() == BootMethod::RaspberryPi
+                && path.parent() == Some(Path::new("arch/arm64/boot/dts/broadcom"))
+                && path.extension() == Some(OsStr::new("dtb"))
+                && let Some(file_name) = path.file_name()
+            {
+                entry.unpack(device_trees_tmp.join(file_name))?;
+                continue;
+            }
             let Ok(relative) = path.strip_prefix("modules-install/lib/modules") else {
                 continue;
             };
@@ -155,6 +189,18 @@ pub fn build_kernel(
         fs::remove_dir_all(&modules)?;
     }
     fs::rename(&modules_tmp, &modules)?;
+    for file_name in target.device_trees_unordered() {
+        if !device_trees_tmp.join(file_name).is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{file_name} not found in the kernel build artifacts"),
+            ));
+        }
+    }
+    if device_trees_dir.exists() {
+        fs::remove_dir_all(&device_trees_dir)?;
+    }
+    fs::rename(&device_trees_tmp, &device_trees_dir)?;
 
     // The kernel acts as the stamp file and is thus written last, atomically, so that an
     // interrupted build never leaves an up-to-date-looking kernel.
@@ -162,17 +208,21 @@ pub fn build_kernel(
     let tmp = out_dir.join("kernel.efi.tmp");
     extract_specific_file(
         &artifacts,
-        match target {
-            Target::X86_64 => "arch/x86/boot/bzImage",
+        match target.architecture() {
+            Architecture::X86_64 => "arch/x86/boot/bzImage",
             // `Image.gz` isn't an EFI executable, contrary to `Image`.
-            Target::Aarch64 => "arch/arm64/boot/Image",
+            Architecture::Aarch64 => "arch/arm64/boot/Image",
         },
         &tmp,
     )?;
     fs::rename(&tmp, &kernel)?;
     bar.finish_with_message("done");
 
-    Ok(KernelBuildOutput { kernel, modules })
+    Ok(KernelBuildOutput {
+        kernel,
+        modules,
+        device_trees,
+    })
 }
 
 /// Outcome of [`build_kernel`].
@@ -181,6 +231,9 @@ pub struct KernelBuildOutput {
     pub kernel: PathBuf,
     /// Path to the directory containing the kernel modules. See [`build_kernel`].
     pub modules: PathBuf,
+    /// Paths to the device trees of the target, in no particular order. See
+    /// [`Target::device_trees_unordered`].
+    pub device_trees: Vec<PathBuf>,
 }
 
 /// Returns `true` if `output` exists and is at least as recent as all of the `inputs`.
@@ -307,12 +360,45 @@ async fn actually_build_kernel(
     let build_artifacts_path = build_artifacts_path.as_ref();
     let build_artifacts_dir = build_artifacts_path.parent().unwrap();
     let build_artifacts_file = build_artifacts_path.file_name().unwrap();
-    // Variables passed to every invocation of `make`, and name of the serial port of the
-    // machines that `xtask run` uses. The container is x86-64, so building for x86-64 doesn't
-    // need any variable.
-    let (make_variables, console) = match target {
-        Target::X86_64 => ("", "ttyS0"),
-        Target::Aarch64 => ("ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-", "ttyAMA0"),
+    // Variables passed to every invocation of `make`. The container is x86-64, so building for
+    // x86-64 doesn't need any variable.
+    let make_variables = match target.architecture() {
+        Architecture::X86_64 => "",
+        Architecture::Aarch64 => "ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-",
+    };
+    // Command line of the kernel, and options passed to `scripts/config` in addition to the ones
+    // that are common to all the targets.
+    // `sysctl.debug.exception-trace=0` is passed to the kernel because the `init` program is
+    // expected to generate exceptions.
+    let (command_line, config_options) = match target.boot_method() {
+        BootMethod::Uefi => {
+            // Name of the serial port of the machines that `xtask run` uses.
+            let console = match target.architecture() {
+                Architecture::X86_64 => "ttyS0",
+                Architecture::Aarch64 => "ttyAMA0",
+            };
+            (
+                format!(
+                    r"initrd=\initramfs.cpio.gz console={console} sysctl.debug.exception-trace=0"
+                ),
+                "--enable DRM --enable VIRTIO_MENU --enable VIRTIO_PCI --enable DRM_VIRTIO_GPU \
+                 --module DRM_AMDGPU --module DRM_I915 --module DRM_XE --module DRM_NOUVEAU",
+            )
+        }
+        // The initramfs is loaded by the firmware. When there is no `console` option, the kernel
+        // uses the serial port that the device tree designates, which depends on the model.
+        // The firmware always passes a command line, which has priority over the one configured here
+        // unless `CMDLINE_FORCE` is enabled.
+        // On the Raspberry Pi 5, the Ethernet and USB ports are on a separate chip named RP1, which
+        // is connected through PCIe. The drivers necessary to use it are modules in the
+        // `defconfig`, while `init` only loads the modules of the GPU drivers.
+        BootMethod::RaspberryPi => (
+            "sysctl.debug.exception-trace=0".to_owned(),
+            "--enable CMDLINE_FORCE \
+             --enable PCIE_BRCMSTB --enable BCM2712_MIP --enable MISC_RP1 --enable PINCTRL_RP1 \
+             --enable COMMON_CLK_RP1 --enable MACB --enable BROADCOM_PHY \
+             --disable DRM_AMDGPU --disable DRM_I915 --disable DRM_XE --disable DRM_NOUVEAU",
+        ),
     };
 
     // Create the container.
@@ -326,8 +412,6 @@ async fn actually_build_kernel(
         cmd: Some(vec![
             "/bin/sh".to_owned(),
             "-c".to_owned(),
-            // Pass `sysctl.debug.exception-trace=0` to the kernel because the `init`
-            // program is expected to generate exceptions.
             // IPv6 is enabled explicitly, as it is a module in the AArch64 `defconfig`, while
             // `init` needs it in order to bring up the loopback interface.
             format!(
@@ -343,12 +427,11 @@ async fn actually_build_kernel(
                         ./scripts/config --file /root/build/.config --enable CONFIG_EFI_STUB && \
                         ./scripts/config --file /root/build/.config --enable BUILTIN_DTB && \
                         ./scripts/config --file /root/build/.config --enable CMDLINE_BOOL && \
-                        ./scripts/config --file /root/build/.config --set-str CMDLINE "initrd=\initramfs.cpio.gz console={console} sysctl.debug.exception-trace=0" && \
+                        ./scripts/config --file /root/build/.config --set-str CMDLINE "{command_line}" && \
                         ./scripts/config --file /root/build/.config --enable MODULES --disable MODULE_COMPRESS && \
                         ./scripts/config --file /root/build/.config --enable IPV6 && \
                         ./scripts/config --file /root/build/.config --enable FW_LOADER_COMPRESS --enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD && \
-                        ./scripts/config --file /root/build/.config --enable DRM --enable VIRTIO_MENU --enable VIRTIO_PCI --enable DRM_VIRTIO_GPU && \
-                        ./scripts/config --file /root/build/.config --module DRM_AMDGPU --module DRM_I915 --module DRM_XE --module DRM_NOUVEAU && \
+                        ./scripts/config --file /root/build/.config {config_options} && \
                         make {make_variables} O=/root/build olddefconfig && \
                         make {make_variables} O=/root/build -j4 && \
                         rm -rf /root/build/modules-install && \
