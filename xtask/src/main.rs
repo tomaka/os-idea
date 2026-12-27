@@ -12,6 +12,7 @@ mod build_kernel;
 mod build_wasm_programs;
 mod cargo;
 mod disk_image;
+mod qcow2;
 
 #[derive(clap::Parser)]
 #[command(about = "Build tooling for the project")]
@@ -22,11 +23,14 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Builds the disk image at `target/image-<target>.img`.
+    /// Builds the disk image, at `target/image-<target>.img` by default.
     Build {
         /// Architecture and firmware of the machine that the disk image boots on.
         #[arg(long, value_enum)]
         target: Target,
+        /// Format of the disk image.
+        #[arg(long, value_enum, default_value_t = ImageFormat::Raw)]
+        format: ImageFormat,
     },
     /// Builds the disk image, then boots it with QEMU. Only for the targets that boot with UEFI.
     Run {
@@ -123,6 +127,16 @@ pub enum BootMethod {
     RaspberryPi,
 }
 
+/// See the `--format` option of [`Command::Build`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ImageFormat {
+    /// Exact content of the disk, at `target/image-<target>.img`.
+    Raw,
+    /// Format of the virtual disks of QEMU, which many cloud providers can import, at
+    /// `target/image-<target>.qcow2`. The raw disk image is written as well.
+    Qcow2,
+}
+
 /// See the `--gpu` option of [`Command::Run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Gpu {
@@ -145,7 +159,7 @@ fn main() {
         .to_path_buf();
 
     let target = match cli.command {
-        Command::Build { target }
+        Command::Build { target, .. }
         | Command::Run {
             target: Some(target),
             ..
@@ -214,7 +228,17 @@ fn main() {
     .unwrap();
 
     match cli.command {
-        Command::Build { .. } => {}
+        Command::Build {
+            format: ImageFormat::Raw,
+            ..
+        } => {}
+        Command::Build {
+            format: ImageFormat::Qcow2,
+            ..
+        } => {
+            qcow2::convert_to_qcow2(&multi, &image_path, image_path.with_extension("qcow2"))
+                .unwrap();
+        }
         Command::Run {
             firmware,
             qemu,
