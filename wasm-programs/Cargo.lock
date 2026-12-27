@@ -592,6 +592,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "p2p-lib"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20",
+ "ed25519-dalek",
+ "p2p-lib-quic",
+]
+
+[[package]]
 name = "p2p-lib-quic"
 version = "0.1.0"
 dependencies = [
