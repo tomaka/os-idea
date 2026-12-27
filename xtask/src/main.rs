@@ -24,14 +24,14 @@ struct Cli {
 enum Command {
     /// Builds the disk image at `target/image-<target>.img`.
     Build {
-        /// Architecture of the machine that the disk image boots on.
+        /// Architecture and firmware of the machine that the disk image boots on.
         #[arg(long, value_enum)]
         target: Target,
     },
     /// Builds the disk image, then boots it with QEMU.
     Run {
-        /// Architecture of the machine that the disk image boots on. Defaults to the
-        /// architecture of the machine running this program, if it is supported.
+        /// Architecture and firmware of the machine that the disk image boots on. Defaults to
+        /// UEFI with the architecture of the machine running this program, if it is supported.
         #[arg(long, value_enum)]
         target: Option<Target>,
         /// Path to the UEFI firmware to use. Auto-detected if not provided.
@@ -47,15 +47,15 @@ enum Command {
     },
 }
 
-/// Architecture that the operating system is built for. See the `--target` option of
-/// [`Command::Build`] and [`Command::Run`].
+/// Architecture and firmware that the operating system is built for. See the `--target` option
+/// of [`Command::Build`] and [`Command::Run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Target {
     /// x86-64 machines booting with UEFI.
-    #[value(name = "x86-64")]
+    #[value(name = "x86_64-uefi")]
     X86_64,
     /// AArch64 machines booting with UEFI.
-    #[value(name = "aarch64")]
+    #[value(name = "aarch64-uefi")]
     Aarch64,
 }
 
@@ -65,8 +65,8 @@ impl Target {
     #[inline]
     pub fn name(self) -> &'static str {
         match self {
-            Target::X86_64 => "x86-64",
-            Target::Aarch64 => "aarch64",
+            Target::X86_64 => "x86_64-uefi",
+            Target::Aarch64 => "aarch64-uefi",
         }
     }
 }
