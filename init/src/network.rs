@@ -85,9 +85,10 @@ struct DhcpClient {
 /// route with DHCP and assigns them to the interface that they have been obtained on.
 ///
 /// All the Ethernet interfaces look for a DHCP server at the same time, and this function
-/// returns as soon as one of them has been configured. It gives up and returns after ten
-/// seconds, which leaves the time for the link of the interfaces to come up, or immediately if
-/// there is no Ethernet interface.
+/// returns `true` as soon as one of them has been configured. Interfaces can appear a long time
+/// after the kernel has started, for example if they are behind a bus that is slow to initialize,
+/// and are taken into account when they do. This function only gives up and returns `false` after
+/// two minutes, even if there is no Ethernet interface at all.
 ///
 /// IPv6 addresses don't need anything more than bringing the interfaces up, as the kernel
 /// configures them by itself when a router advertises itself.
@@ -101,179 +102,16 @@ struct DhcpClient {
 // TODO: the lease is never renewed, and the DNS servers advertised by the DHCP server are
 // ignored
 // TODO: do this in the background rather than delaying the start of the programs
-pub fn configure() {
-    let mut dhcp_clients = Vec::new();
+pub fn configure() -> bool {
+    let mut dhcp_clients = Vec::<DhcpClient>::new();
+    // Names of the interfaces that don't need to be considered again: the ones that are in
+    // `dhcp_clients`, the loopback interface, and the ones that can't be used.
+    let mut known_interfaces = Vec::<[u8; 16]>::new();
+    // Names of the interfaces that have failed to be brought up at least once.
+    let mut failed_interfaces = Vec::<[u8; 16]>::new();
 
-    for entry in std::fs::read_dir("/sys/class/net").into_iter().flatten() {
-        // The `type` file contains the type of hardware of the interface: 1 for Ethernet and
-        // 772 for loopback. Other types of interfaces are ignored.
-        let Some((name, sysfs_directory, is_loopback)) = entry.ok().and_then(|entry| {
-            let sysfs_directory = entry.path();
-            let is_loopback = match std::fs::read_to_string(sysfs_directory.join("type"))
-                .ok()?
-                .trim()
-            {
-                "1" => false,
-                "772" => true,
-                _ => return None,
-            };
-            Some((
-                entry.file_name().into_string().ok()?,
-                sysfs_directory,
-                is_loopback,
-            ))
-        }) else {
-            continue;
-        };
-        // Names of interfaces are at most 15 bytes long.
-        let mut name_bytes = [0u8; 16];
-        let Some(destination) = name_bytes.get_mut(..name.len()).filter(|_| name.len() < 16) else {
-            continue;
-        };
-        destination.copy_from_slice(name.as_bytes());
-
-        // The socket is used to configure the interface, then for DHCP.
-        // SAFETY: creating a socket doesn't affect the memory of this program.
-        let socket = match unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::socket,
-                2usize,             // AF_INET
-                2usize | 0o2000000, // SOCK_DGRAM | SOCK_CLOEXEC
-                0usize
-            )
-        } {
-            Ok(fd) => {
-                let fd = i32::try_from(fd).unwrap_or_else(|_| unreachable!());
-                // SAFETY: `fd` is a newly-created file descriptor that nothing else owns.
-                unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }
-            }
-            Err(err) => panic!("Failed to create a socket to configure `{name}`: {err}"),
-        };
-
-        // Bring the interface up. Interfaces are down by default, in which case even datagrams
-        // sent to `::1` or `127.0.0.1` aren't delivered.
-        let mut request = IfReqFlags {
-            name: name_bytes,
-            flags: 0,
-            padding: [0; 22],
-        };
-        // SAFETY: `request` is a valid `ifreq` structure.
-        let mut outcome = unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::ioctl,
-                socket.as_raw_fd(),
-                0x8913usize, // SIOCGIFFLAGS
-                &raw mut request
-            )
-        };
-        if outcome.is_ok() {
-            request.flags |= 0x1; // IFF_UP
-            // SAFETY: `request` is a valid `ifreq` structure.
-            outcome = unsafe {
-                syscalls::syscall!(
-                    syscalls::Sysno::ioctl,
-                    socket.as_raw_fd(),
-                    0x8914usize, // SIOCSIFFLAGS
-                    &raw const request
-                )
-            };
-        }
-        match outcome {
-            Ok(_) if is_loopback => continue,
-            Ok(_) => {}
-            Err(err) if is_loopback => panic!("Failed to bring `{name}` up: {err}"),
-            Err(err) => {
-                println!("Failed to bring network interface {name} up: {err}");
-                continue;
-            }
-        }
-
-        // The file contains the MAC address in the form `01:23:45:67:89:ab`.
-        let Some(mac_address) = std::fs::read_to_string(sysfs_directory.join("address"))
-            .ok()
-            .and_then(|address| {
-                let bytes = address
-                    .trim()
-                    .split(':')
-                    .map(|byte| u8::from_str_radix(byte, 16).ok())
-                    .collect::<Option<Vec<_>>>()?;
-                <[u8; 6]>::try_from(bytes).ok()
-            })
-        else {
-            println!("Failed to read the MAC address of network interface {name}");
-            continue;
-        };
-
-        // The socket must be able to send and receive broadcast datagrams through this specific
-        // interface, even though it doesn't have any address yet, and to be bound to the same
-        // port as the sockets of the other interfaces.
-        let enabled = 1i32;
-        // DHCP clients use the port 68.
-        let local_address = SockAddrIn {
-            family: 2,
-            port: 68u16.to_be_bytes(),
-            ..SockAddrIn::default()
-        };
-        // SAFETY: the pointers and lengths designate valid buffers.
-        let outcome = [
-            (2usize, (&raw const enabled).cast::<u8>(), size_of::<i32>()), // SO_REUSEADDR
-            (6, (&raw const enabled).cast::<u8>(), size_of::<i32>()),      // SO_BROADCAST
-            (25, name_bytes.as_ptr(), name.len()),                         // SO_BINDTODEVICE
-        ]
-        .into_iter()
-        .try_for_each(|(option, value, value_len)| unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::setsockopt,
-                socket.as_raw_fd(),
-                1usize, // SOL_SOCKET
-                option,
-                value,
-                value_len
-            )
-            .map(|_| ())
-        })
-        .and_then(|()| unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::bind,
-                socket.as_raw_fd(),
-                &raw const local_address,
-                size_of::<SockAddrIn>()
-            )
-        });
-        if let Err(err) = outcome {
-            println!("Failed to set up the DHCP socket of network interface {name}: {err}");
-            continue;
-        }
-
-        let mut transaction_id = [0u8; 4];
-        // SAFETY: `transaction_id` is a valid writable buffer of the given length.
-        if let Err(err) = unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::getrandom,
-                transaction_id.as_mut_ptr(),
-                transaction_id.len(),
-                0
-            )
-        } {
-            println!("Failed to generate a DHCP transaction identifier: {err}");
-            continue;
-        }
-
-        dhcp_clients.push(DhcpClient {
-            name: name_bytes,
-            mac_address,
-            socket,
-            transaction_id,
-            offer: None,
-            next_send: std::time::Instant::now(),
-        });
-    }
-
-    if dhcp_clients.is_empty() {
-        return;
-    }
-
-    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(120);
+    let mut next_message = std::time::Instant::now() + core::time::Duration::from_secs(10);
     let mut receive_buffer = [0u8; 2048];
 
     // Exchange DHCP messages until a server acknowledges an address. `client_index` is the
@@ -281,8 +119,192 @@ pub fn configure() {
     let (client_index, address, netmask, gateway) = loop {
         let now = std::time::Instant::now();
         if now >= deadline {
-            println!("No DHCP server found");
-            return;
+            if dhcp_clients.is_empty() {
+                println!("No network interface found");
+            } else {
+                println!("No DHCP server found");
+            }
+            return false;
+        }
+        if now >= next_message {
+            next_message = now + core::time::Duration::from_secs(10);
+            println!("Still waiting for the network");
+        }
+
+        // Set up the interfaces that have appeared since the previous iteration.
+        for entry in std::fs::read_dir("/sys/class/net").into_iter().flatten() {
+            // The `type` file contains the type of hardware of the interface: 1 for Ethernet and
+            // 772 for loopback. Other types of interfaces are ignored.
+            let Some((name, sysfs_directory, is_loopback)) = entry.ok().and_then(|entry| {
+                let sysfs_directory = entry.path();
+                let is_loopback = match std::fs::read_to_string(sysfs_directory.join("type"))
+                    .ok()?
+                    .trim()
+                {
+                    "1" => false,
+                    "772" => true,
+                    _ => return None,
+                };
+                Some((
+                    entry.file_name().into_string().ok()?,
+                    sysfs_directory,
+                    is_loopback,
+                ))
+            }) else {
+                continue;
+            };
+            // Names of interfaces are at most 15 bytes long.
+            let mut name_bytes = [0u8; 16];
+            let Some(destination) = name_bytes.get_mut(..name.len()).filter(|_| name.len() < 16)
+            else {
+                continue;
+            };
+            destination.copy_from_slice(name.as_bytes());
+            if known_interfaces.contains(&name_bytes) {
+                continue;
+            }
+
+            // The socket is used to configure the interface, then for DHCP.
+            // SAFETY: creating a socket doesn't affect the memory of this program.
+            let socket = match unsafe {
+                syscalls::syscall!(
+                    syscalls::Sysno::socket,
+                    2usize,             // AF_INET
+                    2usize | 0o2000000, // SOCK_DGRAM | SOCK_CLOEXEC
+                    0usize
+                )
+            } {
+                Ok(fd) => {
+                    let fd = i32::try_from(fd).unwrap_or_else(|_| unreachable!());
+                    // SAFETY: `fd` is a newly-created file descriptor that nothing else owns.
+                    unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }
+                }
+                Err(err) => panic!("Failed to create a socket to configure `{name}`: {err}"),
+            };
+
+            // Bring the interface up. Interfaces are down by default, in which case even datagrams
+            // sent to `::1` or `127.0.0.1` aren't delivered.
+            let mut request = IfReqFlags {
+                name: name_bytes,
+                flags: 0,
+                padding: [0; 22],
+            };
+            // SAFETY: `request` is a valid `ifreq` structure.
+            let mut outcome = unsafe {
+                syscalls::syscall!(
+                    syscalls::Sysno::ioctl,
+                    socket.as_raw_fd(),
+                    0x8913usize, // SIOCGIFFLAGS
+                    &raw mut request
+                )
+            };
+            if outcome.is_ok() {
+                request.flags |= 0x1; // IFF_UP
+                // SAFETY: `request` is a valid `ifreq` structure.
+                outcome = unsafe {
+                    syscalls::syscall!(
+                        syscalls::Sysno::ioctl,
+                        socket.as_raw_fd(),
+                        0x8914usize, // SIOCSIFFLAGS
+                        &raw const request
+                    )
+                };
+            }
+            match outcome {
+                Ok(_) => known_interfaces.push(name_bytes),
+                Err(err) if is_loopback => panic!("Failed to bring `{name}` up: {err}"),
+                // Tried again at the next iteration, as the hardware might not be ready yet.
+                Err(err) => {
+                    if !failed_interfaces.contains(&name_bytes) {
+                        println!("Failed to bring network interface {name} up: {err}");
+                        failed_interfaces.push(name_bytes);
+                    }
+                    continue;
+                }
+            }
+            if is_loopback {
+                continue;
+            }
+
+            // The file contains the MAC address in the form `01:23:45:67:89:ab`.
+            let Some(mac_address) = std::fs::read_to_string(sysfs_directory.join("address"))
+                .ok()
+                .and_then(|address| {
+                    let bytes = address
+                        .trim()
+                        .split(':')
+                        .map(|byte| u8::from_str_radix(byte, 16).ok())
+                        .collect::<Option<Vec<_>>>()?;
+                    <[u8; 6]>::try_from(bytes).ok()
+                })
+            else {
+                println!("Failed to read the MAC address of network interface {name}");
+                continue;
+            };
+
+            // The socket must be able to send and receive broadcast datagrams through this specific
+            // interface, even though it doesn't have any address yet, and to be bound to the same
+            // port as the sockets of the other interfaces.
+            let enabled = 1i32;
+            // DHCP clients use the port 68.
+            let local_address = SockAddrIn {
+                family: 2,
+                port: 68u16.to_be_bytes(),
+                ..SockAddrIn::default()
+            };
+            // SAFETY: the pointers and lengths designate valid buffers.
+            let outcome = [
+                (2usize, (&raw const enabled).cast::<u8>(), size_of::<i32>()), // SO_REUSEADDR
+                (6, (&raw const enabled).cast::<u8>(), size_of::<i32>()),      // SO_BROADCAST
+                (25, name_bytes.as_ptr(), name.len()),                         // SO_BINDTODEVICE
+            ]
+            .into_iter()
+            .try_for_each(|(option, value, value_len)| unsafe {
+                syscalls::syscall!(
+                    syscalls::Sysno::setsockopt,
+                    socket.as_raw_fd(),
+                    1usize, // SOL_SOCKET
+                    option,
+                    value,
+                    value_len
+                )
+                .map(|_| ())
+            })
+            .and_then(|()| unsafe {
+                syscalls::syscall!(
+                    syscalls::Sysno::bind,
+                    socket.as_raw_fd(),
+                    &raw const local_address,
+                    size_of::<SockAddrIn>()
+                )
+            });
+            if let Err(err) = outcome {
+                println!("Failed to set up the DHCP socket of network interface {name}: {err}");
+                continue;
+            }
+
+            let mut transaction_id = [0u8; 4];
+            // SAFETY: `transaction_id` is a valid writable buffer of the given length.
+            if let Err(err) = unsafe {
+                syscalls::syscall!(
+                    syscalls::Sysno::getrandom,
+                    transaction_id.as_mut_ptr(),
+                    transaction_id.len(),
+                    0
+                )
+            } {
+                println!("Failed to generate a DHCP transaction identifier: {err}");
+                continue;
+            }
+
+            dhcp_clients.push(DhcpClient {
+                name: name_bytes,
+                mac_address,
+                socket,
+                transaction_id,
+                offer: None,
+                next_send: now,
+            });
         }
 
         // Send the `DHCPDISCOVER` and `DHCPREQUEST` messages that are due. They are sent again
@@ -350,11 +372,15 @@ pub fn configure() {
             };
         }
 
-        // Wait for an answer, until a message must be sent again, or until the deadline.
+        // Wait for an answer, until a message must be sent again, or until the deadline. The
+        // interfaces are listed again at least twice per second.
         let wake_up = dhcp_clients
             .iter()
             .map(|client| client.next_send)
-            .fold(deadline, |wake_up, next_send| wake_up.min(next_send))
+            .fold(
+                deadline.min(now + core::time::Duration::from_millis(500)),
+                |wake_up, next_send| wake_up.min(next_send),
+            )
             .saturating_duration_since(now);
         // Mirror of the `timespec` structure: seconds and nanoseconds.
         let timeout = [
@@ -386,7 +412,7 @@ pub fn configure() {
         } && err != syscalls::Errno::EINTR
         {
             println!("ppoll failed: {err}");
-            return;
+            return false;
         }
 
         // Lease obtained by one of the clients during this iteration, if any.
@@ -518,7 +544,7 @@ pub fn configure() {
             )
         } {
             println!("Failed to set the address of network interface {name}: {err}");
-            return;
+            return false;
         }
     }
 
@@ -555,7 +581,7 @@ pub fn configure() {
             )
         } {
             println!("Failed to set the default route to network interface {name}: {err}");
-            return;
+            return false;
         }
     }
 
@@ -568,4 +594,5 @@ pub fn configure() {
             |gateway| core::net::Ipv4Addr::from(gateway).to_string()
         ),
     );
+    true
 }

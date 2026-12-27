@@ -113,38 +113,47 @@ pub fn run(config: Config) -> ! {
     // Requires `/sys` to be mounted.
     network::configure();
 
-    let boot_device = std::fs::read_dir("/sys/class/block")
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let uevent = std::fs::read_to_string(entry.ok()?.path().join("uevent")).ok()?;
-            if !uevent.lines().any(|line| line == "PARTNAME=boot") {
-                return None;
-            }
-            let device_name = uevent
-                .lines()
-                .find_map(|line| line.strip_prefix("DEVNAME="))?;
-            alloc::ffi::CString::new(format!("/dev/{device_name}")).ok()
-        })
-        .next();
-    match boot_device {
-        Some(boot_device) => {
-            // SAFETY: all the parameters are valid NUL-terminated strings, and mounting a file
-            // system doesn't affect the memory of this program.
-            if let Err(err) = unsafe {
-                syscalls::syscall!(
-                    syscalls::Sysno::mount,
-                    boot_device.as_ptr(),
-                    c"/boot".as_ptr(),
-                    c"vfat".as_ptr(), // TODO: don't hardcode?
-                    1usize,           // MS_RDONLY
-                    0usize
-                )
-            } {
-                println!("Failed to mount {boot_device:?} at /boot: {err}");
-            }
+    // Storage devices can appear a long time after the kernel has started. As nothing works without
+    // the boot partition, it is waited for without any time limit.
+    let mut next_message = std::time::Instant::now() + core::time::Duration::from_secs(10);
+    let boot_device = loop {
+        let boot_device = std::fs::read_dir("/sys/class/block")
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let uevent = std::fs::read_to_string(entry.ok()?.path().join("uevent")).ok()?;
+                if !uevent.lines().any(|line| line == "PARTNAME=boot") {
+                    return None;
+                }
+                let device_name = uevent
+                    .lines()
+                    .find_map(|line| line.strip_prefix("DEVNAME="))?;
+                alloc::ffi::CString::new(format!("/dev/{device_name}")).ok()
+            })
+            .next();
+        if let Some(boot_device) = boot_device {
+            break boot_device;
         }
-        None => println!("Boot partition not found"),
+        let now = std::time::Instant::now();
+        if now >= next_message {
+            next_message = now + core::time::Duration::from_secs(10);
+            println!("Still waiting for the boot partition");
+        }
+        std::thread::sleep(core::time::Duration::from_millis(100));
+    };
+    // SAFETY: all the parameters are valid NUL-terminated strings, and mounting a file system
+    // doesn't affect the memory of this program.
+    if let Err(err) = unsafe {
+        syscalls::syscall!(
+            syscalls::Sysno::mount,
+            boot_device.as_ptr(),
+            c"/boot".as_ptr(),
+            c"vfat".as_ptr(), // TODO: don't hardcode?
+            1usize,           // MS_RDONLY
+            0usize
+        )
+    } {
+        println!("Failed to mount {boot_device:?} at /boot: {err}");
     }
 
     kernel_modules::load_gpu_modules(
