@@ -87,6 +87,18 @@ jobs:
             target/kernel/x86_64-uefi/modules
           key: ${{ steps.kernel.outputs.cache-primary-key }}
 
+      # This is done even if the kernel comes from the cache, so that the latest run always has it.
+      # See `AGENTS.md` for how to use this artifact.
+      - name: Upload the kernel
+        if: always() && hashFiles('target/kernel/x86_64-uefi/kernel.efi') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-x86_64-uefi
+          path: |
+            target/kernel/x86_64-uefi/kernel.efi
+            target/kernel/x86_64-uefi/modules
+          if-no-files-found: error
+
       - name: Save the GPU helper
         if: always() && steps.gpu-helper.outputs.cache-hit != 'true' && hashFiles('target/init-gpu-helper/x86_64-uefi/gpu/init-gpu-helper') != ''
         uses: actions/cache/save@v6

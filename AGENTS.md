@@ -30,3 +30,30 @@
 - Avoid using lazy initialization (such as `std::sync::OnceLock` or the `lazy-static` crate) as much as possible. Prefer performing the initialization actively and passing the outcome as parameter.
 - Avoid saving closures in local variables. Only use closures when passed as function parameter.
 - All parameters passed to functions must have valid invariants. An object whose internal state is invalid must never be passed as parameter to a function.
+
+## Downloading the compiled kernel
+
+Compiling the Linux kernel takes a long time. Unless you are modifying the kernel itself, download the x86-64 kernel compiled by the CI instead. Every CI run uploads it as an artifact named `kernel-x86_64-uefi`, which contains `kernel.efi` and `modules`. There is no artifact for AArch64.
+
+List the artifacts of the `main` branch, most recent first. Never use an artifact that comes from a fork:
+
+```sh
+gh api 'repos/tomaka/os-idea/actions/artifacts?name=kernel-x86_64-uefi&per_page=100' --jq '.artifacts[] | select(.expired | not) | .workflow_run as $run | select($run.head_branch == "main" and $run.head_repository_id == $run.repository_id) | "\(.id) \($run.head_sha)"'
+```
+
+Pick the first one whose commit has the same kernel inputs as your working directory, meaning that this command succeeds:
+
+```sh
+git diff --quiet <head_sha> -- xtask/linux-*.tar.gz xtask/kernel-builder-Dockerfile xtask/src/build_kernel.rs
+```
+
+If there is none, the kernel has to be compiled. Otherwise, from the root of the repository:
+
+```sh
+gh api repos/tomaka/os-idea/actions/artifacts/<id>/zip > /tmp/kernel.zip
+rm -rf target/kernel/x86_64-uefi
+unzip -q /tmp/kernel.zip -d target/kernel/x86_64-uefi
+touch target/kernel/x86_64-uefi/kernel.efi
+```
+
+The `touch` is necessary, as `xtask` compiles the kernel again if `kernel.efi` is older than its inputs. Afterwards, `cargo run -- build` and `cargo run -- run` use the downloaded kernel.
