@@ -11,15 +11,15 @@ pub struct Config {
 
 /// Builds the init program and returns the path to the resulting executable.
 ///
-/// The `init` crate is a library. This function creates a temporary Cargo project that depends
-/// on it and whose `main` function calls `init::run()` with the values found in `config`,
-/// then builds that project.
-/// The build artifacts are stored in the `target` directory at the root of the repository, so
-/// that they are kept between builds even though the temporary project is deleted.
+/// The `init` crate is a library. This function creates a Cargo project in `target/init-runner`
+/// that depends on it and whose `main` function calls `init::run()` with the values found in
+/// `config`, then builds that project.
+/// The location of the project is always the same, as it is found in the debug information of the
+/// executable, which would otherwise be different every time it is built.
 ///
 /// # Panic
 ///
-/// Panics if creating the temporary project fails or if the build fails.
+/// Panics if creating the project fails or if the build fails.
 pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
     let bar = multi.add(indicatif::ProgressBar::new_spinner());
     bar.set_style(
@@ -41,8 +41,9 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
         Architecture::Aarch64 => "aarch64-unknown-linux-musl",
     };
 
-    let tmp = tempfile::tempdir()
-        .unwrap_or_else(|err| panic!("failed to create temporary directory: {err}"));
+    let runner_dir = target_dir.join("init-runner");
+    fs::create_dir_all(runner_dir.join("src"))
+        .unwrap_or_else(|err| panic!("failed to create {}: {err}", runner_dir.display()));
 
     // `{:?}` produces a quoted and escaped string that is also a valid TOML basic string.
     // All the dependencies, including `init` itself, are optimized even though the profile is
@@ -65,17 +66,15 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
             .to_str()
             .unwrap_or_else(|| panic!("non-UTF-8 project path")),
     );
-    fs::write(tmp.path().join("Cargo.toml"), cargo_toml)
+    fs::write(runner_dir.join("Cargo.toml"), cargo_toml)
         .unwrap_or_else(|err| panic!("failed to write Cargo.toml: {err}"));
-    fs::create_dir(tmp.path().join("src"))
-        .unwrap_or_else(|err| panic!("failed to create src directory: {err}"));
     fs::write(
-        tmp.path().join("src").join("secret_key.bin"),
+        runner_dir.join("src").join("secret_key.bin"),
         config.secret_key,
     )
     .unwrap_or_else(|err| panic!("failed to write secret_key.bin: {err}"));
     fs::write(
-        tmp.path().join("src").join("main.rs"),
+        runner_dir.join("src").join("main.rs"),
         "fn main() {\n    \
              init::run(init::Config {\n        \
                  secret_key: *include_bytes!(\"secret_key.bin\"),\n    \
@@ -84,20 +83,20 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
     )
     .unwrap_or_else(|err| panic!("failed to write main.rs: {err}"));
     // Reuse the lock file of `init` so that dependency versions stay pinned.
-    fs::copy(init_dir.join("Cargo.lock"), tmp.path().join("Cargo.lock"))
+    fs::copy(init_dir.join("Cargo.lock"), runner_dir.join("Cargo.lock"))
         .unwrap_or_else(|err| panic!("failed to copy Cargo.lock: {err}"));
 
     let status = cargo::run(
         multi,
         &bar,
         process::Command::new(env!("CARGO"))
-            .current_dir(tmp.path())
+            .current_dir(&runner_dir)
             .arg("build")
             .args(["--target", rust_target])
             .arg("--target-dir")
             .arg(&target_dir)
             // Cargo looks for configuration files starting from the current directory, which is
-            // the temporary directory, so the configuration of `init` must be passed explicitly.
+            // `runner_dir`, so the configuration of `init` must be passed explicitly.
             .arg("--config")
             .arg(init_dir.join(".cargo").join("config.toml")),
     );
