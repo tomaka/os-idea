@@ -1,4 +1,4 @@
-use crate::Target;
+use crate::{Architecture, Target};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -162,10 +162,10 @@ pub fn build_kernel(
     let tmp = out_dir.join("kernel.efi.tmp");
     extract_specific_file(
         &artifacts,
-        match target {
-            Target::X86_64 => "arch/x86/boot/bzImage",
+        match target.architecture() {
+            Architecture::X86_64 => "arch/x86/boot/bzImage",
             // `Image.gz` isn't an EFI executable, contrary to `Image`.
-            Target::Aarch64 => "arch/arm64/boot/Image",
+            Architecture::Aarch64 => "arch/arm64/boot/Image",
         },
         &tmp,
     )?;
@@ -310,9 +310,9 @@ async fn actually_build_kernel(
     // Variables passed to every invocation of `make`, and name of the serial port of the
     // machines that `xtask run` uses. The container is x86-64, so building for x86-64 doesn't
     // need any variable.
-    let (make_variables, console) = match target {
-        Target::X86_64 => ("", "ttyS0"),
-        Target::Aarch64 => ("ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-", "ttyAMA0"),
+    let (make_variables, console) = match target.architecture() {
+        Architecture::X86_64 => ("", "ttyS0"),
+        Architecture::Aarch64 => ("ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-", "ttyAMA0"),
     };
 
     // Create the container.

@@ -1,4 +1,4 @@
-use crate::Target;
+use crate::{Architecture, Target};
 use core::{fmt, iter};
 use std::{
     fs, io,
@@ -63,9 +63,9 @@ pub fn build_disk_image(
     ];
     let mut files = vec![(
         // Path where UEFI firmwares look for a bootloader on removable media.
-        String::from(match target {
-            Target::X86_64 => "EFI/BOOT/BOOTX64.EFI",
-            Target::Aarch64 => "EFI/BOOT/BOOTAA64.EFI",
+        String::from(match target.architecture() {
+            Architecture::X86_64 => "EFI/BOOT/BOOTX64.EFI",
+            Architecture::Aarch64 => "EFI/BOOT/BOOTAA64.EFI",
         }),
         FileContent::HostFile(kernel_file_path.as_ref().to_path_buf()),
     )];

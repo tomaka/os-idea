@@ -135,7 +135,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
     let init = build_init::build_init(
         multi,
         build_init::Config {
-            target,
+            architecture: target.architecture(),
             secret_key: *init_secret_key.as_bytes(),
         },
     );

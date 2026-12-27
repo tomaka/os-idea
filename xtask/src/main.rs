@@ -53,10 +53,10 @@ enum Command {
 pub enum Target {
     /// x86-64 machines booting with UEFI.
     #[value(name = "x86_64-uefi")]
-    X86_64,
+    X86_64Uefi,
     /// AArch64 machines booting with UEFI.
     #[value(name = "aarch64-uefi")]
-    Aarch64,
+    Aarch64Uefi,
 }
 
 impl Target {
@@ -65,10 +65,28 @@ impl Target {
     #[inline]
     pub fn name(self) -> &'static str {
         match self {
-            Target::X86_64 => "x86_64-uefi",
-            Target::Aarch64 => "aarch64-uefi",
+            Target::X86_64Uefi => "x86_64-uefi",
+            Target::Aarch64Uefi => "aarch64-uefi",
         }
     }
+
+    /// Returns the architecture of the processor of the machines.
+    #[inline]
+    pub fn architecture(self) -> Architecture {
+        match self {
+            Target::X86_64Uefi => Architecture::X86_64,
+            Target::Aarch64Uefi => Architecture::Aarch64,
+        }
+    }
+}
+
+/// Architecture of a processor. See [`Target::architecture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Architecture {
+    /// 64-bit x86.
+    X86_64,
+    /// 64-bit ARM.
+    Aarch64,
 }
 
 /// See the `--gpu` option of [`Command::Run`].
@@ -100,9 +118,9 @@ fn main() {
         } => target,
         Command::Run { target: None, .. } => {
             if cfg!(target_arch = "x86_64") {
-                Target::X86_64
+                Target::X86_64Uefi
             } else if cfg!(target_arch = "aarch64") {
-                Target::Aarch64
+                Target::Aarch64Uefi
             } else {
                 eprintln!(
                     "The architecture of this machine ({}) isn't supported as a target. Please \
@@ -158,14 +176,14 @@ fn main() {
             gpu,
             ..
         } => {
-            let qemu = qemu.unwrap_or_else(|| match target {
-                Target::X86_64 => PathBuf::from("qemu-system-x86_64"),
-                Target::Aarch64 => PathBuf::from("qemu-system-aarch64"),
+            let qemu = qemu.unwrap_or_else(|| match target.architecture() {
+                Architecture::X86_64 => PathBuf::from("qemu-system-x86_64"),
+                Architecture::Aarch64 => PathBuf::from("qemu-system-aarch64"),
             });
             let firmware = match firmware {
                 Some(firmware) => firmware,
                 None => {
-                    let Some(firmware) = find_firmware(&qemu, target) else {
+                    let Some(firmware) = find_firmware(&qemu, target.architecture()) else {
                         eprintln!(
                             "Could not find a UEFI firmware for QEMU. Please pass one with `--firmware`."
                         );
@@ -194,9 +212,9 @@ fn main() {
             // `virt` is a machine that doesn't correspond to any real hardware, which is the
             // usual choice for AArch64 virtual machines. Its default CPU is 32-bit only, so a
             // CPU must be chosen explicitly.
-            let machine = match target {
-                Target::X86_64 => "q35",
-                Target::Aarch64 => {
+            let machine = match target.architecture() {
+                Architecture::X86_64 => "q35",
+                Architecture::Aarch64 => {
                     command.args(["-cpu", "max"]);
                     "virt"
                 }
@@ -276,11 +294,11 @@ fn main() {
     }
 }
 
-/// Tries to find a UEFI firmware file for the given target usable by QEMU.
+/// Tries to find a UEFI firmware file for the given architecture usable by QEMU.
 ///
 /// Looks first in the `share/qemu` directory next to the QEMU binary (which is where Homebrew
 /// installs it), then in common Linux distribution locations.
-fn find_firmware(qemu: &Path, target: Target) -> Option<PathBuf> {
+fn find_firmware(qemu: &Path, architecture: Architecture) -> Option<PathBuf> {
     let qemu_path = if qemu.components().count() > 1 {
         Some(qemu.to_path_buf())
     } else {
@@ -296,22 +314,22 @@ fn find_firmware(qemu: &Path, target: Target) -> Option<PathBuf> {
         .and_then(|path| path.canonicalize().ok())
         .and_then(|path| path.ancestors().nth(2).map(Path::to_path_buf))
     {
-        candidates.push(prefix.join("share").join("qemu").join(match target {
-            Target::X86_64 => "edk2-x86_64-code.fd",
-            Target::Aarch64 => "edk2-aarch64-code.fd",
+        candidates.push(prefix.join("share").join("qemu").join(match architecture {
+            Architecture::X86_64 => "edk2-x86_64-code.fd",
+            Architecture::Aarch64 => "edk2-aarch64-code.fd",
         }));
     }
     // On AArch64, the files used with `-drive if=pflash` must be exactly 64 MiB, which is the
     // case of all the files below but not of for example `/usr/share/qemu-efi-aarch64/QEMU_EFI.fd`.
-    let system_candidates: &[&str] = match target {
-        Target::X86_64 => &[
+    let system_candidates: &[&str] = match architecture {
+        Architecture::X86_64 => &[
             "/usr/share/qemu/edk2-x86_64-code.fd",
             "/usr/share/OVMF/OVMF_CODE.fd",
             "/usr/share/OVMF/OVMF_CODE_4M.fd",
             "/usr/share/edk2/x64/OVMF_CODE.fd",
             "/usr/share/edk2/ovmf/OVMF_CODE.fd",
         ],
-        Target::Aarch64 => &[
+        Architecture::Aarch64 => &[
             "/usr/share/qemu/edk2-aarch64-code.fd",
             "/usr/share/AAVMF/AAVMF_CODE.fd",
             "/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw",

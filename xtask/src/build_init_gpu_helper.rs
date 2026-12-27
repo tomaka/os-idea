@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Target, build_kernel};
+use crate::{Architecture, Target, build_kernel};
 
 /// Builds `init-gpu-helper` for the given target using Docker, and gathers the files that it
 /// needs at runtime and the firmware of the GPUs. See `init-gpu-helper-Dockerfile`.
@@ -48,12 +48,12 @@ pub fn build_init_gpu_helper(
         .join(target.name());
     // The digests are the ones of the images of `alpine:3.23` for each platform, as printed by
     // `docker buildx imagetools inspect alpine:3.23`.
-    let (docker_platform, alpine_digest) = match target {
-        Target::X86_64 => (
+    let (docker_platform, alpine_digest) = match target.architecture() {
+        Architecture::X86_64 => (
             "amd64",
             "sha256:644c1ad8fc45cc581ab1b5ea7ec1bebc9b037fd4801ad697ca124deb3f9c9332",
         ),
-        Target::Aarch64 => (
+        Architecture::Aarch64 => (
             "arm64",
             "sha256:5dda816445facf5f7282dc7689a333278834c74265ba25db2e2eb90509e3a9dd",
         ),
