@@ -9,19 +9,27 @@
 #
 # Then, from the root of the repository:
 #
-#     cargo run -- build --target x86_64-uefi-qcow2
 #     tofu -chdir=deploy/scaleway init
 #     tofu -chdir=deploy/scaleway apply
 #
-# After building a new image, run `apply` again. This replaces the disk and the Instance, and
-# everything stored on the disk is lost. The IP address stays the same.
+# This builds the disk image as well. OpenTofu doesn't show the progress of the build, which takes a
+# long time if the kernel needs to be compiled. In order to see it, build the image beforehand with
+# `cargo run -- build --target x86_64-uefi-qcow2`.
 #
-# `tofu -chdir=deploy/scaleway destroy` removes everything.
+# After modifying Redshirt, run `apply` again. If the image has changed, this replaces the disk and
+# the Instance, and everything stored on the disk is lost. The IP address stays the same.
+#
+# `tofu -chdir=deploy/scaleway destroy -refresh=false` removes everything. Without
+# `-refresh=false`, it would build the image first.
 
 terraform {
   required_version = ">= 1.6"
 
   required_providers {
+    external = {
+      source  = "hashicorp/external"
+      version = "~> 2.4"
+    }
     scaleway = {
       source  = "scaleway/scaleway"
       version = "~> 2.96"
@@ -57,16 +65,6 @@ variable "instance_type" {
   default     = "DEV1-S"
 }
 
-variable "image_path" {
-  description = "Path to the qcow2 disk image. Defaults to where `xtask` writes it."
-  type        = string
-  default     = null
-}
-
-locals {
-  image_path = coalesce(var.image_path, "${path.module}/../../target/image-x86_64-uefi.qcow2")
-}
-
 provider "scaleway" {
   access_key = var.access_key
   secret_key = var.secret_key
@@ -75,6 +73,21 @@ provider "scaleway" {
   # A snapshot can only be imported from a bucket of the same region. The region is the zone
   # without its number.
   region = join("-", slice(split("-", var.zone), 0, 2))
+}
+
+# Builds the disk image. As this is a data source, the build happens before OpenTofu determines what
+# has to be replaced. The program must print a JSON object on stdout, and nothing else.
+data "external" "image" {
+  program = ["sh", "-c", <<-EOT
+    cargo run --locked --package xtask -- build --target x86_64-uefi-qcow2 >&2 &&
+    echo '{ "path": "target/image-x86_64-uefi.qcow2" }'
+    EOT
+  ]
+  working_dir = "${path.module}/../.."
+}
+
+locals {
+  image_path = "${path.module}/../../${data.external.image.result.path}"
 }
 
 # Changes whenever the content of the image changes. The resources below that are derived from the
