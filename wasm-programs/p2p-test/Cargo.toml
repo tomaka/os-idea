@@ -1,0 +1,10 @@
+[package]
+name = "p2p-test"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+interface-bindings = { path = "../../interface-bindings" }
+p2p-lib = { path = "../p2p-lib" }
+program-mailbox = { path = "../../program-mailbox" }

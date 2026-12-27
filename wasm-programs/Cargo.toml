@@ -4,6 +4,7 @@ members = [
     "http3-test",
     "p2p-lib",
     "p2p-lib-quic",
+    "p2p-test",
     "test",
     "udp-test"
 ]

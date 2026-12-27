@@ -619,6 +619,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "p2p-test"
+version = "0.1.0"
+dependencies = [
+ "interface-bindings",
+ "p2p-lib",
+ "program-mailbox",
+]
+
+[[package]]
 name = "p384"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

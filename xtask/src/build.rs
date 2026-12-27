@@ -70,11 +70,21 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
 
     // Document that describes the programs to start. It is generated, as the hashes of the programs
     // are only known after they have been built.
-    // `http3-test` also uses the interfaces that WASI functions are converted to.
+    // `http3-test` and `p2p-test` also use the interfaces that WASI functions are converted to.
     let mut startup_programs = String::new();
     for (name, interfaces) in [
         (
             "http3-test",
+            &[
+                random::HASH,
+                realtime_clock::HASH,
+                test::HASH,
+                timer::HASH,
+                udp::HASH,
+            ][..],
+        ),
+        (
+            "p2p-test",
             &[
                 random::HASH,
                 realtime_clock::HASH,
