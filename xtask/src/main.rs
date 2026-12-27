@@ -23,14 +23,12 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Builds the disk image, at `target/image-<target>.img` by default.
+    /// Builds the disk image at `target/image-<target>.img`, or at `target/image-<target>.qcow2`
+    /// (without `-qcow2` in `<target>`) for the targets ending with `-qcow2`.
     Build {
         /// Architecture and firmware of the machine that the disk image boots on.
         #[arg(long, value_enum)]
         target: Target,
-        /// Format of the disk image.
-        #[arg(long, value_enum, default_value_t = ImageFormat::Raw)]
-        format: ImageFormat,
     },
     /// Builds the disk image, then boots it with QEMU. Only for the targets that boot with UEFI.
     Run {
@@ -58,22 +56,29 @@ pub enum Target {
     /// x86-64 machines booting with UEFI.
     #[value(name = "x86_64-uefi")]
     X86_64Uefi,
+    /// Same as `x86_64-uefi`, but the disk image is in the qcow2 format.
+    #[value(name = "x86_64-uefi-qcow2")]
+    X86_64UefiQcow2,
     /// AArch64 machines booting with UEFI.
     #[value(name = "aarch64-uefi")]
     Aarch64Uefi,
+    /// Same as `aarch64-uefi`, but the disk image is in the qcow2 format.
+    #[value(name = "aarch64-uefi-qcow2")]
+    Aarch64UefiQcow2,
     /// Raspberry Pi 5 Model B, booting from an SD card or a USB drive.
     #[value(name = "raspberrypi5")]
     RaspberryPi5,
 }
 
 impl Target {
-    /// Returns the name of the target as passed to `--target`, which is also used to name the
-    /// directories and files that contain the build outputs of this target.
+    /// Returns the name used for the directories and files that contain the build outputs of this
+    /// target. The targets that only differ in the format of the disk image have the same name, so
+    /// that they share everything that is built except for the disk image.
     #[inline]
     pub fn name(self) -> &'static str {
         match self {
-            Target::X86_64Uefi => "x86_64-uefi",
-            Target::Aarch64Uefi => "aarch64-uefi",
+            Target::X86_64Uefi | Target::X86_64UefiQcow2 => "x86_64-uefi",
+            Target::Aarch64Uefi | Target::Aarch64UefiQcow2 => "aarch64-uefi",
             Target::RaspberryPi5 => "raspberrypi5",
         }
     }
@@ -82,8 +87,10 @@ impl Target {
     #[inline]
     pub fn architecture(self) -> Architecture {
         match self {
-            Target::X86_64Uefi => Architecture::X86_64,
-            Target::Aarch64Uefi | Target::RaspberryPi5 => Architecture::Aarch64,
+            Target::X86_64Uefi | Target::X86_64UefiQcow2 => Architecture::X86_64,
+            Target::Aarch64Uefi | Target::Aarch64UefiQcow2 | Target::RaspberryPi5 => {
+                Architecture::Aarch64
+            }
         }
     }
 
@@ -91,8 +98,20 @@ impl Target {
     #[inline]
     pub fn boot_method(self) -> BootMethod {
         match self {
-            Target::X86_64Uefi | Target::Aarch64Uefi => BootMethod::Uefi,
+            Target::X86_64Uefi
+            | Target::X86_64UefiQcow2
+            | Target::Aarch64Uefi
+            | Target::Aarch64UefiQcow2 => BootMethod::Uefi,
             Target::RaspberryPi5 => BootMethod::RaspberryPi,
+        }
+    }
+
+    /// Returns the format of the disk image.
+    #[inline]
+    pub fn image_format(self) -> ImageFormat {
+        match self {
+            Target::X86_64Uefi | Target::Aarch64Uefi | Target::RaspberryPi5 => ImageFormat::Raw,
+            Target::X86_64UefiQcow2 | Target::Aarch64UefiQcow2 => ImageFormat::Qcow2,
         }
     }
 
@@ -101,7 +120,10 @@ impl Target {
     /// the firmware that provides the description of the hardware.
     pub fn device_trees_unordered(self) -> &'static [&'static str] {
         match self {
-            Target::X86_64Uefi | Target::Aarch64Uefi => &[],
+            Target::X86_64Uefi
+            | Target::X86_64UefiQcow2
+            | Target::Aarch64Uefi
+            | Target::Aarch64UefiQcow2 => &[],
             // The second one is for the boards that have the D0 revision of the processor.
             Target::RaspberryPi5 => &["bcm2712-rpi-5-b.dtb", "bcm2712-d-rpi-5-b.dtb"],
         }
@@ -127,13 +149,12 @@ pub enum BootMethod {
     RaspberryPi,
 }
 
-/// See the `--format` option of [`Command::Build`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum ImageFormat {
-    /// Exact content of the disk, at `target/image-<target>.img`.
+/// Format of a disk image. See [`Target::image_format`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// Exact content of the disk.
     Raw,
-    /// Format of the virtual disks of QEMU, which many cloud providers can import, at
-    /// `target/image-<target>.qcow2`. The raw disk image is written as well.
+    /// Format of the virtual disks of QEMU, which many cloud providers can import.
     Qcow2,
 }
 
@@ -159,7 +180,7 @@ fn main() {
         .to_path_buf();
 
     let target = match cli.command {
-        Command::Build { target, .. }
+        Command::Build { target }
         | Command::Run {
             target: Some(target),
             ..
@@ -189,7 +210,7 @@ fn main() {
         process::exit(1);
     }
 
-    let image_path = project_root
+    let raw_image_path = project_root
         .join("target")
         .join(format!("image-{}.img", target.name()));
 
@@ -223,22 +244,21 @@ fn main() {
             .join("target")
             .join("base-image")
             .join(target.name()),
-        &image_path,
+        &raw_image_path,
     )
     .unwrap();
 
-    match cli.command {
-        Command::Build {
-            format: ImageFormat::Raw,
-            ..
-        } => {}
-        Command::Build {
-            format: ImageFormat::Qcow2,
-            ..
-        } => {
-            qcow2::convert_to_qcow2(&multi, &image_path, image_path.with_extension("qcow2"))
-                .unwrap();
+    let image_path = match target.image_format() {
+        ImageFormat::Raw => raw_image_path,
+        ImageFormat::Qcow2 => {
+            let qcow2_image_path = raw_image_path.with_extension("qcow2");
+            qcow2::convert_to_qcow2(&multi, &raw_image_path, &qcow2_image_path).unwrap();
+            qcow2_image_path
         }
+    };
+
+    match cli.command {
+        Command::Build { .. } => {}
         Command::Run {
             firmware,
             qemu,
@@ -272,7 +292,14 @@ fn main() {
                     firmware.display()
                 ))
                 .arg("-drive")
-                .arg(format!("format=raw,file={}", image_path.display()))
+                .arg(format!(
+                    "format={},file={}",
+                    match target.image_format() {
+                        ImageFormat::Raw => "raw",
+                        ImageFormat::Qcow2 => "qcow2",
+                    },
+                    image_path.display()
+                ))
                 // Network card connected to a virtual network that is emulated by QEMU, which
                 // contains a DHCP server and gives access to the network of the host through
                 // address translation.
