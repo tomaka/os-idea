@@ -50,10 +50,12 @@ git diff --quiet <head_sha> -- xtask/linux-*.tar.gz xtask/kernel-builder-Dockerf
 If there is none, the kernel has to be compiled. Otherwise, from the root of the repository:
 
 ```sh
-gh api repos/tomaka/os-idea/actions/artifacts/<id>/zip > /tmp/kernel.zip
-rm -rf target/kernel/x86_64-uefi
-unzip -q /tmp/kernel.zip -d target/kernel/x86_64-uefi
+gh api repos/tomaka/os-idea/actions/artifacts/<id>/zip > /tmp/kernel.zip && \
+rm -rf target/kernel/x86_64-uefi && \
+unzip -q /tmp/kernel.zip -d target/kernel/x86_64-uefi && \
 touch target/kernel/x86_64-uefi/kernel.efi
 ```
 
 The `touch` is necessary, as `xtask` compiles the kernel again if `kernel.efi` is older than its inputs. Afterwards, `cargo run -- build` and `cargo run -- run` use the downloaded kernel.
+
+GitHub redirects the download to a host of the form `productionresultssa<n>.blob.core.windows.net`. If your environment blocks this host, tell the user, as `*.blob.core.windows.net` must then be allowed in the network settings of the environment.
