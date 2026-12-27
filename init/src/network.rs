@@ -550,39 +550,69 @@ pub fn configure() -> bool {
     }
 
     if let Some(gateway) = gateway {
-        // Route to `0.0.0.0/0`, which is the default route.
-        let route = RtEntry {
-            padding1: 0,
-            destination: SockAddrIn {
-                family: 2,
-                ..SockAddrIn::default()
-            },
-            gateway: SockAddrIn {
-                family: 2,
-                address: gateway,
-                ..SockAddrIn::default()
-            },
-            netmask: SockAddrIn {
-                family: 2,
-                ..SockAddrIn::default()
-            },
-            flags: 0x1 | 0x2, // RTF_UP | RTF_GATEWAY
-            padding2: [0; 3],
-            device: client.name.as_ptr(),
-            padding3: [0; 3],
-        };
-        // SAFETY: `route` is a valid `rtentry` structure, whose `device` field points to a
-        // NUL-terminated string that outlives the system call.
-        if let Err(err) = unsafe {
-            syscalls::syscall!(
-                syscalls::Sysno::ioctl,
-                client.socket.as_raw_fd(),
-                0x890busize, // SIOCADDRT
-                &raw const route
-            )
-        } {
-            println!("Failed to set the default route to network interface {name}: {err}");
-            return false;
+        // The kernel refuses a gateway that it doesn't know how to reach. Some hosting providers
+        // give a gateway that is outside of the network of the interface, typically alongside with
+        // the network mask `255.255.255.255`, in which case a route to the gateway itself must be
+        // added first.
+        let is_gateway_in_network = (u32::from_be_bytes(address) ^ u32::from_be_bytes(gateway))
+            & u32::from_be_bytes(netmask)
+            == 0;
+        // Each route is a destination, a network mask, a gateway, and flags.
+        let gateway_route = (!is_gateway_in_network).then_some((
+            gateway,
+            [255; 4],
+            [0; 4],
+            0x1 | 0x4, // RTF_UP | RTF_HOST
+        ));
+        // Route to `0.0.0.0/0`.
+        let default_route = (
+            [0; 4],
+            [0; 4],
+            gateway,
+            0x1 | 0x2, // RTF_UP | RTF_GATEWAY
+        );
+
+        for (destination, netmask, gateway, flags) in
+            gateway_route.into_iter().chain([default_route])
+        {
+            let route = RtEntry {
+                padding1: 0,
+                destination: SockAddrIn {
+                    family: 2,
+                    address: destination,
+                    ..SockAddrIn::default()
+                },
+                gateway: SockAddrIn {
+                    family: 2,
+                    address: gateway,
+                    ..SockAddrIn::default()
+                },
+                netmask: SockAddrIn {
+                    family: 2,
+                    address: netmask,
+                    ..SockAddrIn::default()
+                },
+                flags,
+                padding2: [0; 3],
+                device: client.name.as_ptr(),
+                padding3: [0; 3],
+            };
+            // SAFETY: `route` is a valid `rtentry` structure, whose `device` field points to a
+            // NUL-terminated string that outlives the system call.
+            if let Err(err) = unsafe {
+                syscalls::syscall!(
+                    syscalls::Sysno::ioctl,
+                    client.socket.as_raw_fd(),
+                    0x890busize, // SIOCADDRT
+                    &raw const route
+                )
+            } {
+                println!(
+                    "Failed to set the route to {} on network interface {name}: {err}",
+                    core::net::Ipv4Addr::from(destination)
+                );
+                return false;
+            }
         }
     }
 
