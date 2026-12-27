@@ -592,7 +592,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "p2p-quic"
+name = "p2p-lib-quic"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
