@@ -1,6 +1,7 @@
 extern crate alloc;
 
 mod alloc_mmap;
+mod clock;
 mod executor_interface;
 mod gpu;
 mod kernel_modules;
@@ -111,7 +112,9 @@ pub fn run(config: Config) -> ! {
         println!("Failed to mount /dev: {err}");
     }
     // Requires `/sys` to be mounted.
-    network::configure();
+    if network::configure() {
+        clock::synchronize();
+    }
 
     // Storage devices can appear a long time after the kernel has started. As nothing works without
     // the boot partition, it is waited for without any time limit.

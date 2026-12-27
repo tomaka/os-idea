@@ -102,6 +102,7 @@ struct DhcpClient {
 // TODO: the lease is never renewed, and the DNS servers advertised by the DHCP server are
 // ignored
 // TODO: do this in the background rather than delaying the start of the programs
+#[must_use]
 pub fn configure() -> bool {
     let mut dhcp_clients = Vec::<DhcpClient>::new();
     // Names of the interfaces that don't need to be considered again: the ones that are in
