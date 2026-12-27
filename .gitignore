@@ -1,3 +1,7 @@
 /target
 /init/target
 /init-gpu-helper/target
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
