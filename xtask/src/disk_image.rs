@@ -1,4 +1,4 @@
-use crate::{Architecture, Target};
+use crate::{Architecture, BootMethod, Target};
 use core::{fmt, iter};
 use std::{
     fs, io,
@@ -11,13 +11,17 @@ use std::{
 /// This is done in two steps:
 ///
 /// - First, the base image is created. It contains everything that doesn't originate from the
-///   source code of this repository: the kernel at `EFI/BOOT/BOOTX64.EFI` or
-///   `EFI/BOOT/BOOTAA64.EFI` depending on the target, the kernel modules of the GPU drivers in
-///   `modules`, the content of `gpu_libraries_dir` in `gpu/lib`, and the content of
-///   `gpu_firmware_dir` in `firmware`.
+///   source code of this repository: the kernel, the device trees at the root, the kernel modules
+///   of the GPU drivers in `modules`, the content of `gpu_libraries_dir` in `gpu/lib`, and the
+///   content of `gpu_firmware_dir` in `firmware`.
 /// - Then, the base image is copied to `disk_image_path`, and the programs compiled from this
 ///   repository are added to the copy: the `initramfs.cpio.gz` containing `init`,
 ///   `init2.wasm`, `gpu/init-gpu-helper`, and the Wasm programs at the root.
+///
+/// With UEFI, the kernel is at `EFI/BOOT/BOOTX64.EFI` or `EFI/BOOT/BOOTAA64.EFI` depending on the
+/// architecture. On the Raspberry Pis, it is at `kernel8.img`, the image also contains the
+/// `config.txt` that configures the firmware, and `gpu_firmware_dir` is ignored as the kernel doesn't
+/// contain the corresponding drivers.
 ///
 /// The base image is kept in `base_image_dir`, and the first step is skipped if none of the files
 /// that the base image contains has changed since it was created. Files are considered as
@@ -37,6 +41,7 @@ pub fn build_disk_image(
     target: Target,
     kernel_file_path: impl AsRef<Path>,
     kernel_modules_dir: impl AsRef<Path>,
+    device_trees: Vec<PathBuf>,
     init_program_path: impl AsRef<Path>,
     init2_program: Vec<u8>,
     gpu_helper_path: impl AsRef<Path>,
@@ -62,13 +67,24 @@ pub fn build_disk_image(
         String::from("firmware"),
     ];
     let mut files = vec![(
-        // Path where UEFI firmwares look for a bootloader on removable media.
-        String::from(match target.architecture() {
-            Architecture::X86_64 => "EFI/BOOT/BOOTX64.EFI",
-            Architecture::Aarch64 => "EFI/BOOT/BOOTAA64.EFI",
+        String::from(match (target.boot_method(), target.architecture()) {
+            // Path where UEFI firmwares look for a bootloader on removable media.
+            (BootMethod::Uefi, Architecture::X86_64) => "EFI/BOOT/BOOTX64.EFI",
+            (BootMethod::Uefi, Architecture::Aarch64) => "EFI/BOOT/BOOTAA64.EFI",
+            // Name of 64-bit kernels that all the models look for.
+            (BootMethod::RaspberryPi, _) => "kernel8.img",
         }),
         FileContent::HostFile(kernel_file_path.as_ref().to_path_buf()),
     )];
+    for host_path in device_trees {
+        let Some(name) = host_path.file_name().and_then(|name| name.to_str()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid device tree path: {}", host_path.display()),
+            ));
+        };
+        files.push((String::from(name), FileContent::HostFile(host_path)));
+    }
 
     let kernel_modules_dir = kernel_modules_dir.as_ref();
     let modules_dep = fs::read_to_string(kernel_modules_dir.join("modules.dep"))?;
@@ -100,16 +116,16 @@ pub fn build_disk_image(
 
     // List the directories recursively. Each entry of the stack is a directory on the host and
     // the corresponding directory on the partition.
-    let mut stack = vec![
-        (
-            gpu_libraries_dir.as_ref().to_path_buf(),
-            String::from("gpu/lib"),
-        ),
-        (
+    let mut stack = vec![(
+        gpu_libraries_dir.as_ref().to_path_buf(),
+        String::from("gpu/lib"),
+    )];
+    if target.boot_method() == BootMethod::Uefi {
+        stack.push((
             gpu_firmware_dir.as_ref().to_path_buf(),
             String::from("firmware"),
-        ),
-    ];
+        ));
+    }
     while let Some((host_dir, partition_dir)) = stack.pop() {
         for entry in fs::read_dir(&host_dir)? {
             let entry = entry?;
@@ -157,6 +173,19 @@ pub fn build_disk_image(
             FileContent::HostFile(gpu_helper_path.as_ref().to_path_buf()),
         ),
     ];
+    if target.boot_method() == BootMethod::RaspberryPi {
+        // `arm_64bit` is necessary for the models that start in 32-bit mode by default.
+        // `followkernel` loads the initramfs right after the kernel in memory. `upstream_kernel`
+        // makes the firmware look for the device trees under the names that the Linux kernel gives
+        // them, rather than the names used by the Raspberry Pi fork of the kernel.
+        programs.push((
+            String::from("config.txt"),
+            FileContent::Memory(
+                b"arm_64bit=1\ninitramfs initramfs.cpio.gz followkernel\nupstream_kernel=1\n"
+                    .to_vec(),
+            ),
+        ));
+    }
     for (hash, program_path) in wasm_programs {
         let mut file_name = String::with_capacity(hash.len() * 2 + 5);
         for byte in hash {

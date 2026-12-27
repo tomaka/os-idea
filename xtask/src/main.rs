@@ -28,7 +28,7 @@ enum Command {
         #[arg(long, value_enum)]
         target: Target,
     },
-    /// Builds the disk image, then boots it with QEMU.
+    /// Builds the disk image, then boots it with QEMU. Only for the targets that boot with UEFI.
     Run {
         /// Architecture and firmware of the machine that the disk image boots on. Defaults to
         /// UEFI with the architecture of the machine running this program, if it is supported.
@@ -57,6 +57,9 @@ pub enum Target {
     /// AArch64 machines booting with UEFI.
     #[value(name = "aarch64-uefi")]
     Aarch64Uefi,
+    /// Raspberry Pi 5 Model B, booting from an SD card or a USB drive.
+    #[value(name = "raspberrypi5")]
+    RaspberryPi5,
 }
 
 impl Target {
@@ -67,6 +70,7 @@ impl Target {
         match self {
             Target::X86_64Uefi => "x86_64-uefi",
             Target::Aarch64Uefi => "aarch64-uefi",
+            Target::RaspberryPi5 => "raspberrypi5",
         }
     }
 
@@ -75,7 +79,27 @@ impl Target {
     pub fn architecture(self) -> Architecture {
         match self {
             Target::X86_64Uefi => Architecture::X86_64,
-            Target::Aarch64Uefi => Architecture::Aarch64,
+            Target::Aarch64Uefi | Target::RaspberryPi5 => Architecture::Aarch64,
+        }
+    }
+
+    /// Returns how the machines load the kernel.
+    #[inline]
+    pub fn boot_method(self) -> BootMethod {
+        match self {
+            Target::X86_64Uefi | Target::Aarch64Uefi => BootMethod::Uefi,
+            Target::RaspberryPi5 => BootMethod::RaspberryPi,
+        }
+    }
+
+    /// Returns the file names of the device trees that describe the hardware of the machines, as
+    /// named by the Linux kernel. The firmware of the machine chooses between them. Empty if it is
+    /// the firmware that provides the description of the hardware.
+    pub fn device_trees_unordered(self) -> &'static [&'static str] {
+        match self {
+            Target::X86_64Uefi | Target::Aarch64Uefi => &[],
+            // The second one is for the boards that have the D0 revision of the processor.
+            Target::RaspberryPi5 => &["bcm2712-rpi-5-b.dtb", "bcm2712-d-rpi-5-b.dtb"],
         }
     }
 }
@@ -87,6 +111,16 @@ pub enum Architecture {
     X86_64,
     /// 64-bit ARM.
     Aarch64,
+}
+
+/// How a machine loads the kernel. See [`Target::boot_method`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootMethod {
+    /// The kernel is an EFI executable loaded by a UEFI firmware.
+    Uefi,
+    /// The kernel is loaded by the firmware of the Raspberry Pis, which is configured by the
+    /// `config.txt` file.
+    RaspberryPi,
 }
 
 /// See the `--gpu` option of [`Command::Run`].
@@ -132,6 +166,15 @@ fn main() {
         }
     };
 
+    if matches!(cli.command, Command::Run { .. }) && target.boot_method() != BootMethod::Uefi {
+        eprintln!(
+            "QEMU can't run the disk image of `{name}`. Please use `build --target {name}` instead, \
+             then write `target/image-{name}.img` to an SD card.",
+            name = target.name()
+        );
+        process::exit(1);
+    }
+
     let image_path = project_root
         .join("target")
         .join(format!("image-{}.img", target.name()));
@@ -141,6 +184,7 @@ fn main() {
     let build::BuildOutput {
         kernel,
         kernel_modules,
+        device_trees,
         init,
         init2,
         gpu_helper,
@@ -154,6 +198,7 @@ fn main() {
         target,
         kernel,
         kernel_modules,
+        device_trees,
         init,
         init2,
         gpu_helper,
