@@ -1,5 +1,6 @@
 extern crate alloc;
 
+use core::time::Duration;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -13,9 +14,10 @@ mod build_init_gpu_helper;
 mod build_kernel;
 mod build_wasm_programs;
 mod cargo;
+mod deploy;
 mod disk_image;
 mod qcow2;
-mod tofu;
+mod scaleway;
 
 #[derive(clap::Parser)]
 #[command(about = "Build tooling for the project")]
@@ -58,19 +60,27 @@ enum Command {
         #[arg(long)]
         init_secret_key_path: Option<PathBuf>,
     },
-    /// Runs the nodes listed in `bootstrap-nodes.toml` on Scaleway, using OpenTofu. Builds one disk
-    /// image and creates one Instance per node. The nodes that already exist are replaced if their
+    /// Runs the nodes listed in `bootstrap-nodes.toml` on Scaleway. Builds one disk image and creates
+    /// one Instance per node. The nodes that already exist are replaced one after the other if their
     /// image has changed, in which case the content of their disk is lost, and the ones that are no
-    /// longer in the list are removed. See `deploy/scaleway/main.tf` for how to configure it.
+    /// longer in the list are removed. Shows the changes and asks for confirmation first.
     Deploy {
+        /// Path to a TOML file containing the `access_key` and `secret_key` of a Scaleway API key,
+        /// and the `project_id` of the Scaleway project to use.
+        #[arg(long)]
+        scaleway_credentials_path: PathBuf,
         /// Path to a file containing the 32 bytes of the secret key of the `init` of a node. Can be
         /// passed multiple times. There must be one for each node of the list, in any order. The
         /// keys that don't correspond to any node are ignored.
         #[arg(long = "init-secret-key-path", required = true)]
         init_secret_key_paths: Vec<PathBuf>,
     },
-    /// Removes everything that `deploy` has created on Scaleway.
-    Destroy,
+    /// Removes everything that `deploy` has created on Scaleway. Asks for confirmation first.
+    Destroy {
+        /// See the same option of `deploy`.
+        #[arg(long)]
+        scaleway_credentials_path: PathBuf,
+    },
     /// Generates a secret key for `init`, and prints the corresponding public key.
     GenerateInitSecretKey {
         /// Path of the file to create. Must not exist yet.
@@ -229,9 +239,15 @@ fn main() {
             }
         }
         Command::Deploy { .. } => Target::X86_64UefiQcow2,
-        Command::Destroy => {
-            tofu::run(&project_root, &["init"]);
-            tofu::run(&project_root, &["destroy", "-var", "nodes={}"]);
+        Command::Destroy {
+            ref scaleway_credentials_path,
+        } => {
+            let (nodes, client) = open_scaleway(&project_root, scaleway_credentials_path);
+            run_deployment(&client, &nodes.instance_type, &[]);
+            if let Err(err) = client.object_storage(scaleway::ObjectStorageRequest::DeleteBucket) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
             return;
         }
         Command::GenerateInitSecretKey { ref path } => {
@@ -280,28 +296,22 @@ fn main() {
 
     // Everything that comes from the user is checked before building anything, in order to report
     // errors early.
-    let bootstrap_nodes = if let Command::Deploy { .. } = cli.command {
-        let path = project_root.join("bootstrap-nodes.toml");
-        let nodes = fs::read_to_string(&path)
-            .map_err(|err| err.to_string())
-            .and_then(|source| bootstrap_nodes::parse_by_document_order(&source));
-        match nodes {
-            Ok(nodes) if nodes.is_empty() => {
+    let scaleway = match &cli.command {
+        Command::Deploy {
+            scaleway_credentials_path,
+            ..
+        } => {
+            let (nodes, client) = open_scaleway(&project_root, scaleway_credentials_path);
+            if nodes.nodes.is_empty() {
                 eprintln!(
-                    "There is no node in `{}`. Please use `destroy` in order to remove all the \
-                     nodes.",
-                    path.display()
+                    "There is no node in `bootstrap-nodes.toml`. Please use `destroy` in order to \
+                     remove all the nodes."
                 );
                 process::exit(1);
             }
-            Ok(nodes) => nodes,
-            Err(err) => {
-                eprintln!("Invalid `{}`: {err}", path.display());
-                process::exit(1);
-            }
+            Some((nodes, client))
         }
-    } else {
-        Vec::new()
+        _ => None,
     };
 
     // For each image to build, the secret key of `init` and the path where to write the image.
@@ -322,7 +332,11 @@ fn main() {
         }
         Command::Deploy {
             init_secret_key_paths,
+            ..
         } => {
+            let Some((bootstrap_nodes, _)) = &scaleway else {
+                unreachable!()
+            };
             let secret_keys = init_secret_key_paths
                 .iter()
                 .map(|path| read_init_secret_key(path))
@@ -331,6 +345,7 @@ fn main() {
             fs::create_dir_all(&deploy_dir)
                 .unwrap_or_else(|err| panic!("failed to create {}: {err}", deploy_dir.display()));
             bootstrap_nodes
+                .nodes
                 .iter()
                 .map(|node| {
                     let Some(secret_key) = secret_keys.iter().find(|secret_key| {
@@ -347,14 +362,8 @@ fn main() {
                 })
                 .collect::<Vec<_>>()
         }
-        Command::Destroy | Command::GenerateInitSecretKey { .. } => unreachable!(),
+        Command::Destroy { .. } | Command::GenerateInitSecretKey { .. } => unreachable!(),
     };
-
-    if let Command::Deploy { .. } = cli.command {
-        // This is done before the build, which can take a long time, in order to detect as early as
-        // possible that OpenTofu isn't installed.
-        tofu::run(&project_root, &["init"]);
-    }
 
     let multi = indicatif::MultiProgress::new();
 
@@ -402,24 +411,21 @@ fn main() {
     match cli.command {
         Command::Build { .. } => {}
         Command::Deploy { .. } => {
-            // OpenTofu parses the values of the variables that aren't strings as expressions.
-            let mut nodes_variable = String::from("nodes={");
-            for (node, (_, image_path)) in bootstrap_nodes.iter().zip(&images) {
-                let Some(image_path) = image_path.to_str() else {
-                    eprintln!("The path `{}` isn't valid UTF-8.", image_path.display());
-                    process::exit(1);
-                };
-                let image_path = image_path
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace("${", "$${")
-                    .replace("%{", "%%{");
-                nodes_variable.push_str(&format!("\"{}\"=\"{image_path}\",", node.ip));
-            }
-            nodes_variable.push('}');
-            tofu::run(&project_root, &["apply", "-var", &nodes_variable]);
+            let Some((bootstrap_nodes, client)) = scaleway else {
+                unreachable!()
+            };
+            let nodes = bootstrap_nodes
+                .nodes
+                .iter()
+                .zip(images)
+                .map(|(node, (_, image_path))| deploy::Node {
+                    ip: node.ip,
+                    image_path,
+                })
+                .collect::<Vec<_>>();
+            run_deployment(&client, &bootstrap_nodes.instance_type, &nodes);
         }
-        Command::Destroy | Command::GenerateInitSecretKey { .. } => unreachable!(),
+        Command::Destroy { .. } | Command::GenerateInitSecretKey { .. } => unreachable!(),
         Command::Run {
             firmware,
             qemu,
@@ -549,6 +555,82 @@ fn main() {
             }
         }
     }
+}
+
+/// Reads `bootstrap-nodes.toml` and the credentials of Scaleway, and checks that Scaleway accepts
+/// them. If something is invalid, prints an error and exits the current process.
+fn open_scaleway(
+    project_root: &Path,
+    credentials_path: &Path,
+) -> (bootstrap_nodes::BootstrapNodes, scaleway::Client) {
+    let nodes_path = project_root.join("bootstrap-nodes.toml");
+    let nodes = fs::read_to_string(&nodes_path)
+        .map_err(|err| err.to_string())
+        .and_then(|source| bootstrap_nodes::parse(&source))
+        .unwrap_or_else(|err| {
+            eprintln!("Invalid `{}`: {err}", nodes_path.display());
+            process::exit(1);
+        });
+    let credentials = fs::read_to_string(credentials_path)
+        .map_err(|err| err.to_string())
+        .and_then(|source| scaleway::parse_credentials(&source))
+        .unwrap_or_else(|err| {
+            eprintln!("Invalid `{}`: {err}", credentials_path.display());
+            process::exit(1);
+        });
+
+    // The name of a zone is the name of its region followed with a number.
+    let region = nodes
+        .zone
+        .rsplit_once('-')
+        .map_or(&*nodes.zone, |(region, _)| region);
+    let client = scaleway::Client::new(scaleway::Config {
+        credentials,
+        api_url: String::from("https://api.scaleway.com"),
+        object_storage_url: format!("https://s3.{region}.scw.cloud"),
+        region: String::from(region),
+        zone: nodes.zone.clone(),
+        poll_interval: Duration::from_secs(3),
+    })
+    .and_then(|client| {
+        client.list_with_tag_unordered(scaleway::Product::Instance, "servers", "")?;
+        Ok(client)
+    })
+    .unwrap_or_else(|err| {
+        eprintln!("Failed to access Scaleway: {err}");
+        process::exit(1);
+    });
+    (nodes, client)
+}
+
+/// Makes Scaleway run exactly the given nodes, after having asked for confirmation. If the user
+/// declines or if an error happens, prints a message and exits the current process.
+fn run_deployment(client: &scaleway::Client, instance_type: &str, nodes: &[deploy::Node]) {
+    let plan = match deploy::plan(client, instance_type, nodes) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            process::exit(1);
+        }
+    };
+    if plan.is_empty() {
+        println!("Everything is already up to date.");
+        return;
+    }
+
+    println!("The following changes will be made:\n{plan}");
+    println!("Type `yes` to continue:");
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+        eprintln!("Nothing has been changed.");
+        process::exit(1);
+    }
+
+    if let Err(err) = deploy::apply(client, plan) {
+        eprintln!("Error: {err}\nRunning the same command again resumes the deployment.");
+        process::exit(1);
+    }
+    println!("Done.");
 }
 
 /// Reads a file containing the secret key of `init`. If it can't be read or if its content is
