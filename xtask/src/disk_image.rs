@@ -365,34 +365,6 @@ pub fn build_disk_image(
     Ok(())
 }
 
-/// Gives the same creation, modification, and access times to all the files and directories, as the
-/// disk image would otherwise be different every time it is built.
-#[derive(Debug)]
-struct FixedTimeProvider;
-
-impl fatfs::TimeProvider for FixedTimeProvider {
-    fn get_current_date(&self) -> fatfs::Date {
-        // Earliest date supported by FAT32.
-        fatfs::Date {
-            year: 1980,
-            month: 1,
-            day: 1,
-        }
-    }
-
-    fn get_current_date_time(&self) -> fatfs::DateTime {
-        fatfs::DateTime {
-            date: self.get_current_date(),
-            time: fatfs::Time {
-                hour: 0,
-                min: 0,
-                sec: 0,
-                millis: 0,
-            },
-        }
-    }
-}
-
 /// Content of a file to write with [`write_to_partition`].
 enum FileContent {
     /// The content is the one of the file at the given path on the host.
@@ -430,7 +402,7 @@ fn write_to_partition(
 
     let fs = fatfs::FileSystem::new(
         fscommon::StreamSlice::new(image, start, end)?,
-        fatfs::FsOptions::new().time_provider(&FixedTimeProvider),
+        fatfs::FsOptions::new(),
     )?;
 
     {
