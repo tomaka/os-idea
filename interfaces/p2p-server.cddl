@@ -1,0 +1,53 @@
+; Runs nodes of the peer-to-peer network. The program that handles this interface doesn't run any
+; node by itself, and can run multiple nodes at the same time.
+;
+; Every message and every response starts with a tag that identifies its type. Tags are unique
+; across the whole interface.
+
+message = [ start-node-request, start-node-response ]
+
+; Starts a node. The node then runs for as long as the handler of this interface, even after the
+; sender of the request has terminated.
+start-node-request = [
+    tag: 0,
+    ; Ed25519 private key that identifies the node towards the rest of the network. Must not be
+    ; shared with anyone else than the handler of this interface.
+    private-key: bytes .size 32,
+    ; UDP port that the node must listen on, for both IPv4 and IPv6.
+    udp-listening-port: 1..65535,
+    ; Nodes to contact in order to discover the rest of the network, in no particular order. Can be
+    ; empty, in which case the node waits for other nodes to connect to it. Can contain the node
+    ; itself, in which case this entry is ignored.
+    bootstrap-nodes: [ * bootstrap-node ],
+]
+
+bootstrap-node = [
+    ; Ed25519 public key that identifies the node.
+    public-key: bytes .size 32,
+    address: ipv4-address / ipv6-address,
+    ; UDP port that the node listens on.
+    port: 1..65535,
+]
+
+ipv4-address = bytes .size 4
+
+ipv6-address = bytes .size 16
+
+; No node has been started, unless the response is `node-started`.
+start-node-response = node-started / udp-port-occupied / private-key-already-used
+
+; The node is running, and is listening on the UDP port. This doesn't mean that it has managed to
+; contact any other node.
+node-started = [
+    tag: 1,
+]
+
+; The UDP port is already in use, by another node or by another program.
+udp-port-occupied = [
+    tag: 2,
+]
+
+; The handler of this interface already runs a node that has this private key.
+private-key-already-used = [
+    tag: 3,
+]
