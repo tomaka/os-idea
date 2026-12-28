@@ -10,15 +10,20 @@
 //! Unless indicated otherwise, this is also what the `SAFETY` comments rely on: the objects passed
 //! to Vulkan are valid, and the program is responsible for the rest.
 
-use alloc::{collections::VecDeque, ffi::CString, string::String, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, ffi::CString, string::String, sync::Arc, vec, vec::Vec};
 use ash::vk;
 use core::ptr::NonNull;
 use objects::{Device, Instance, Mapping, Object, ObjectKind, Objects, handles};
-use std::sync::{Mutex, mpsc};
+use std::{
+    os::fd::OwnedFd,
+    sync::{Mutex, mpsc},
+};
+use swapchain::{AcquireRequest, Swapchain};
 
 mod commands;
 mod convert;
 pub mod objects;
+mod swapchain;
 mod tests;
 
 pub mod bindings {
@@ -38,8 +43,18 @@ pub struct Vulkan {
     devices: hashbrown::HashMap<u64, DeviceState, fnv::FnvBuildHasher>,
     /// Objects created by the program, except for the devices.
     objects: Objects,
-    /// Where to send the responses. Shared with the threads that wait for the GPU.
-    responses: mpsc::Sender<Response>,
+    /// Swapchains created by the program, indexed by identifier. The identifiers are shared with
+    /// [`Vulkan::objects`].
+    swapchains: hashbrown::HashMap<u64, Swapchain, fnv::FnvBuildHasher>,
+    /// Swapchains whose window hasn't been created by `init` yet, indexed by window.
+    pending_swapchains: hashbrown::HashMap<u32, PendingSwapchain, fnv::FnvBuildHasher>,
+    /// Displays that the program can use, in the order in which they are reported to the program.
+    displays: Vec<Display>,
+    /// Identifier of the next window to create.
+    next_window: u32,
+    /// Where to send the responses and the messages related to windows. Shared with the threads that
+    /// wait for the GPU.
+    events: mpsc::Sender<Event>,
 }
 
 /// GPU that a program can use.
@@ -50,7 +65,50 @@ pub struct PhysicalDevice {
     pub physical_device: vk::PhysicalDevice,
 }
 
-/// Response to a request, sent on the channel passed to [`Vulkan::new`].
+/// Display that a program can use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Display {
+    /// Human-readable name.
+    pub name: String,
+    /// Size in millimeters, or 0 if unknown.
+    pub physical_dimensions: (u32, u32),
+    /// Size in pixels.
+    pub resolution: (u32, u32),
+    /// Refresh rate in thousandths of a hertz.
+    pub refresh_rate: u32,
+}
+
+/// Event sent on the channel passed to [`Vulkan::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A request has been answered.
+    Response(Response),
+    /// `init` must create a window, then either [`Vulkan::window_created`] or
+    /// [`Vulkan::window_creation_failed`] must be called.
+    CreateWindow {
+        /// Identifier of the window.
+        window: u32,
+        /// Index of the display in the list passed to [`Vulkan::new`].
+        display: u32,
+        /// Number of buffers of the window. Always between 2 and 8.
+        buffer_count: u32,
+    },
+    /// `init` must show the content of a buffer, then [`Vulkan::buffer_released`] must be called
+    /// once the buffer is no longer on the screen.
+    Present {
+        /// Identifier of the window.
+        window: u32,
+        /// Index of the buffer.
+        buffer: u32,
+    },
+    /// `init` must destroy a window.
+    DestroyWindow {
+        /// Identifier of the window.
+        window: u32,
+    },
+}
+
+/// See [`Event::Response`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     /// Identifier of the request.
@@ -71,6 +129,18 @@ struct DeviceState {
     queues: hashbrown::HashMap<(u32, u32), Queue, fnv::FnvBuildHasher>,
 }
 
+/// See [`Vulkan::pending_swapchains`].
+struct PendingSwapchain {
+    /// Identifier of the request to answer.
+    request_id: u32,
+    /// Images of the swapchain.
+    images: Vec<Arc<Object>>,
+    /// Size in pixels of the images.
+    extent: vk::Extent2D,
+    /// Device that the swapchain belongs to.
+    device: Arc<Device>,
+}
+
 /// Queue of a [`DeviceState`].
 struct Queue {
     /// The Vulkan queue.
@@ -79,7 +149,7 @@ struct Queue {
     /// or a later one.
     timeline: vk::Semaphore,
     /// Object that owns [`Queue::timeline`].
-    _timeline_object: Arc<Object>,
+    timeline_object: Arc<Object>,
     /// Number of submissions sent to the queue so far.
     num_submissions: u64,
     /// Submissions that the GPU might not have finished yet, from the oldest to the newest. For
@@ -121,15 +191,108 @@ impl Vulkan {
     /// `generation` must be greater than the ones previously used for the same program.
     pub fn new(
         physical_devices: Vec<PhysicalDevice>,
+        displays: Vec<Display>,
         generation: u32,
-        responses: mpsc::Sender<Response>,
+        events: mpsc::Sender<Event>,
     ) -> Self {
         Vulkan {
             physical_devices,
             devices: hashbrown::HashMap::default(),
             objects: Objects::new(generation),
-            responses,
+            swapchains: hashbrown::HashMap::default(),
+            pending_swapchains: hashbrown::HashMap::default(),
+            displays,
+            next_window: 0,
+            events,
         }
+    }
+
+    /// Must be called when `init` has created a window, after a [`Event::CreateWindow`].
+    ///
+    /// `buffers` are the DMA-BUFs of the window, and `pitch` is their number of bytes between the
+    /// start of two rows.
+    pub fn window_created(&mut self, window: u32, pitch: u32, buffers: Vec<OwnedFd>) {
+        let Some(pending) = self.pending_swapchains.remove(&window) else {
+            return;
+        };
+
+        let swapchain = if buffers.len() != pending.images.len()
+            || pitch / 4 < pending.extent.width
+            || !pitch.is_multiple_of(4)
+        {
+            Err(vk::Result::ERROR_INITIALIZATION_FAILED)
+        } else if !self
+            .devices
+            .values()
+            .any(|state| Arc::ptr_eq(&state.device, &pending.device))
+        {
+            // The program has destroyed the device in the meantime.
+            Err(vk::Result::ERROR_VALIDATION_FAILED_EXT)
+        } else {
+            Swapchain::new(
+                pending.device,
+                window,
+                pending.images.clone(),
+                buffers,
+                pitch,
+                pending.extent,
+                self.events.clone(),
+            )
+        };
+
+        let message = match swapchain {
+            Ok(swapchain) => {
+                let images = pending
+                    .images
+                    .into_iter()
+                    .map(|image| vulkan::Image(self.objects.insert_shared(image)))
+                    .collect::<Vec<_>>();
+                let id = self.objects.allocate_id();
+                self.swapchains.insert(id, swapchain);
+                let mut message = Vec::new();
+                vulkan::SwapchainCreated {
+                    tag: (),
+                    swapchain: vulkan::Swapchain(id),
+                    images,
+                }
+                .encode_into(|bytes| message.extend_from_slice(bytes));
+                message
+            }
+            Err(err) => {
+                let _ = self.events.send(Event::DestroyWindow { window });
+                encode_error(err)
+            }
+        };
+        let _ = self.events.send(Event::Response(Response {
+            id: pending.request_id,
+            message,
+        }));
+    }
+
+    /// Must be called when `init` has failed to create a window, after a [`Event::CreateWindow`].
+    pub fn window_creation_failed(&mut self, window: u32) {
+        if let Some(pending) = self.pending_swapchains.remove(&window) {
+            let _ = self.events.send(Event::Response(Response {
+                id: pending.request_id,
+                message: encode_error(vk::Result::ERROR_INITIALIZATION_FAILED),
+            }));
+        }
+    }
+
+    /// Must be called when a buffer that was presented with [`Event::Present`] is no longer on the
+    /// screen.
+    pub fn buffer_released(&mut self, window: u32, buffer: u32) {
+        // The program might have destroyed the swapchain in the meantime.
+        let Some((id, swapchain)) = self
+            .swapchains
+            .iter_mut()
+            .find(|(_, swapchain)| swapchain.window == window)
+        else {
+            return;
+        };
+        swapchain.buffer_released(buffer);
+        let id = *id;
+        self.answer_acquire_requests(id);
     }
 
     /// Executes a notification.
@@ -148,6 +311,16 @@ impl Vulkan {
             let objects = self
                 .objects
                 .remove_all_unordered(|object| Arc::ptr_eq(&object.device, &device));
+            let swapchains = self
+                .swapchains
+                .extract_if(|_, swapchain| Arc::ptr_eq(&swapchain.device, &device))
+                .map(|(_, swapchain)| swapchain)
+                .collect::<Vec<_>>();
+            for mut swapchain in swapchains {
+                for response in swapchain.retire() {
+                    let _ = self.events.send(Event::Response(response));
+                }
+            }
             // The objects must not be destroyed before the GPU has finished, which can take a long
             // time or never happen.
             // If the thread can't be created, the closure is dropped, and thus everything that it
@@ -159,6 +332,12 @@ impl Vulkan {
                 drop(queues);
                 drop(objects);
             });
+        } else if let Some(mut swapchain) = self.swapchains.remove(&id) {
+            for response in swapchain.retire() {
+                let _ = self.events.send(Event::Response(response));
+            }
+            self.objects
+                .remove_all_unordered(|object| swapchain.contains_image(object));
         } else if let Some(object) = self.objects.remove(id)
             && let ObjectKind::DescriptorPool {
                 pool: destroyed_pool,
@@ -186,10 +365,10 @@ impl Vulkan {
         };
         // An error happens if the receiver has been destroyed, in which case nobody is interested
         // in the response.
-        let _ = self.responses.send(Response {
+        let _ = self.events.send(Event::Response(Response {
             id,
             message: response,
-        });
+        }));
         Ok(())
     }
 
@@ -354,11 +533,12 @@ impl Vulkan {
             let (memory_properties, usable_memory_types) = physical_device.memory_properties();
             let device = Arc::new(Device {
                 device,
+                physical_device: physical_device.physical_device,
                 memory_properties,
                 usable_memory_types,
                 // The limit is always a power of two, but be careful to never divide by 0.
                 non_coherent_atom_size: limits.non_coherent_atom_size.max(1),
-                _instance: physical_device.instance.clone(),
+                instance: physical_device.instance.clone(),
             });
 
             let mut queues = hashbrown::HashMap::default();
@@ -384,7 +564,7 @@ impl Vulkan {
                     Queue {
                         queue,
                         timeline,
-                        _timeline_object: Arc::new(Object {
+                        timeline_object: Arc::new(Object {
                             kind: ObjectKind::Semaphore {
                                 semaphore: timeline,
                                 timeline: true,
@@ -1717,41 +1897,8 @@ impl Vulkan {
             }
             let device = state.device.clone();
 
-            // SAFETY: the queue family exists.
-            let pool = unsafe {
-                device.device.create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(request.queue_family_index),
-                    None,
-                )
-            }?;
-            // The pool is stored in an object immediately, so that it is destroyed if an error
-            // happens below.
-            let mut object = Object {
-                kind: ObjectKind::CommandBuffer {
-                    pool,
-                    command_buffer: vk::CommandBuffer::null(),
-                },
-                dependencies: Vec::new(),
-                device: device.clone(),
-            };
-            // SAFETY: the pool belongs to the device.
-            let command_buffers = unsafe {
-                device.device.allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-            }?;
-            let [allocated] = command_buffers[..] else {
-                unreachable!()
-            };
-            object.kind = ObjectKind::CommandBuffer {
-                pool,
-                command_buffer: allocated,
-            };
-
+            let (mut object, allocated) =
+                device.allocate_command_buffer(request.queue_family_index)?;
             let mut usage = vk::CommandBufferUsageFlags::empty();
             if request.one_time_submit {
                 usage |= vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT;
@@ -1844,38 +1991,288 @@ impl Vulkan {
                         .signal_semaphore_infos(signal_semaphores)
                 })
                 .collect::<Vec<_>>();
-            // SAFETY: see the documentation of the module. The queues are only used here.
-            unsafe {
-                device
-                    .device
-                    .queue_submit2(queue.queue, &submit_infos, fence)
-            }?;
-            queue.num_submissions += 1;
-            queue.in_progress.push_back((queue.num_submissions, used));
-
-            // Update the timeline of the queue. This is a separate submission because the signal
-            // operation of a semaphore waits for everything that was submitted earlier, including
-            // the fence, whereas a fence is signaled after the semaphores of the same submission.
-            // If an error happens, the next submission will update the timeline.
-            // SAFETY: the timeline belongs to the device, and its value only ever increases.
-            let _ = unsafe {
-                device.device.queue_submit2(
-                    queue.queue,
-                    &[vk::SubmitInfo2::default().signal_semaphore_infos(&[
-                        vk::SemaphoreSubmitInfo::default()
-                            .semaphore(queue.timeline)
-                            .value(queue.num_submissions)
-                            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-                    ])],
-                    vk::Fence::null(),
-                )
+            queue.submit(device, &submit_infos, fence, used)?;
+            vulkan::Success { tag: () }.encode_into(|bytes| response.extend_from_slice(bytes));
+        } else if let Ok(request) = vulkan::EnumerateDisplaysRequest::decode(message) {
+            self.physical_device(request.physical_device)?;
+            vulkan::Displays {
+                tag: (),
+                displays: (0u32..)
+                    .zip(&self.displays)
+                    .map(|(index, display)| {
+                        let resolution = vulkan::Extent2d {
+                            width: display.resolution.0,
+                            height: display.resolution.1,
+                        };
+                        vulkan::DisplayProperties {
+                            display_name: &display.name,
+                            physical_dimensions: vulkan::Extent2d {
+                                width: display.physical_dimensions.0,
+                                height: display.physical_dimensions.1,
+                            },
+                            physical_resolution: resolution.clone(),
+                            // Each display has a single mode, identified by the index of the
+                            // display.
+                            modes: vec![vulkan::DisplayModeProperties {
+                                display_mode: vulkan::DisplayMode(index),
+                                visible_region: resolution,
+                                refresh_rate: display.refresh_rate,
+                            }],
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            }
+            .encode_into(|bytes| response.extend_from_slice(bytes));
+        } else if let Ok(request) = vulkan::GetSwapchainCapabilitiesRequest::decode(message) {
+            let physical_device = self.physical_device(request.physical_device)?;
+            let extent = self.display_mode_extent(&request.display_mode)?;
+            // SAFETY: the physical device belongs to the instance.
+            let queue_families = unsafe {
+                physical_device
+                    .instance
+                    .instance
+                    .get_physical_device_queue_family_properties(physical_device.physical_device)
             };
+            vulkan::SwapchainCapabilities {
+                tag: (),
+                min_image_count: 2,
+                max_image_count: 8,
+                supported_usage_flags: vulkan::ImageUsageFlags(u64::from(
+                    swapchain::supported_usage().as_raw(),
+                )),
+                formats: swapchain::formats_by_preference(
+                    &physical_device.instance.instance,
+                    physical_device.physical_device,
+                    extent,
+                )
+                .into_iter()
+                .map(|format| {
+                    // The formats are always positive.
+                    vulkan::Format(
+                        u64::try_from(format.as_raw()).unwrap_or_else(|_| unreachable!()),
+                    )
+                })
+                .collect::<Vec<_>>(),
+                queue_family_indices: (0u32..)
+                    .zip(queue_families)
+                    .filter(|(_, family)| {
+                        // Presenting an image performs a copy.
+                        family.queue_flags.intersects(
+                            vk::QueueFlags::GRAPHICS
+                                | vk::QueueFlags::COMPUTE
+                                | vk::QueueFlags::TRANSFER,
+                        )
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>(),
+            }
+            .encode_into(|bytes| response.extend_from_slice(bytes));
+        } else if let Ok(request) = vulkan::CreateSwapchainRequest::decode(message) {
+            let device = self.device(request.device)?.clone();
+            let extent = self.display_mode_extent(&request.display_mode)?;
+            let format = vk::Format::from(request.image_format);
+            let usage = vk::ImageUsageFlags::from(request.image_usage);
+            let formats = swapchain::formats_by_preference(
+                &device.instance.instance,
+                device.physical_device,
+                extent,
+            );
+            if !formats.contains(&format)
+                || usage.is_empty()
+                || !swapchain::supported_usage().contains(usage)
+                || request.min_image_count > 8
+            {
+                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT.into());
+            }
+            if let Some(vulkan::Swapchain(id)) = request.old_swapchain {
+                let old_swapchain = self
+                    .swapchains
+                    .get_mut(&id)
+                    .ok_or_else(|| self.objects.unknown_id_error(id))?;
+                for response in old_swapchain.retire() {
+                    let _ = self.events.send(Event::Response(response));
+                }
+            }
+
+            let buffer_count = request.min_image_count.max(2);
+            let mut create_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                // Necessary in order to present the image.
+                .usage(usage | vk::ImageUsageFlags::TRANSFER_SRC);
+            if !request.concurrent_queue_families.is_empty() {
+                create_info = create_info
+                    .sharing_mode(vk::SharingMode::CONCURRENT)
+                    .queue_family_indices(&request.concurrent_queue_families);
+            }
+            let images = (0..buffer_count)
+                .map(|_| {
+                    // SAFETY: see the documentation of the module.
+                    let image = unsafe { device.device.create_image(&create_info, None) }?;
+                    // From now on, the image is destroyed automatically.
+                    let object = Object {
+                        kind: ObjectKind::Image {
+                            image,
+                            bound_memory: Mutex::new(None),
+                        },
+                        dependencies: Vec::new(),
+                        device: device.clone(),
+                    };
+                    // SAFETY: the image belongs to the device.
+                    let requirements =
+                        unsafe { device.device.get_image_memory_requirements(image) };
+                    let (memory, memory_object) = device.allocate_memory(
+                        requirements,
+                        &[
+                            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                            vk::MemoryPropertyFlags::empty(),
+                        ],
+                    )?;
+                    // SAFETY: the memory comes from the requirements of the image.
+                    unsafe { device.device.bind_image_memory(image, memory, 0) }?;
+                    if let ObjectKind::Image { bound_memory, .. } = &object.kind {
+                        *bound_memory.lock().unwrap_or_else(|_| unreachable!()) =
+                            Some(memory_object);
+                    }
+                    Ok(Arc::new(object))
+                })
+                .collect::<Result<Vec<_>, vk::Result>>()?;
+
+            let window = self.next_window;
+            self.next_window = window.wrapping_add(1);
+            self.pending_swapchains.insert(
+                window,
+                PendingSwapchain {
+                    request_id,
+                    images,
+                    extent,
+                    device,
+                },
+            );
+            let _ = self.events.send(Event::CreateWindow {
+                window,
+                // The mode is identified by the index of the display.
+                display: request.display_mode.0,
+                buffer_count,
+            });
+            return Ok(None);
+        } else if let Ok(request) = vulkan::AcquireNextImageRequest::decode(message) {
+            let vulkan::Swapchain(id) = request.swapchain;
+            let swapchain = self
+                .swapchains
+                .get_mut(&id)
+                .ok_or_else(|| self.objects.unknown_id_error(id))?;
+            if swapchain.retired {
+                return Err(vk::Result::ERROR_OUT_OF_DATE_KHR.into());
+            }
+            let mut used = Vec::new();
+            let semaphore = match request.semaphore {
+                Some(semaphore) => self.objects.get_used(
+                    &swapchain.device,
+                    semaphore.0,
+                    binary_semaphore,
+                    &mut used,
+                )?,
+                None => vk::Semaphore::null(),
+            };
+            let fence = match request.fence {
+                Some(fence) => self.objects.get_used(
+                    &swapchain.device,
+                    fence.0,
+                    handles!(Fence { fence }),
+                    &mut used,
+                )?,
+                None => vk::Fence::null(),
+            };
+            swapchain.acquire(AcquireRequest {
+                request_id,
+                semaphore,
+                fence,
+                used,
+            });
+            self.answer_acquire_requests(id);
+            return Ok(None);
+        } else if let Ok(request) = vulkan::QueuePresentRequest::decode(message) {
+            self.release_finished_submissions();
+
+            let state = self
+                .devices
+                .get_mut(&request.device.0)
+                .ok_or_else(|| self.objects.unknown_id_error(request.device.0))?;
+            let swapchain = self
+                .swapchains
+                .get_mut(&request.swapchain.0)
+                .ok_or_else(|| self.objects.unknown_id_error(request.swapchain.0))?;
+            if !Arc::ptr_eq(&state.device, &swapchain.device) {
+                return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT.into());
+            }
+            let mut used = Vec::new();
+            let wait_semaphores = request
+                .wait_semaphores
+                .into_iter()
+                .map(|semaphore| {
+                    self.objects
+                        .get_used(&state.device, semaphore.0, binary_semaphore, &mut used)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            swapchain.present(
+                state,
+                (request.queue_family_index, request.queue_index),
+                request.image_index,
+                &wait_semaphores,
+                used,
+            )?;
             vulkan::Success { tag: () }.encode_into(|bytes| response.extend_from_slice(bytes));
         } else {
             return Err(RequestError::InvalidMessage);
         }
 
         Ok(Some(response))
+    }
+
+    /// Returns the size in pixels of a display mode.
+    fn display_mode_extent(
+        &self,
+        vulkan::DisplayMode(index): &vulkan::DisplayMode,
+    ) -> Result<vk::Extent2D, RequestError> {
+        usize::try_from(*index)
+            .ok()
+            .and_then(|index| self.displays.get(index))
+            .map(|display| vk::Extent2D {
+                width: display.resolution.0,
+                height: display.resolution.1,
+            })
+            .ok_or(RequestError::Vulkan(
+                vk::Result::ERROR_VALIDATION_FAILED_EXT,
+            ))
+    }
+
+    /// Answers the requests that are waiting for an image of the given swapchain, if possible.
+    fn answer_acquire_requests(&mut self, swapchain: u64) {
+        let Some(swapchain) = self.swapchains.get_mut(&swapchain) else {
+            return;
+        };
+        let Some(state) = self
+            .devices
+            .values_mut()
+            .find(|state| Arc::ptr_eq(&state.device, &swapchain.device))
+        else {
+            // Swapchains are destroyed at the same time as their device.
+            unreachable!()
+        };
+        for response in swapchain.answer_acquire_requests(state) {
+            // See `Vulkan::request`.
+            let _ = self.events.send(Event::Response(response));
+        }
     }
 
     /// Returns the physical device with the given index.
@@ -2007,7 +2404,7 @@ impl Vulkan {
         }
 
         // TODO: use a single thread for all the requests?
-        let responses = self.responses.clone();
+        let events = self.events.clone();
         std::thread::Builder::new()
             .spawn(move || {
                 let mut message = Vec::new();
@@ -2019,10 +2416,10 @@ impl Vulkan {
                     Err(err) => message = encode_error(err),
                 }
                 // See `Vulkan::request`.
-                let _ = responses.send(Response {
+                let _ = events.send(Event::Response(Response {
                     id: request_id,
                     message,
-                });
+                }));
             })
             .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
         Ok(None)
@@ -2050,6 +2447,44 @@ impl Vulkan {
                 {}
             }
         }
+    }
+}
+
+impl Queue {
+    /// Submits work to the queue, and returns the value that [`Queue::timeline`] will have once it
+    /// has finished. `used` are the objects to keep alive in the meantime.
+    ///
+    /// `device` must be the device that the queue belongs to.
+    fn submit(
+        &mut self,
+        device: &Device,
+        submits: &[vk::SubmitInfo2],
+        fence: vk::Fence,
+        used: Vec<Arc<Object>>,
+    ) -> Result<u64, vk::Result> {
+        // SAFETY: see the documentation of the module. The queues are only used here.
+        unsafe { device.device.queue_submit2(self.queue, submits, fence) }?;
+        self.num_submissions += 1;
+        self.in_progress.push_back((self.num_submissions, used));
+
+        // Update the timeline of the queue. This is a separate submission because the signal
+        // operation of a semaphore waits for everything that was submitted earlier, including
+        // the fence, whereas a fence is signaled after the semaphores of the same submission.
+        // If an error happens, the next submission will update the timeline.
+        // SAFETY: the timeline belongs to the device, and its value only ever increases.
+        let _ = unsafe {
+            device.device.queue_submit2(
+                self.queue,
+                &[vk::SubmitInfo2::default().signal_semaphore_infos(&[
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(self.timeline)
+                        .value(self.num_submissions)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                ])],
+                vk::Fence::null(),
+            )
+        };
+        Ok(self.num_submissions)
     }
 }
 
@@ -2730,6 +3165,17 @@ fn timeline_semaphore(kind: &ObjectKind) -> Option<vk::Semaphore> {
         ObjectKind::Semaphore {
             semaphore,
             timeline: true,
+        } => Some(*semaphore),
+        _ => None,
+    }
+}
+
+/// Function to pass to [`Objects::get`] in order to only accept binary semaphores.
+fn binary_semaphore(kind: &ObjectKind) -> Option<vk::Semaphore> {
+    match kind {
+        ObjectKind::Semaphore {
+            semaphore,
+            timeline: false,
         } => Some(*semaphore),
         _ => None,
     }

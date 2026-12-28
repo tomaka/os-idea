@@ -40,7 +40,6 @@ convert_numeric_values! {
     FrontFace => FrontFace,
     ImageAspectFlags => ImageAspectFlags,
     ImageCreateFlags => ImageCreateFlags,
-    ImageLayout => ImageLayout,
     ImageTiling => ImageTiling,
     ImageType => ImageType,
     ImageUsageFlags => ImageUsageFlags,
@@ -62,6 +61,19 @@ convert_numeric_values! {
     StencilFaceFlags => StencilFaceFlags,
     StencilOp => StencilOp,
     VertexInputRate => VertexInputRate,
+}
+
+impl From<vulkan::ImageLayout> for vk::ImageLayout {
+    fn from(vulkan::ImageLayout(value): vulkan::ImageLayout) -> Self {
+        // No valid value is out of range.
+        match vk::ImageLayout::from_raw(i32::try_from(value).unwrap_or(i32::MAX)) {
+            // This layout doesn't exist from the point of view of the driver, as the driver isn't
+            // aware of the swapchains. The general layout doesn't require the image to have any
+            // specific usage, and supports the copy that the `swapchain` module performs.
+            vk::ImageLayout::PRESENT_SRC_KHR => vk::ImageLayout::GENERAL,
+            layout => layout,
+        }
+    }
 }
 
 impl From<vulkan::Extent3d> for vk::Extent3D {

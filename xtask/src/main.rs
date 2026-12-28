@@ -218,10 +218,14 @@ pub enum ImageFormat {
 /// See the `--gpu` option of [`Command::Run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Gpu {
-    /// No GPU. The Vulkan driver falls back to lavapipe, which renders on the CPU.
+    /// No GPU and no monitor. The Vulkan driver falls back to lavapipe, which renders on the CPU.
     None,
+    /// virtio-gpu without Vulkan. The monitor is a window opened by QEMU. The Vulkan driver falls
+    /// back to lavapipe, which renders on the CPU.
+    Virtio,
     /// virtio-gpu with Venus, which forwards Vulkan to the GPU of the host. Requires a QEMU
     /// built with virglrenderer with Venus support, and a host with a working Vulkan driver.
+    /// There is a monitor, but it isn't visible.
     /// On macOS, the QEMU of Homebrew doesn't support this, and a patched QEMU must be passed
     /// with `--qemu`.
     Venus,
@@ -553,6 +557,19 @@ fn main() {
             match gpu {
                 Gpu::None => {
                     command.args(["-machine", machine, "-nographic"]);
+                }
+                Gpu::Virtio => {
+                    // The console stays on the serial port. QEMU chooses how to open a window.
+                    command.args([
+                        "-machine",
+                        machine,
+                        "-device",
+                        "virtio-gpu-pci",
+                        "-vga",
+                        "none",
+                        "-serial",
+                        "mon:stdio",
+                    ]);
                 }
                 Gpu::Venus => {
                     // QEMU only has this device when built with both OpenGL and virglrenderer.

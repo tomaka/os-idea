@@ -4,8 +4,8 @@
 //! part of Mesa. The `TEST_VULKAN_DRIVER` environment variable can contain the path to another
 //! driver.
 
-use super::{InvalidMessage, Response, Vulkan, bindings::vulkan};
-use alloc::{vec, vec::Vec};
+use super::{Display, Event, InvalidMessage, Response, Vulkan, bindings::vulkan};
+use alloc::{collections::VecDeque, vec, vec::Vec};
 use ash::vk;
 use core::time::Duration;
 use std::{ffi::OsString, sync::mpsc};
@@ -17,7 +17,8 @@ macro_rules! request {
         let mut message = Vec::new();
         $request.encode_into(|bytes| message.extend_from_slice(bytes));
         assert_eq!($vulkan.request(5, &message), Ok(()));
-        let Response { id: 5, message } = $responses.recv_timeout(Duration::from_secs(60)).unwrap()
+        let Event::Response(Response { id: 5, message }) =
+            $responses.recv_timeout(Duration::from_secs(60)).unwrap()
         else {
             panic!()
         };
@@ -64,7 +65,7 @@ fn random_memory_operations() {
     for generation in 0..5 {
         let physical_devices = crate::load_driver(&driver, None).unwrap();
         let (responses_tx, responses) = mpsc::channel();
-        let mut vulkan = Vulkan::new(physical_devices, generation, responses_tx);
+        let mut vulkan = Vulkan::new(physical_devices, vec![], generation, responses_tx);
 
         let physical_devices = request!(
             vulkan,
@@ -657,7 +658,7 @@ fn compute_then_draw() {
         std::env::var_os("TEST_VULKAN_DRIVER").unwrap_or(OsString::from("libvulkan_lvp.so"));
     let physical_devices = crate::load_driver(&driver, None).unwrap();
     let (responses_tx, responses) = mpsc::channel();
-    let mut vulkan = Vulkan::new(physical_devices, 0, responses_tx);
+    let mut vulkan = Vulkan::new(physical_devices, vec![], 0, responses_tx);
 
     let memory_types = request!(
         vulkan,
@@ -1572,4 +1573,479 @@ fn tags_are_hashes_of_names() {
         }
     }
     assert!(num_tags > 100);
+}
+
+/// Performs random operations on swapchains, and compares the content of the buffers of the windows
+/// with what the program has presented.
+#[test]
+fn random_swapchain_operations() {
+    let driver =
+        std::env::var_os("TEST_VULKAN_DRIVER").unwrap_or(OsString::from("libvulkan_lvp.so"));
+
+    let physical_devices = crate::load_driver(&driver, None).unwrap();
+    let (events_tx, events) = mpsc::channel();
+    let displays = (0..3)
+        .map(|index| Display {
+            name: format!("display {index}"),
+            physical_dimensions: (rand::random_range(0..1000), rand::random_range(0..1000)),
+            resolution: (rand::random_range(1..500), rand::random_range(1..500)),
+            refresh_rate: rand::random(),
+        })
+        .collect::<Vec<_>>();
+    let mut vulkan = Vulkan::new(physical_devices, displays.clone(), 0, events_tx);
+
+    let device = request!(
+        vulkan,
+        events,
+        CreateDeviceResponse::DeviceCreated,
+        vulkan::CreateDeviceRequest {
+            tag: (),
+            physical_device: vulkan::PhysicalDevice(0),
+            queues: vec![vulkan::DeviceQueueCreateInfo {
+                queue_family_index: 0,
+                queue_priorities: vec![1.0],
+            }],
+            enabled_features: vec![],
+        }
+    )
+    .device;
+
+    let reported_displays = request!(
+        vulkan,
+        events,
+        EnumerateDisplaysResponse::Displays,
+        vulkan::EnumerateDisplaysRequest {
+            tag: (),
+            physical_device: vulkan::PhysicalDevice(0),
+        }
+    )
+    .displays;
+    assert_eq!(reported_displays.len(), displays.len());
+
+    // Swapchain created by the previous iteration, its window, and its requests that haven't been
+    // answered yet.
+    let mut old_swapchain = None::<(vulkan::Swapchain, u32, VecDeque<(u32, vulkan::Semaphore)>)>;
+
+    for _ in 0..10 {
+        let display_index = rand::random_range(0..displays.len());
+        let display = &displays[display_index];
+        let reported_display = &reported_displays[display_index];
+        assert_eq!(reported_display.display_name, display.name);
+        let display_mode = &reported_display.modes[0];
+        let (width, height) = display.resolution;
+        assert_eq!(
+            display_mode.visible_region,
+            vulkan::Extent2d { width, height }
+        );
+
+        let capabilities = request!(
+            vulkan,
+            events,
+            GetSwapchainCapabilitiesResponse::SwapchainCapabilities,
+            vulkan::GetSwapchainCapabilitiesRequest {
+                tag: (),
+                physical_device: vulkan::PhysicalDevice(0),
+                display_mode: display_mode.display_mode.clone(),
+            }
+        );
+        assert!(capabilities.queue_family_indices.contains(&0));
+        let format =
+            capabilities.formats[rand::random_range(0..capabilities.formats.len())].clone();
+        let min_image_count = rand::random_range(0..=capabilities.max_image_count);
+
+        let mut message = Vec::new();
+        vulkan::CreateSwapchainRequest {
+            tag: (),
+            device: device.clone(),
+            display_mode: display_mode.display_mode.clone(),
+            min_image_count,
+            image_format: format.clone(),
+            image_usage: vulkan::ImageUsageFlags(u64::from(
+                vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+            )),
+            concurrent_queue_families: vec![],
+            old_swapchain: old_swapchain
+                .as_ref()
+                .map(|(swapchain, _, _)| swapchain.clone()),
+        }
+        .encode_into(|bytes| message.extend_from_slice(bytes));
+        assert_eq!(vulkan.request(5, &message), Ok(()));
+        for (expected_id, _) in old_swapchain.iter().flat_map(|(_, _, waiting)| waiting) {
+            let Event::Response(Response { id, message }) =
+                events.recv_timeout(Duration::from_secs(60)).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(id, *expected_id);
+            assert!(matches!(
+                vulkan::AcquireNextImageResponse::decode(&message),
+                Ok(vulkan::AcquireNextImageResponse::Error(vulkan::Error { tag: (), result }))
+                    if result == i64::from(vk::Result::ERROR_OUT_OF_DATE_KHR.as_raw())
+            ));
+        }
+        let Event::CreateWindow {
+            window,
+            display: window_display,
+            buffer_count,
+        } = events.recv_timeout(Duration::from_secs(60)).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(usize::try_from(window_display).unwrap(), display_index);
+        assert_eq!(buffer_count, min_image_count.max(2));
+
+        // The old swapchain can't be used anymore, but still exists.
+        if let Some((old_swapchain, old_window, _)) = old_swapchain.take() {
+            let error = request!(
+                vulkan,
+                events,
+                AcquireNextImageResponse::Error,
+                vulkan::AcquireNextImageRequest {
+                    tag: (),
+                    swapchain: old_swapchain.clone(),
+                    semaphore: None,
+                    fence: None,
+                }
+            );
+            assert_eq!(
+                error.result,
+                i64::from(vk::Result::ERROR_OUT_OF_DATE_KHR.as_raw())
+            );
+            destroy!(vulkan, old_swapchain);
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(60)).unwrap(),
+                Event::DestroyWindow { window: old_window }
+            );
+        }
+
+        if rand::random_ratio(1, 5) {
+            vulkan.window_creation_failed(window);
+            let Event::Response(Response { id: 5, message }) =
+                events.recv_timeout(Duration::from_secs(60)).unwrap()
+            else {
+                panic!()
+            };
+            assert!(matches!(
+                vulkan::CreateSwapchainResponse::decode(&message),
+                Ok(vulkan::CreateSwapchainResponse::Error(_))
+            ));
+            continue;
+        }
+
+        let pitch = (width + rand::random_range(0..100)) * 4;
+        let buffers = (0..buffer_count)
+            .map(|_| {
+                let fd =
+                    rustix::fs::memfd_create("buffer", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+                rustix::fs::ftruncate(&fd, u64::from(pitch) * u64::from(height)).unwrap();
+                std::fs::File::from(fd)
+            })
+            .collect::<Vec<_>>();
+        vulkan.window_created(
+            window,
+            pitch,
+            buffers
+                .iter()
+                .map(|buffer| buffer.try_clone().unwrap().into())
+                .collect::<Vec<_>>(),
+        );
+        let Event::Response(Response { id: 5, message }) =
+            events.recv_timeout(Duration::from_secs(60)).unwrap()
+        else {
+            panic!()
+        };
+        let Ok(vulkan::CreateSwapchainResponse::SwapchainCreated(vulkan::SwapchainCreated {
+            tag: (),
+            swapchain,
+            images,
+        })) = vulkan::CreateSwapchainResponse::decode(&message)
+        else {
+            panic!()
+        };
+        assert_eq!(images.len(), buffers.len());
+
+        // Images by state. The acquired ones are associated with the semaphore to wait for.
+        let mut available = (0..buffer_count).collect::<Vec<_>>();
+        let mut acquired = Vec::<(u32, vulkan::Semaphore)>::new();
+        let mut presented = VecDeque::<u32>::new();
+        // Identifiers and semaphores of the requests that haven't been answered yet.
+        let mut waiting = VecDeque::<(u32, vulkan::Semaphore)>::new();
+        let mut next_request_id = 100;
+
+        for _ in 0..100 {
+            match rand::random_range(0..4) {
+                0 if waiting.len() < 3 => {
+                    let semaphore = request!(
+                        vulkan,
+                        events,
+                        CreateSemaphoreResponse::SemaphoreCreated,
+                        vulkan::CreateSemaphoreRequest {
+                            tag: (),
+                            device: device.clone(),
+                            initial_value: None,
+                        }
+                    )
+                    .semaphore;
+                    let mut message = Vec::new();
+                    vulkan::AcquireNextImageRequest {
+                        tag: (),
+                        swapchain: swapchain.clone(),
+                        semaphore: Some(semaphore.clone()),
+                        fence: None,
+                    }
+                    .encode_into(|bytes| message.extend_from_slice(bytes));
+                    assert_eq!(vulkan.request(next_request_id, &message), Ok(()));
+                    waiting.push_back((next_request_id, semaphore));
+                    next_request_id += 1;
+                }
+                1 if !acquired.is_empty() => {
+                    let (index, acquire_semaphore) =
+                        acquired.swap_remove(rand::random_range(0..acquired.len()));
+                    let present_semaphore = request!(
+                        vulkan,
+                        events,
+                        CreateSemaphoreResponse::SemaphoreCreated,
+                        vulkan::CreateSemaphoreRequest {
+                            tag: (),
+                            device: device.clone(),
+                            initial_value: None,
+                        }
+                    )
+                    .semaphore;
+
+                    // Fill the image with either black or white in each component, as these are
+                    // the same in all color spaces.
+                    let color = core::array::from_fn::<bool, 4, _>(|_| rand::random());
+                    let mut clear_value = [0; 16];
+                    for (bytes, component) in
+                        clear_value.as_chunks_mut::<4>().0.iter_mut().zip(color)
+                    {
+                        *bytes = f32::from(u8::from(component)).to_ne_bytes();
+                    }
+                    let subresource_range = vulkan::ImageSubresourceRange {
+                        aspect_mask: vulkan::ImageAspectFlags(1),
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    let image = &images[usize::try_from(index).unwrap()];
+                    let [to_clear, to_present] = [
+                        (0, 7),
+                        (
+                            7,
+                            u32::try_from(vk::ImageLayout::PRESENT_SRC_KHR.as_raw()).unwrap(),
+                        ),
+                    ]
+                    .map(|(old_layout, new_layout)| {
+                        vulkan::Command::PipelineBarrierCommand(vulkan::PipelineBarrierCommand {
+                            tag: (),
+                            memory_barriers: vec![],
+                            buffer_memory_barriers: vec![],
+                            image_memory_barriers: vec![vulkan::ImageMemoryBarrier {
+                                src_stage_mask: vulkan::PipelineStageFlags(
+                                    vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+                                ),
+                                src_access_mask: vulkan::AccessFlags(
+                                    vk::AccessFlags2::MEMORY_WRITE.as_raw(),
+                                ),
+                                dst_stage_mask: vulkan::PipelineStageFlags(
+                                    vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+                                ),
+                                dst_access_mask: vulkan::AccessFlags(
+                                    vk::AccessFlags2::MEMORY_WRITE.as_raw(),
+                                ),
+                                old_layout: vulkan::ImageLayout(old_layout),
+                                new_layout: vulkan::ImageLayout(new_layout),
+                                queue_family_transfer: None,
+                                image: image.clone(),
+                                subresource_range: subresource_range.clone(),
+                            }],
+                        })
+                    });
+                    let command_buffer = request!(
+                        vulkan,
+                        events,
+                        CreateCommandBufferResponse::CommandBufferCreated,
+                        vulkan::CreateCommandBufferRequest {
+                            tag: (),
+                            device: device.clone(),
+                            queue_family_index: 0,
+                            one_time_submit: true,
+                            simultaneous_use: false,
+                            commands: vec![
+                                to_clear,
+                                vulkan::Command::ClearColorImageCommand(
+                                    vulkan::ClearColorImageCommand {
+                                        tag: (),
+                                        image: image.clone(),
+                                        image_layout: vulkan::ImageLayout(7),
+                                        color: vulkan::ClearColorValue(clear_value),
+                                        ranges: vec![subresource_range],
+                                    },
+                                ),
+                                to_present,
+                            ],
+                        }
+                    )
+                    .command_buffer;
+                    let [wait_semaphores, signal_semaphores] =
+                        [&acquire_semaphore, &present_semaphore].map(|semaphore| {
+                            vec![vulkan::SemaphoreSubmitInfo {
+                                semaphore: semaphore.clone(),
+                                value: 0,
+                                stage_mask: vulkan::PipelineStageFlags(
+                                    vk::PipelineStageFlags2::ALL_COMMANDS.as_raw(),
+                                ),
+                            }]
+                        });
+                    request!(
+                        vulkan,
+                        events,
+                        QueueSubmitResponse::Success,
+                        vulkan::QueueSubmitRequest {
+                            tag: (),
+                            device: device.clone(),
+                            queue_family_index: 0,
+                            queue_index: 0,
+                            submits: vec![vulkan::SubmitInfo {
+                                wait_semaphores,
+                                command_buffers: vec![command_buffer.clone()],
+                                signal_semaphores,
+                            }],
+                            fence: None,
+                        }
+                    );
+                    let mut message = Vec::new();
+                    vulkan::QueuePresentRequest {
+                        tag: (),
+                        device: device.clone(),
+                        queue_family_index: 0,
+                        queue_index: 0,
+                        wait_semaphores: vec![present_semaphore.clone()],
+                        swapchain: swapchain.clone(),
+                        image_index: index,
+                    }
+                    .encode_into(|bytes| message.extend_from_slice(bytes));
+                    assert_eq!(vulkan.request(5, &message), Ok(()));
+                    for object in [command_buffer.0, acquire_semaphore.0, present_semaphore.0] {
+                        destroy!(vulkan, vulkan::Buffer(object));
+                    }
+                    // The response and the message to `init` come from different threads.
+                    let mut received =
+                        [(); 2].map(|()| events.recv_timeout(Duration::from_secs(60)).unwrap());
+                    received.sort_by_key(|event| matches!(event, Event::Present { .. }));
+                    let [Event::Response(Response { id: 5, message }), present] = &received else {
+                        panic!()
+                    };
+                    assert!(matches!(
+                        vulkan::QueuePresentResponse::decode(message),
+                        Ok(vulkan::QueuePresentResponse::Success(_))
+                    ));
+                    assert_eq!(
+                        *present,
+                        Event::Present {
+                            window,
+                            buffer: index
+                        }
+                    );
+                    presented.push_back(index);
+
+                    let mut content = vec![0; usize::try_from(pitch * height).unwrap()];
+                    std::os::unix::fs::FileExt::read_exact_at(
+                        &buffers[usize::try_from(index).unwrap()],
+                        &mut content,
+                        0,
+                    )
+                    .unwrap();
+                    // The components are in a different order in memory.
+                    let expected = [color[2], color[1], color[0], color[3]]
+                        .map(|component| if component { 255 } else { 0 });
+                    for row in content.chunks_exact(usize::try_from(pitch).unwrap()) {
+                        assert!(
+                            row.as_chunks::<4>()
+                                .0
+                                .iter()
+                                .take(usize::try_from(width).unwrap())
+                                .all(|pixel| *pixel == expected)
+                        );
+                    }
+                }
+                2 => {
+                    if let Some(index) = presented.pop_front() {
+                        vulkan.buffer_released(window, index);
+                        available.push(index);
+                    }
+                }
+                _ => {
+                    // This image either doesn't exist or isn't acquired.
+                    let image_index = rand::random_range(0..buffer_count + 3);
+                    if acquired.iter().any(|(index, _)| *index == image_index) {
+                        continue;
+                    }
+                    let error = request!(
+                        vulkan,
+                        events,
+                        QueuePresentResponse::Error,
+                        vulkan::QueuePresentRequest {
+                            tag: (),
+                            device: device.clone(),
+                            queue_family_index: 0,
+                            queue_index: 0,
+                            wait_semaphores: vec![],
+                            swapchain: swapchain.clone(),
+                            image_index,
+                        }
+                    );
+                    assert_eq!(
+                        error.result,
+                        i64::from(vk::Result::ERROR_VALIDATION_FAILED_EXT.as_raw())
+                    );
+                }
+            }
+
+            while !available.is_empty()
+                && let Some((expected_id, semaphore)) = waiting.pop_front()
+            {
+                let Event::Response(Response { id, message }) =
+                    events.recv_timeout(Duration::from_secs(60)).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(id, expected_id);
+                let Ok(vulkan::AcquireNextImageResponse::NextImageAcquired(
+                    vulkan::NextImageAcquired {
+                        tag: (),
+                        image_index,
+                    },
+                )) = vulkan::AcquireNextImageResponse::decode(&message)
+                else {
+                    panic!()
+                };
+                let position = available
+                    .iter()
+                    .position(|index| *index == image_index)
+                    .unwrap();
+                available.swap_remove(position);
+                acquired.push((image_index, semaphore));
+            }
+            assert!(events.try_recv().is_err());
+        }
+
+        old_swapchain = Some((swapchain, window, waiting));
+    }
+
+    if let Some((swapchain, window, waiting)) = old_swapchain {
+        destroy!(vulkan, swapchain);
+        for _ in waiting {
+            assert!(matches!(
+                events.recv_timeout(Duration::from_secs(60)).unwrap(),
+                Event::Response(_)
+            ));
+        }
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(60)).unwrap(),
+            Event::DestroyWindow { window }
+        );
+    }
 }

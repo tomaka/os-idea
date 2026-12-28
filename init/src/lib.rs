@@ -2,6 +2,7 @@ extern crate alloc;
 
 mod alloc_mmap;
 mod clock;
+mod display;
 mod executor_interface;
 mod gpu;
 mod kernel_modules;
@@ -168,6 +169,13 @@ pub fn run() -> ! {
             gpu.icds
         );
     }
+    let displays = display::Displays::open();
+    for info in displays.infos_by_preference() {
+        println!(
+            "Monitor {}: {}x{}",
+            info.name, info.resolution.0, info.resolution.1
+        );
+    }
     // The render nodes only give access to rendering, and are designed to be accessible by
     // unprivileged processes. See the `vulkan` module.
     for entry in std::fs::read_dir("/dev/dri")
@@ -315,7 +323,7 @@ pub fn run() -> ! {
 
     let mut udp = udp::Udp::new();
     let mut message_tunneling = message_tunneling::MessageTunneling::new();
-    let mut vulkan = vulkan::Vulkan::new(gpus);
+    let mut vulkan = vulkan::Vulkan::new(gpus, displays);
 
     // Event loop. Runs the instances that are ready, answers the requests sent on the
     // interfaces implemented natively, and sleeps when nothing is ready.
@@ -335,9 +343,9 @@ pub fn run() -> ! {
         match executor.run() {
             outcome @ (executor::RunOutcome::Ran | executor::RunOutcome::Idle) => {
                 // If the executor is idle, sleep until the next timer deadline, until a UDP socket
-                // that a request is waiting for has received a datagram, or until a GPU helper has
-                // answered a request. Otherwise, check for the same events without waiting, as the
-                // executor might never be idle.
+                // that a request is waiting for has received a datagram, until a GPU helper has
+                // answered a request, or until a monitor shows a new image. Otherwise, check for
+                // the same events without waiting, as the executor might never be idle.
                 // Mirror of the `timespec` structure: seconds and nanoseconds.
                 let timeout = if let executor::RunOutcome::Ran = outcome {
                     Some([0, 0])
@@ -354,7 +362,7 @@ pub fn run() -> ! {
                     .sockets_to_poll_unordered()
                     .map(|(port, _)| port)
                     .collect::<Vec<_>>();
-                let vulkan_sockets = vulkan.sockets_to_poll_unordered().collect::<Vec<_>>();
+                let vulkan_fds = vulkan.fds_to_poll_unordered().collect::<Vec<_>>();
                 let mut poll_fds = udp
                     .sockets_to_poll_unordered()
                     .map(|(_, fd)| PollFd {
@@ -362,9 +370,9 @@ pub fn run() -> ! {
                         events: 0x1, // POLLIN
                         revents: 0,
                     })
-                    .chain(vulkan_sockets.iter().map(|socket| PollFd {
-                        fd: socket.fd,
-                        events: if socket.writable { 0x5 } else { 0x1 }, // POLLIN and POLLOUT
+                    .chain(vulkan_fds.iter().map(|fd| PollFd {
+                        fd: fd.fd,
+                        events: if fd.writable { 0x5 } else { 0x1 }, // POLLIN and POLLOUT
                         revents: 0,
                     }))
                     .collect::<Vec<_>>();
@@ -393,7 +401,7 @@ pub fn run() -> ! {
                     println!("ppoll failed: {err}");
                 }
                 // The UDP sockets are at the start of `poll_fds`, in the same order as
-                // `udp_ports`, and are followed with the sockets of the GPU helpers.
+                // `udp_ports`, and are followed with the file descriptors of the `vulkan` interface.
                 let (udp_poll_fds, vulkan_poll_fds) = poll_fds.split_at(udp_ports.len());
                 for (port, poll_fd) in udp_ports.into_iter().zip(udp_poll_fds) {
                     if poll_fd.revents == 0 {
@@ -408,14 +416,14 @@ pub fn run() -> ! {
                         );
                     }
                 }
-                for (socket, poll_fd) in vulkan_sockets.into_iter().zip(vulkan_poll_fds) {
+                for (fd, poll_fd) in vulkan_fds.into_iter().zip(vulkan_poll_fds) {
                     if poll_fd.revents == 0 {
                         continue;
                     }
-                    for response in vulkan.on_ready(&socket.user) {
+                    for response in vulkan.on_ready(&fd.source) {
                         executor.respond_native(
                             &vulkan::bindings::vulkan::HASH,
-                            &socket.user,
+                            &response.requester,
                             response.id,
                             response.message,
                         );
