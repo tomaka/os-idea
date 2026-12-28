@@ -45,9 +45,10 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/udp.cddl
 /// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs, for the given
 /// target.
 ///
-/// `p2p_private_key` is the Ed25519 private key of the peer-to-peer server. Building the same code
-/// twice with the same key gives the same outputs. `bootstrap_nodes` are the nodes that the
-/// peer-to-peer server contacts, and can contain the server itself.
+/// `p2p_private_key` is the Ed25519 private key of the peer-to-peer server, and `p2p_udp_port` the
+/// UDP port that it listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
+/// contacts, and can contain the server itself. Building the same code twice with the same
+/// parameters gives the same outputs.
 ///
 /// # Panic
 ///
@@ -58,6 +59,7 @@ pub fn build(
     project_root: &Path,
     target: Target,
     p2p_private_key: [u8; 32],
+    p2p_udp_port: NonZero<u16>,
     bootstrap_nodes: &[bootstrap_nodes::BootstrapNode],
 ) -> BuildOutput {
     let overall = multi.add(indicatif::ProgressBar::new(4));
@@ -83,9 +85,6 @@ pub fn build(
     let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
     overall.inc(1);
 
-    // UDP port that all the peer-to-peer servers listen on, including the bootstrap nodes. Arbitrary
-    // value.
-    let p2p_udp_port = NonZero::new(7467).unwrap_or_else(|| unreachable!());
     let p2p_server_config_wasm =
         p2p_server_config_program::build_p2p_server_config(&p2p_server_config_program::Config {
             private_key: p2p_private_key,
@@ -95,7 +94,7 @@ pub fn build(
                 .map(|node| p2p_server_config_program::BootstrapNode {
                     public_key: node.public_key,
                     ip: IpAddr::V4(node.ip),
-                    udp_port: p2p_udp_port,
+                    udp_port: node.port,
                 })
                 .collect::<Vec<_>>(),
         });

@@ -2,4 +2,5 @@
 
 [[node]]
 ip = "51.15.143.201"
+port = 7467
 public_key = "6f07fd56089844577053882dc2d6ca580a5b47e2c53fc742c0ce0db938264c5e"

@@ -1,6 +1,6 @@
 extern crate alloc;
 
-use core::time::Duration;
+use core::{num::NonZero, time::Duration};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -351,8 +351,8 @@ fn main() {
         _ => None,
     };
 
-    // For each image to build, the private key of the peer-to-peer server and the path where to
-    // write the image.
+    // For each image to build, the private key of the peer-to-peer server, the UDP port that it
+    // listens on, and the path where to write the image.
     let images = match &cli.command {
         Command::Build {
             p2p_private_key_path,
@@ -372,7 +372,10 @@ fn main() {
                 }
                 None => rand::random::<[u8; 32]>(),
             };
-            vec![(p2p_private_key, image_path.clone())]
+            // Arbitrary value.
+            // TODO: let the user choose the port
+            let p2p_udp_port = NonZero::new(7467).unwrap_or_else(|| unreachable!());
+            vec![(p2p_private_key, p2p_udp_port, image_path.clone())]
         }
         Command::BootnodesDeployScaleway {
             p2p_private_keys_path,
@@ -403,7 +406,7 @@ fn main() {
                         }
                         process::exit(1);
                     };
-                    (*private_key, deploy_dir.join(format!("{}.qcow2", node.ip)))
+                    (*private_key, node.port, deploy_dir.join(format!("{}.qcow2", node.ip)))
                 })
                 .collect::<Vec<_>>()
         }
@@ -414,7 +417,7 @@ fn main() {
 
     let multi = indicatif::MultiProgress::new();
 
-    for (p2p_private_key, image_path) in &images {
+    for (p2p_private_key, p2p_udp_port, image_path) in &images {
         let build::BuildOutput {
             kernel,
             kernel_modules,
@@ -430,6 +433,7 @@ fn main() {
             &project_root,
             target,
             *p2p_private_key,
+            *p2p_udp_port,
             &bootstrap_nodes,
         );
 
@@ -475,7 +479,7 @@ fn main() {
             let nodes = bootstrap_nodes
                 .iter()
                 .zip(images)
-                .map(|(node, (_, image_path))| deploy::Node {
+                .map(|(node, (_, _, image_path))| deploy::Node {
                     ip: node.ip,
                     image_path,
                 })
