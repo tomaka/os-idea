@@ -4,18 +4,7 @@ use core::net::Ipv4Addr;
 #[cfg(test)]
 mod tests;
 
-/// Content of `bootstrap-nodes.toml`. See [`parse`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BootstrapNodes {
-    /// Zone of Scaleway that contains the nodes, such as `fr-par-1`.
-    pub zone: String,
-    /// Type of the Instances, such as `DEV1-S`.
-    pub instance_type: String,
-    /// List of nodes, in the same order as in the document.
-    pub nodes: Vec<BootstrapNode>,
-}
-
-/// See [`BootstrapNodes::nodes`].
+/// Node of `bootstrap-nodes.toml`. See [`parse_by_document_order`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapNode {
     /// Public IP address of the node. Different for each node.
@@ -25,40 +14,16 @@ pub struct BootstrapNode {
 }
 
 /// Parses the content of `bootstrap-nodes.toml`. See the `README.md` next to this file for its
-/// format.
+/// format. The nodes are returned in the same order as in the document.
 ///
 /// If the document is invalid, returns a human-readable error message.
-pub fn parse(source: &str) -> Result<BootstrapNodes, String> {
+pub fn parse_by_document_order(source: &str) -> Result<Vec<BootstrapNode>, String> {
     let document = toml_edit::Document::parse(source).map_err(|err| err.to_string())?;
-    if let Some((field, _)) = document
-        .iter()
-        .find(|(field, _)| !matches!(*field, "zone" | "instance_type" | "node"))
-    {
+    if let Some((field, _)) = document.iter().find(|(field, _)| *field != "node") {
         return Err(format!("unknown field `{field}`"));
     }
-
-    // These values are inserted in URLs.
-    let [zone, instance_type] = ["zone", "instance_type"].map(|field| {
-        match document.get(field).and_then(|value| value.as_str()) {
-            Some(value)
-                if !value.is_empty()
-                    && value
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
-            {
-                Ok(String::from(value))
-            }
-            _ => Err(format!("`{field}` is missing or invalid")),
-        }
-    });
-    let (zone, instance_type) = (zone?, instance_type?);
-
     let Some(tables) = document.get("node") else {
-        return Ok(BootstrapNodes {
-            zone,
-            instance_type,
-            nodes: Vec::new(),
-        });
+        return Ok(Vec::new());
     };
     let Some(tables) = tables.as_array_of_tables() else {
         return Err(String::from("the nodes must be written as `[[node]]`"));
@@ -101,9 +66,5 @@ pub fn parse(source: &str) -> Result<BootstrapNodes, String> {
         }
         nodes.push(BootstrapNode { ip, public_key });
     }
-    Ok(BootstrapNodes {
-        zone,
-        instance_type,
-        nodes,
-    })
+    Ok(nodes)
 }

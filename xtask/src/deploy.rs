@@ -339,13 +339,17 @@ fn list_leftovers(client: &Client) -> Result<(Vec<String>, Vec<String>), String>
 /// Starts an Instance and waits until it is running.
 fn start_server(client: &Client, server_id: &str) -> Result<(), String> {
     let path = format!("servers/{server_id}");
-    // The Instance might be in the process of being created or stopped.
-    client.wait_for_status(
+    // The Instance might be in the process of being created or stopped, or might have been started
+    // by something else in the meantime.
+    let server = client.wait_for_status(
         Product::Instance,
         &path,
         "/server/state",
-        &["stopped", "stopped in place"],
+        &["running", "stopped", "stopped in place"],
     )?;
+    if server.is_some_and(|server| server["server"]["state"] == "running") {
+        return Ok(());
+    }
     client.post(
         Product::Instance,
         &format!("{path}/action"),

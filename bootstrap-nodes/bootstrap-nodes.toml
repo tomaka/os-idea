@@ -1,12 +1,5 @@
 # List of the bootstrap nodes. See `README.md`.
 
-# Zone of Scaleway that contains all the nodes. `cargo run -- bootnodes-destroy` must be used before
-# changing it, as the nodes in the previous zone would otherwise be forgotten.
-zone = "fr-par-1"
-
-# Type of the Instances. Changing it replaces all the nodes.
-instance_type = "DEV1-S"
-
 # [[node]]
 # ip = "203.0.113.1"
 # public_key = "<64 lowercase hexadecimal digits>"

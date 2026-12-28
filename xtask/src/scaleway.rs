@@ -144,6 +144,12 @@ impl Client {
         &self.config.credentials.project_id
     }
 
+    /// Returns the zone that contains everything.
+    #[inline]
+    pub fn zone(&self) -> &str {
+        &self.config.zone
+    }
+
     /// Returns the name of the bucket that the [`ObjectStorageRequest`]s apply to.
     #[inline]
     pub fn bucket_name(&self) -> &str {

@@ -303,7 +303,7 @@ fn random_deployments() {
         };
 
         for _ in 0..10 {
-            // An empty list of nodes is the equivalent of `bootnodes-destroy`.
+            // An empty list of nodes is the equivalent of `bootnodes-destroy-scaleway`.
             let nodes = (0..5)
                 .filter(|_| rand::random())
                 .map(|n| {
@@ -323,13 +323,21 @@ fn random_deployments() {
                 let mut state = state.lock().unwrap();
                 state.failure_rate = failure_rate;
                 for server in &mut state.servers {
-                    if server["tags"] != json!([]) && rand::random_ratio(1, 5) {
+                    if server["tags"] != json!([])
+                        && server["state"] == "running"
+                        && rand::random_ratio(1, 5)
+                    {
                         server["state"] = json!("stopped in place");
+                        if rand::random() {
+                            // Someone else is starting it at the same time.
+                            server["next"] = json!("running");
+                        }
                     }
                 }
             }
 
-            loop {
+            for attempt in 0.. {
+                assert!(attempt < 1000);
                 if plan(&client, instance_type, &nodes)
                     .and_then(|plan| apply(&client, plan))
                     .is_ok()

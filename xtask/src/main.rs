@@ -65,7 +65,7 @@ enum Command {
     /// one Instance per node. The nodes that already exist are replaced one after the other if their
     /// image has changed, in which case the content of their disk is lost, and the ones that are no
     /// longer in the list are removed. Shows the changes and asks for confirmation first.
-    BootnodesDeploy {
+    BootnodesDeployScaleway {
         /// Path to a TOML file containing the `access_key` and `secret_key` of a Scaleway API key,
         /// and the `project_id` of the Scaleway project to use.
         #[arg(long)]
@@ -75,13 +75,23 @@ enum Command {
         /// ignored.
         #[arg(long)]
         init_secret_keys_path: PathBuf,
+        /// Zone of Scaleway where the nodes run, and where their IP addresses have been reserved.
+        /// The nodes that run in other zones are ignored, and thus aren't removed.
+        #[arg(long, default_value = "fr-par-1", value_parser = parse_zone)]
+        scaleway_zone: String,
+        /// Type of the Instances. Changing it replaces all the nodes.
+        #[arg(long, default_value = "DEV1-S")]
+        scaleway_instance_type: String,
     },
-    /// Removes everything that `bootnodes-deploy` has created on Scaleway. Asks for confirmation
-    /// first.
-    BootnodesDestroy {
-        /// See the same option of `bootnodes-deploy`.
+    /// Removes everything that `bootnodes-deploy-scaleway` has created on Scaleway. Asks for
+    /// confirmation first.
+    BootnodesDestroyScaleway {
+        /// See the same option of `bootnodes-deploy-scaleway`.
         #[arg(long)]
         scaleway_credentials_path: PathBuf,
+        /// Zone of Scaleway where the nodes run. The ones that run in other zones aren't removed.
+        #[arg(long, default_value = "fr-par-1", value_parser = parse_zone)]
+        scaleway_zone: String,
     },
     /// Generates a secret key for `init`, adds it at the end of a file, and prints the corresponding
     /// public key.
@@ -242,12 +252,14 @@ fn main() {
                 process::exit(1);
             }
         }
-        Command::BootnodesDeploy { .. } => Target::X86_64UefiQcow2,
-        Command::BootnodesDestroy {
+        Command::BootnodesDeployScaleway { .. } => Target::X86_64UefiQcow2,
+        Command::BootnodesDestroyScaleway {
             ref scaleway_credentials_path,
+            ref scaleway_zone,
         } => {
-            let (nodes, client) = open_scaleway(&project_root, scaleway_credentials_path);
-            run_deployment(&client, &nodes.instance_type, &[]);
+            let client = open_scaleway(scaleway_credentials_path, scaleway_zone);
+            // The type of the Instances is irrelevant, as none is created.
+            run_deployment(&client, "", &[]);
             if let Err(err) = client.object_storage(scaleway::ObjectStorageRequest::DeleteBucket) {
                 eprintln!("Error: {err}");
                 process::exit(1);
@@ -305,18 +317,29 @@ fn main() {
     // Everything that comes from the user is checked before building anything, in order to report
     // errors early.
     let scaleway = match &cli.command {
-        Command::BootnodesDeploy {
+        Command::BootnodesDeployScaleway {
             scaleway_credentials_path,
+            scaleway_zone,
             ..
         } => {
-            let (nodes, client) = open_scaleway(&project_root, scaleway_credentials_path);
-            if nodes.nodes.is_empty() {
+            let nodes_path = project_root
+                .join("bootstrap-nodes")
+                .join("bootstrap-nodes.toml");
+            let nodes = fs::read_to_string(&nodes_path)
+                .map_err(|err| err.to_string())
+                .and_then(|source| bootstrap_nodes::parse_by_document_order(&source))
+                .unwrap_or_else(|err| {
+                    eprintln!("Invalid `{}`: {err}", nodes_path.display());
+                    process::exit(1);
+                });
+            if nodes.is_empty() {
                 eprintln!(
-                    "There is no node in `bootstrap-nodes.toml`. Please use `bootnodes-destroy` \
-                     in order to remove all the nodes."
+                    "There is no node in `bootstrap-nodes.toml`. Please use \
+                     `bootnodes-destroy-scaleway` in order to remove all the nodes."
                 );
                 process::exit(1);
             }
+            let client = open_scaleway(scaleway_credentials_path, scaleway_zone);
             Some((nodes, client))
         }
         _ => None,
@@ -344,7 +367,7 @@ fn main() {
             };
             vec![(init_secret_key, image_path.clone())]
         }
-        Command::BootnodesDeploy {
+        Command::BootnodesDeployScaleway {
             init_secret_keys_path,
             ..
         } => {
@@ -356,7 +379,6 @@ fn main() {
             fs::create_dir_all(&deploy_dir)
                 .unwrap_or_else(|err| panic!("failed to create {}: {err}", deploy_dir.display()));
             bootstrap_nodes
-                .nodes
                 .iter()
                 .map(|node| {
                     let Some(secret_key) = secret_keys.iter().find(|secret_key| {
@@ -373,7 +395,9 @@ fn main() {
                 })
                 .collect::<Vec<_>>()
         }
-        Command::BootnodesDestroy { .. } | Command::GenerateInitSecretKey { .. } => unreachable!(),
+        Command::BootnodesDestroyScaleway { .. } | Command::GenerateInitSecretKey { .. } => {
+            unreachable!()
+        }
     };
 
     let multi = indicatif::MultiProgress::new();
@@ -421,12 +445,14 @@ fn main() {
 
     match cli.command {
         Command::Build { .. } => {}
-        Command::BootnodesDeploy { .. } => {
+        Command::BootnodesDeployScaleway {
+            scaleway_instance_type,
+            ..
+        } => {
             let Some((bootstrap_nodes, client)) = scaleway else {
                 unreachable!()
             };
             let nodes = bootstrap_nodes
-                .nodes
                 .iter()
                 .zip(images)
                 .map(|(node, (_, image_path))| deploy::Node {
@@ -434,9 +460,11 @@ fn main() {
                     image_path,
                 })
                 .collect::<Vec<_>>();
-            run_deployment(&client, &bootstrap_nodes.instance_type, &nodes);
+            run_deployment(&client, &scaleway_instance_type, &nodes);
         }
-        Command::BootnodesDestroy { .. } | Command::GenerateInitSecretKey { .. } => unreachable!(),
+        Command::BootnodesDestroyScaleway { .. } | Command::GenerateInitSecretKey { .. } => {
+            unreachable!()
+        }
         Command::Run {
             firmware,
             qemu,
@@ -568,22 +596,23 @@ fn main() {
     }
 }
 
-/// Reads `bootstrap-nodes.toml` and the credentials of Scaleway, and checks that Scaleway accepts
-/// them. If something is invalid, prints an error and exits the current process.
-fn open_scaleway(
-    project_root: &Path,
-    credentials_path: &Path,
-) -> (bootstrap_nodes::BootstrapNodes, scaleway::Client) {
-    let nodes_path = project_root
-        .join("bootstrap-nodes")
-        .join("bootstrap-nodes.toml");
-    let nodes = fs::read_to_string(&nodes_path)
-        .map_err(|err| err.to_string())
-        .and_then(|source| bootstrap_nodes::parse(&source))
-        .unwrap_or_else(|err| {
-            eprintln!("Invalid `{}`: {err}", nodes_path.display());
-            process::exit(1);
-        });
+/// Parses the name of a zone of Scaleway. It is inserted in URLs, and must thus only contain
+/// characters that are valid there.
+fn parse_zone(zone: &str) -> Result<String, String> {
+    if !zone.is_empty()
+        && zone
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    {
+        Ok(String::from(zone))
+    } else {
+        Err(String::from("not the name of a zone, such as `fr-par-1`"))
+    }
+}
+
+/// Reads the credentials of Scaleway, and checks that Scaleway accepts them. If something is
+/// invalid, prints an error and exits the current process.
+fn open_scaleway(credentials_path: &Path, zone: &str) -> scaleway::Client {
     let credentials = fs::read_to_string(credentials_path)
         .map_err(|err| err.to_string())
         .and_then(|source| scaleway::parse_credentials(&source))
@@ -593,16 +622,13 @@ fn open_scaleway(
         });
 
     // The name of a zone is the name of its region followed with a number.
-    let region = nodes
-        .zone
-        .rsplit_once('-')
-        .map_or(&*nodes.zone, |(region, _)| region);
-    let client = scaleway::Client::new(scaleway::Config {
+    let region = zone.rsplit_once('-').map_or(zone, |(region, _)| region);
+    scaleway::Client::new(scaleway::Config {
         credentials,
         api_url: String::from("https://api.scaleway.com"),
         object_storage_url: format!("https://s3.{region}.scw.cloud"),
         region: String::from(region),
-        zone: nodes.zone.clone(),
+        zone: String::from(zone),
         poll_interval: Duration::from_secs(3),
     })
     .and_then(|client| {
@@ -612,8 +638,7 @@ fn open_scaleway(
     .unwrap_or_else(|err| {
         eprintln!("Failed to access Scaleway: {err}");
         process::exit(1);
-    });
-    (nodes, client)
+    })
 }
 
 /// Makes Scaleway run exactly the given nodes, after having asked for confirmation. If the user
@@ -627,11 +652,14 @@ fn run_deployment(client: &scaleway::Client, instance_type: &str, nodes: &[deplo
         }
     };
     if plan.is_empty() {
-        println!("Everything is already up to date.");
+        println!("There is nothing to change in the zone {}.", client.zone());
         return;
     }
 
-    println!("The following changes will be made:\n{plan}");
+    println!(
+        "The following changes will be made in the zone {}:\n{plan}",
+        client.zone()
+    );
     println!("Type `yes` to continue:");
     let mut answer = String::new();
     if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
