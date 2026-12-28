@@ -63,8 +63,8 @@ enum Command {
     },
     /// Runs the nodes listed in `bootstrap-nodes.toml` on Scaleway. Builds one disk image and creates
     /// one Instance per node. The nodes that already exist are replaced one after the other if their
-    /// image has changed, in which case the content of their disk is lost, and the ones that are no
-    /// longer in the list are removed. Shows the changes and asks for confirmation first.
+    /// image has changed, and the ones that are no longer in the list are removed. Shows the changes
+    /// and asks for confirmation first.
     BootnodesDeployScaleway {
         /// Path to a TOML file containing the `access_key` and `secret_key` of a Scaleway API key,
         /// and the `project_id` of the Scaleway project to use.
