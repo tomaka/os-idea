@@ -121,6 +121,22 @@ fn random_deployments() {
                         .collect::<serde_json::Map<_, _>>()
                 };
                 (200, json!({ "servers": types }))
+            } else if let ["ipam", "v1", "regions", "fr-par", "ips"] = &*path {
+                assert!(query.contains("project_id=project&zonal=fr-par-1&page_size=100&page="));
+                let page = query.rsplit('=').next().unwrap().parse::<usize>().unwrap();
+                // Some unrelated addresses come first, in order to require several pages.
+                let items = (0..150)
+                    .map(|n| json!({ "id": "other", "address": format!("10.1.0.{n}/32"), "resource": null }))
+                    .chain(state.ips.iter().map(|ip| {
+                        json!({
+                            "id": ip["id"], "resource": ip["server"],
+                            "address": format!("{}/32", ip["address"].as_str().unwrap()),
+                        })
+                    }))
+                    .skip((page - 1) * 100)
+                    .take(100)
+                    .collect::<Vec<_>>();
+                (200, json!({ "ips": items }))
             } else {
                 let [product, "v1", "zones", "fr-par-1", path @ ..] = &*path else {
                     panic!("{method} {target}")
@@ -147,8 +163,9 @@ fn random_deployments() {
                 }
 
                 let position = path.get(1).and_then(|id| {
-                    list.iter()
-                        .position(|o| o["id"] == *id || o["address"] == *id)
+                    list.iter().position(|o| {
+                        (o["id"] == *id || o["address"] == *id) && o["only_in_ipam"] != true
+                    })
                 });
                 state.next_id += 1;
                 let new_id = format!("id-{}", state.next_id);
@@ -213,11 +230,15 @@ fn random_deployments() {
                             .unwrap();
                         assert!(ip["server"].is_null());
                         ip["server"] = json!({ "id": new_id, "name": body["name"] });
+                        // Whether an address reserved through IPAM becomes visible isn't documented.
+                        if rand::random() {
+                            ip["only_in_ipam"] = json!(false);
+                        }
                         let server = json!({
                             "id": new_id, "name": body["name"], "tags": body["tags"],
                             "state": "stopped", "commercial_type": body["commercial_type"],
                             "volumes": body["volumes"], "image": volume["image"],
-                            "address": ip["address"],
+                            "public_ips": [{ "id": ip["id"], "address": ip["address"] }],
                         });
                         state.servers.push(server.clone());
                         (201, json!({ "server": server }))
@@ -313,7 +334,7 @@ fn random_deployments() {
             servers: unrelated.clone(),
             volumes: unrelated.clone(),
             ips: (0..5)
-                .map(|n| json!({ "id": format!("ip-{n}"), "address": format!("10.0.0.{n}"), "project": "project", "server": null }))
+                .map(|n| json!({ "id": format!("ip-{n}"), "address": format!("10.0.0.{n}"), "project": "project", "server": null, "only_in_ipam": rand::random::<bool>() }))
                 .collect::<Vec<_>>(),
             ..State::default()
         };
@@ -380,7 +401,7 @@ fn random_deployments() {
                 let server = state
                     .servers
                     .iter()
-                    .find(|server| server["address"] == node.ip.to_string())
+                    .find(|server| server["public_ips"][0]["address"] == node.ip.to_string())
                     .unwrap();
                 assert!(matches!(
                     server["state"].as_str(),
@@ -391,18 +412,17 @@ fn random_deployments() {
             }
         }
 
-        assert!(
-            plan(
-                &client,
-                "A",
-                &[Node {
-                    ip: Ipv4Addr::new(10, 0, 0, 200),
-                    image_path: directory.path().join("0"),
-                }]
-            )
-            .is_err()
-        );
+        // Address that isn't reserved, and address used by something else than a bootstrap node.
         apply(&client, plan(&client, "A", &[]).unwrap()).unwrap();
+        state.lock().unwrap().ips[0]["server"] = json!({ "id": "unrelated", "name": "unrelated" });
+        for last_byte in [200, 0] {
+            fs::write(directory.path().join("0"), []).unwrap();
+            let nodes = [Node {
+                ip: Ipv4Addr::new(10, 0, 0, last_byte),
+                image_path: directory.path().join("0"),
+            }];
+            assert!(plan(&client, "A", &nodes).is_err());
+        }
         client
             .object_storage(ObjectStorageRequest::DeleteBucket)
             .unwrap();

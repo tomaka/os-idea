@@ -2,7 +2,7 @@
 //!
 //! See <https://www.scaleway.com/en/developers/api/>.
 
-use core::{fmt, time::Duration};
+use core::{fmt, net::Ipv4Addr, time::Duration};
 use std::{fs, path::Path, thread, time::Instant};
 
 /// Identifies the project that contains everything, and gives access to it.
@@ -82,8 +82,11 @@ pub struct Client {
 /// Product of Scaleway that has its own API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Product {
-    /// Virtual machines and IP addresses.
+    /// Virtual machines and the IP addresses that are specific to them.
     Instance,
+    /// IP addresses that can be used by any product. Its API covers the whole region rather than a
+    /// single zone.
+    Ipam,
     /// Volumes and snapshots.
     Block,
 }
@@ -200,6 +203,33 @@ impl Client {
         ))
     }
 
+    /// Finds an address of the project that has been reserved through [`Product::Ipam`], and that can
+    /// be used in the zone. This is the kind of address that the console of Scaleway reserves.
+    pub fn find_ipam_ip(&self, ip: Ipv4Addr) -> Result<Option<serde_json::Value>, String> {
+        for page in 1.. {
+            let path = format!(
+                "ips?project_id={}&zonal={}&page_size=100&page={page}",
+                self.project_id(),
+                self.config.zone
+            );
+            let response = self.get(Product::Ipam, &path)?.ok_or_else(|| {
+                String::from("the API key isn't allowed to read the IP addresses of IPAM")
+            })?;
+            let Some(items) = response["ips"].as_array() else {
+                return Err(format!("GET {path}: unexpected response"));
+            };
+            // The addresses are in the CIDR notation.
+            let address = format!("{ip}/32");
+            if let Some(item) = items.iter().find(|item| item["address"] == address) {
+                return Ok(Some(item.clone()));
+            }
+            if items.len() < 100 {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
     /// Returns all the objects of the project that have the given tag.
     ///
     /// `collection` is both the name of the collection in the path and in the response, such as
@@ -212,7 +242,7 @@ impl Client {
     ) -> Result<Vec<serde_json::Value>, String> {
         let (project_param, page_size_param) = match product {
             Product::Instance => ("project", "per_page"),
-            Product::Block => ("project_id", "page_size"),
+            Product::Block | Product::Ipam => ("project_id", "page_size"),
         };
         let mut list = Vec::new();
         for page in 1.. {
@@ -353,7 +383,8 @@ impl Client {
     }
 
     /// Performs a request, and returns the body of the response, or `None` if the object doesn't
-    /// exist or, for `GET`, isn't accessible. `path` is relative to the zone.
+    /// exist or, for `GET`, isn't accessible. `path` is relative to the zone, or to the region for
+    /// [`Product::Ipam`].
     fn request(
         &self,
         product: Product,
@@ -361,15 +392,13 @@ impl Client {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<Option<serde_json::Value>, String> {
-        let url = format!(
-            "{}/{}/v1/zones/{}/{path}",
-            self.config.api_url,
-            match product {
-                Product::Instance => "instance",
-                Product::Block => "block",
-            },
-            self.config.zone
-        );
+        let zone = &self.config.zone;
+        let base = match product {
+            Product::Instance => format!("instance/v1/zones/{zone}"),
+            Product::Block => format!("block/v1/zones/{zone}"),
+            Product::Ipam => format!("ipam/v1/regions/{}", self.config.region),
+        };
+        let url = format!("{}/{base}/{path}", self.config.api_url);
 
         let mut num_retries = 0;
         loop {
