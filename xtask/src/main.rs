@@ -16,6 +16,7 @@ mod build_wasm_programs;
 mod cargo;
 mod deploy;
 mod disk_image;
+mod init_secret_keys;
 mod qcow2;
 mod scaleway;
 
@@ -34,8 +35,8 @@ enum Command {
         /// Architecture and firmware of the machine that the disk image boots on.
         #[arg(long, value_enum)]
         target: Target,
-        /// Path to a file containing the 32 bytes of the secret key of `init`. If not provided, a
-        /// random key is generated, and the disk image is different every time it is built.
+        /// Path to a file created by `generate-init-secret-key`, which must contain only one key.
+        /// This is the secret key of `init`. If not provided, a random key is generated, and the disk image is different every time it is built.
         #[arg(long)]
         init_secret_key_path: Option<PathBuf>,
     },
@@ -55,8 +56,8 @@ enum Command {
         /// GPU of the virtual machine.
         #[arg(long, value_enum, default_value_t = Gpu::None)]
         gpu: Gpu,
-        /// Path to a file containing the 32 bytes of the secret key of `init`. If not provided, a
-        /// random key is generated.
+        /// Path to a file created by `generate-init-secret-key`, which must contain only one key.
+        /// This is the secret key of `init`. If not provided, a random key is generated.
         #[arg(long)]
         init_secret_key_path: Option<PathBuf>,
     },
@@ -69,11 +70,11 @@ enum Command {
         /// and the `project_id` of the Scaleway project to use.
         #[arg(long)]
         scaleway_credentials_path: PathBuf,
-        /// Path to a file containing the 32 bytes of the secret key of the `init` of a node. Can be
-        /// passed multiple times. There must be one for each node of the list, in any order. The
-        /// keys that don't correspond to any node are ignored.
-        #[arg(long = "init-secret-key-path", required = true)]
-        init_secret_key_paths: Vec<PathBuf>,
+        /// Path to a file created by `generate-init-secret-key`, containing the secret key of the
+        /// `init` of each node, in any order. The keys that don't correspond to any node are
+        /// ignored.
+        #[arg(long)]
+        init_secret_keys_path: PathBuf,
     },
     /// Removes everything that `bootnodes-deploy` has created on Scaleway. Asks for confirmation
     /// first.
@@ -82,9 +83,11 @@ enum Command {
         #[arg(long)]
         scaleway_credentials_path: PathBuf,
     },
-    /// Generates a secret key for `init`, and prints the corresponding public key.
+    /// Generates a secret key for `init`, adds it at the end of a file, and prints the corresponding
+    /// public key.
     GenerateInitSecretKey {
-        /// Path of the file to create. Must not exist yet.
+        /// Path of the file. Created if it doesn't exist. Contains one key per line, as 64 lowercase
+        /// hexadecimal digits. Lines starting with `#` are ignored.
         path: PathBuf,
     },
 }
@@ -253,27 +256,31 @@ fn main() {
         }
         Command::GenerateInitSecretKey { ref path } => {
             let secret_key = rand::random::<[u8; 32]>();
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            if let Err(err) = options
-                .open(path)
-                .and_then(|mut file| io::Write::write_all(&mut file, &secret_key))
-            {
-                eprintln!("Failed to create `{}`: {err}", path.display());
-                process::exit(1);
-            }
             let public_key =
                 x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret_key));
-            println!(
-                "{}",
-                public_key
-                    .as_bytes()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            );
+            let public_key = init_secret_keys::format_key(public_key.as_bytes());
+
+            let mut options = fs::OpenOptions::new();
+            options.read(true).append(true).create(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let result = options.open(path).and_then(|mut file| {
+                // The last line of the existing content might not be terminated.
+                let separator = match io::read_to_string(&file)? {
+                    content if content.is_empty() || content.ends_with('\n') => "",
+                    _ => "\n",
+                };
+                let lines = format!(
+                    "{separator}# Public key: {public_key}\n{}\n",
+                    init_secret_keys::format_key(&secret_key)
+                );
+                io::Write::write_all(&mut file, lines.as_bytes())
+            });
+            if let Err(err) = result {
+                eprintln!("Failed to write `{}`: {err}", path.display());
+                process::exit(1);
+            }
+            println!("{public_key}");
             return;
         }
     };
@@ -326,22 +333,25 @@ fn main() {
             ..
         } => {
             let init_secret_key = match init_secret_key_path {
-                Some(path) => read_init_secret_key(path),
+                Some(path) => {
+                    let [key] = *read_init_secret_keys(path) else {
+                        eprintln!("`{}` must contain exactly one key.", path.display());
+                        process::exit(1);
+                    };
+                    key
+                }
                 None => rand::random::<[u8; 32]>(),
             };
             vec![(init_secret_key, image_path.clone())]
         }
         Command::BootnodesDeploy {
-            init_secret_key_paths,
+            init_secret_keys_path,
             ..
         } => {
             let Some((bootstrap_nodes, _)) = &scaleway else {
                 unreachable!()
             };
-            let secret_keys = init_secret_key_paths
-                .iter()
-                .map(|path| read_init_secret_key(path))
-                .collect::<Vec<_>>();
+            let secret_keys = read_init_secret_keys(init_secret_keys_path);
             let deploy_dir = project_root.join("target").join("deploy");
             fs::create_dir_all(&deploy_dir)
                 .unwrap_or_else(|err| panic!("failed to create {}: {err}", deploy_dir.display()));
@@ -636,25 +646,16 @@ fn run_deployment(client: &scaleway::Client, instance_type: &str, nodes: &[deplo
     println!("Done.");
 }
 
-/// Reads a file containing the secret key of `init`. If it can't be read or if its content is
-/// invalid, prints an error and exits the current process.
-fn read_init_secret_key(path: &Path) -> [u8; 32] {
-    match fs::read(path).map(<[u8; 32]>::try_from) {
-        Ok(Ok(key)) => key,
-        Ok(Err(content)) => {
-            eprintln!(
-                "The secret key in `{}` must be exactly 32 bytes long, but the file contains {} \
-                 bytes.",
-                path.display(),
-                content.len()
-            );
+/// Reads a file containing secret keys of `init`. If it can't be read or if its content is invalid,
+/// prints an error and exits the current process.
+fn read_init_secret_keys(path: &Path) -> Vec<[u8; 32]> {
+    fs::read_to_string(path)
+        .map_err(|err| err.to_string())
+        .and_then(|source| init_secret_keys::parse_by_document_order(&source))
+        .unwrap_or_else(|err| {
+            eprintln!("Invalid `{}`: {err}", path.display());
             process::exit(1);
-        }
-        Err(err) => {
-            eprintln!("Failed to read `{}`: {err}", path.display());
-            process::exit(1);
-        }
-    }
+        })
 }
 
 /// Tries to find a UEFI firmware file for the given architecture usable by QEMU.

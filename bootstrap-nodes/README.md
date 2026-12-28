@@ -6,15 +6,18 @@
 - `ip`: IPv4 address of the node.
 - `public_key`: X25519 public key of the `init` of the node, as 64 lowercase hexadecimal digits.
 
-The file only contains public information. The secret keys must never be committed.
+This file only contains public information. The corresponding secret keys must never be committed.
+The `.gitignore` of this directory ignores a file named `private-keys`, which is the recommended
+place for storing them. This file isn't picked up automatically: its path must always be passed to
+the commands below.
 
 ## Adding a node
 
 1. In the Scaleway console, reserve an IPv4 address in the zone written in `bootstrap-nodes.toml`.
-2. Generate a secret key. This creates the file, and prints the corresponding public key:
+2. Generate a secret key. This adds it to `private-keys`, and prints the corresponding public key:
 
    ```sh
-   cargo run -- generate-init-secret-key <path>
+   cargo run -- generate-init-secret-key bootstrap-nodes/private-keys
    ```
 
    Keep a copy of this file in a safe place, as it is necessary every time the nodes are deployed.
@@ -39,14 +42,16 @@ secret_key = "..."
 project_id = "..."
 ```
 
-Then, pass this file and the secret keys of all the nodes, in any order:
+Then, from the root of the repository:
 
 ```sh
 cargo run -- bootnodes-deploy \
     --scaleway-credentials-path <path> \
-    --init-secret-key-path <path> \
-    --init-secret-key-path <path>
+    --init-secret-keys-path bootstrap-nodes/private-keys
 ```
+
+`private-keys` must contain the secret key of every node, in any order, with one key per line. The
+other keys are ignored.
 
 This builds the disk image of each node, shows what will change, and asks for confirmation. Then:
 
@@ -63,8 +68,8 @@ bucket named `redshirt-<project ID>`. Don't add this tag to anything else, as it
 
 ## Removing nodes
 
-In order to remove a node, remove it from `bootstrap-nodes.toml` and deploy again. In order to remove
-all the nodes:
+In order to remove a node, remove it from `bootstrap-nodes.toml` and deploy again. In order to
+remove all the nodes:
 
 ```sh
 cargo run -- bootnodes-destroy --scaleway-credentials-path <path>

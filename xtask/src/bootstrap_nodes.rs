@@ -1,3 +1,4 @@
+use crate::init_secret_keys;
 use core::net::Ipv4Addr;
 
 #[cfg(test)]
@@ -84,20 +85,11 @@ pub fn parse(source: &str) -> Result<BootstrapNodes, String> {
                 "the node {ip} has no `public_key`, or it isn't a string"
             ));
         };
-        let mut public_key = [0; 32];
-        if public_key_hex.len() != 64
-            || !public_key_hex
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        let Some(public_key) = init_secret_keys::parse_key(public_key_hex) else {
             return Err(format!(
                 "the `public_key` of the node {ip} isn't made of 64 lowercase hexadecimal digits"
             ));
-        }
-        for (index, byte) in public_key.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&public_key_hex[index * 2..][..2], 16)
-                .unwrap_or_else(|_| unreachable!());
-        }
+        };
 
         if nodes.iter().any(|node| node.ip == ip) {
             return Err(format!("several nodes have the IP address {ip}"));
