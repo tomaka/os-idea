@@ -318,23 +318,23 @@ fn main() {
 
     // Everything that comes from the user is checked before building anything, in order to report
     // errors early.
+    let nodes_path = project_root
+        .join("bootstrap-nodes")
+        .join("bootstrap-nodes.toml");
+    let bootstrap_nodes = fs::read_to_string(&nodes_path)
+        .map_err(|err| err.to_string())
+        .and_then(|source| bootstrap_nodes::parse_by_document_order(&source))
+        .unwrap_or_else(|err| {
+            eprintln!("Invalid `{}`: {err}", nodes_path.display());
+            process::exit(1);
+        });
     let scaleway = match &cli.command {
         Command::BootnodesDeployScaleway {
             scaleway_credentials_path,
             scaleway_instance_type,
             ..
         } => {
-            let nodes_path = project_root
-                .join("bootstrap-nodes")
-                .join("bootstrap-nodes.toml");
-            let nodes = fs::read_to_string(&nodes_path)
-                .map_err(|err| err.to_string())
-                .and_then(|source| bootstrap_nodes::parse_by_document_order(&source))
-                .unwrap_or_else(|err| {
-                    eprintln!("Invalid `{}`: {err}", nodes_path.display());
-                    process::exit(1);
-                });
-            if nodes.is_empty() {
+            if bootstrap_nodes.is_empty() {
                 eprintln!(
                     "There is no node in `bootstrap-nodes.toml`. Please use \
                      `bootnodes-destroy-scaleway` in order to remove all the nodes."
@@ -346,7 +346,7 @@ fn main() {
                 eprintln!("Error: {err}");
                 process::exit(1);
             }
-            Some((nodes, client))
+            Some(client)
         }
         _ => None,
     };
@@ -378,9 +378,6 @@ fn main() {
             p2p_private_keys_path,
             ..
         } => {
-            let Some((bootstrap_nodes, _)) = &scaleway else {
-                unreachable!()
-            };
             let private_keys = read_p2p_private_keys(p2p_private_keys_path);
             let deploy_dir = project_root.join("target").join("deploy");
             fs::create_dir_all(&deploy_dir)
@@ -428,7 +425,13 @@ fn main() {
             gpu_libraries,
             firmware: gpu_firmware,
             wasm_programs,
-        } = build::build(&multi, &project_root, target, *p2p_private_key);
+        } = build::build(
+            &multi,
+            &project_root,
+            target,
+            *p2p_private_key,
+            &bootstrap_nodes,
+        );
 
         disk_image::build_disk_image(
             &multi,
@@ -466,7 +469,7 @@ fn main() {
             approved_changes_path,
             ..
         } => {
-            let Some((bootstrap_nodes, client)) = scaleway else {
+            let Some(client) = scaleway else {
                 unreachable!()
             };
             let nodes = bootstrap_nodes

@@ -12,7 +12,7 @@ extern crate alloc;
 mod tests;
 
 use alloc::vec::Vec;
-use core::{fmt, num::NonZero};
+use core::{fmt, net::IpAddr, num::NonZero};
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server-config.cddl");
 
@@ -23,6 +23,20 @@ pub struct Config {
     pub private_key: [u8; 32],
     /// UDP port that the peer-to-peer server must listen on.
     pub udp_listening_port: NonZero<u16>,
+    /// Nodes that the peer-to-peer server must contact in order to discover the rest of the
+    /// network. Can contain the peer-to-peer server itself, which ignores this entry.
+    pub bootstrap_nodes: Vec<BootstrapNode>,
+}
+
+/// See [`Config::bootstrap_nodes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapNode {
+    /// Ed25519 public key of the node.
+    pub public_key: [u8; 32],
+    /// IP address of the node.
+    pub ip: IpAddr,
+    /// UDP port that the node listens on.
+    pub udp_port: NonZero<u16>,
 }
 
 impl fmt::Debug for Config {
@@ -30,6 +44,7 @@ impl fmt::Debug for Config {
         // The private key is left out, so that it doesn't end up in logs.
         f.debug_struct("Config")
             .field("udp_listening_port", &self.udp_listening_port)
+            .field("bootstrap_nodes", &self.bootstrap_nodes)
             .finish_non_exhaustive()
     }
 }
@@ -41,24 +56,65 @@ impl fmt::Debug for Config {
 ///
 /// The generated program never terminates by itself, and can answer any number of users. Requests
 /// that are invalid are ignored and never answered.
+///
+/// # Panic
+///
+/// Panics if there are so many bootstrap nodes that the responses take 1 GiB or more.
 pub fn build_p2p_server_config(config: &Config) -> Vec<u8> {
-    // The two responses are entirely encoded ahead of time and stored at the start of the memory.
-    // They are followed with the buffer where messages are received, which covers all the rest of
-    // the memory.
+    // The responses are entirely encoded ahead of time and stored at the start of the memory. They
+    // are followed with the buffer where messages are received, which covers all the rest of the
+    // memory.
     let mut memory = Vec::new();
     p2p_server_config::PrivateKeyResponse {
         tag: (),
         private_key: config.private_key,
     }
     .encode_into(|bytes| memory.extend_from_slice(bytes));
-    // The responses take less than 100 bytes, and the conversions thus can't fail.
-    let private_key_response_len = i32::try_from(memory.len()).unwrap_or_else(|_| unreachable!());
+    let private_key_response_end = memory.len();
     p2p_server_config::UdpListeningPortResponse {
         tag: (),
         port: u64::from(config.udp_listening_port.get()),
     }
     .encode_into(|bytes| memory.extend_from_slice(bytes));
-    let buffer_ptr = i32::try_from(memory.len()).unwrap_or_else(|_| unreachable!());
+    let udp_listening_port_response_end = memory.len();
+    p2p_server_config::BootstrapNodesResponse {
+        tag: (),
+        nodes: config
+            .bootstrap_nodes
+            .iter()
+            .map(|node| p2p_server_config::BootstrapNode {
+                public_key: node.public_key,
+                address: match node.ip {
+                    IpAddr::V4(ip) => p2p_server_config::BootstrapNodeAddress::Ipv4Address(
+                        p2p_server_config::Ipv4Address(ip.octets()),
+                    ),
+                    IpAddr::V6(ip) => p2p_server_config::BootstrapNodeAddress::Ipv6Address(
+                        p2p_server_config::Ipv6Address(ip.octets()),
+                    ),
+                },
+                port: u64::from(node.udp_port.get()),
+            })
+            .collect::<Vec<_>>(),
+    }
+    .encode_into(|bytes| memory.extend_from_slice(bytes));
+
+    assert!(
+        memory.len() < 1024 * 1024 * 1024,
+        "too many bootstrap nodes"
+    );
+    // The check above guarantees that these conversions can't fail.
+    let [
+        private_key_response_end,
+        udp_listening_port_response_end,
+        buffer_ptr,
+    ] = [
+        private_key_response_end,
+        udp_listening_port_response_end,
+        memory.len(),
+    ]
+    .map(|offset| i32::try_from(offset).unwrap_or_else(|_| unreachable!()));
+    // The buffer is never empty.
+    let num_pages = buffer_ptr / 65536 + 1;
 
     let mut types = wasm_encoder::TypeSection::new();
     // Type of `wait_for_message`.
@@ -89,7 +145,7 @@ pub fn build_p2p_server_config(config: &Config) -> Vec<u8> {
 
     let mut memories = wasm_encoder::MemorySection::new();
     memories.memory(wasm_encoder::MemoryType {
-        minimum: 1,
+        minimum: u64::from(num_pages.unsigned_abs()),
         maximum: None,
         memory64: false,
         shared: false,
@@ -118,10 +174,12 @@ pub fn build_p2p_server_config(config: &Config) -> Vec<u8> {
     };
 
     // Locals: 0 is the length of the last message received, 1 is the size of the buffer, 2 is the
-    // number of pages to add to the memory, 3 is `id_len`, and 4 is the tag of the request.
-    let mut main = wasm_encoder::Function::new([(5, wasm_encoder::ValType::I32)]);
-    main.instructions()
-        .i32_const(65536 - buffer_ptr)
+    // number of pages to add to the memory, 3 is `id_len`, 4 is the tag of the request, and
+    // 5 is the identifier of the request.
+    let mut main = wasm_encoder::Function::new([(6, wasm_encoder::ValType::I32)]);
+    let mut instructions = main.instructions();
+    instructions
+        .i32_const(num_pages * 65536 - buffer_ptr)
         .local_set(1)
         // Each iteration processes one message. Jumping to the loop ignores the message.
         .loop_(wasm_encoder::BlockType::Empty)
@@ -194,20 +252,10 @@ pub fn build_p2p_server_config(config: &Config) -> Vec<u8> {
         .i32_const(0x8142)
         .i32_ne()
         .br_if(0)
-        // Ignore the message if the tag isn't the one of any request.
         .local_get(3)
         .i32_load8_u(message_offset(71))
-        .local_tee(4)
-        .i32_const(0)
-        .i32_ne()
-        .local_get(4)
-        .i32_const(2)
-        .i32_ne()
-        .i32_and()
-        .br_if(0)
-        // First parameter of `respond`: pointer to the public key of the sender.
-        .i32_const(buffer_ptr + 2)
-        // Second parameter: identifier of the request. The last four bytes of its encoding are
+        .local_set(4)
+        // Decode the identifier of the request. The last four bytes of its encoding are
         // loaded in the local 0, which is no longer used, and are converted from big endian. If it
         // takes less than four bytes, the ones that precede it are then removed.
         .local_get(3)
@@ -235,19 +283,27 @@ pub fn build_p2p_server_config(config: &Config) -> Vec<u8> {
         .i32_lt_u()
         .select()
         .i32_and()
-        // Third and fourth parameters: pointer and length of the response.
-        .i32_const(private_key_response_len)
-        .i32_const(0)
-        .local_get(4)
-        .select()
-        .i32_const(buffer_ptr - private_key_response_len)
-        .i32_const(private_key_response_len)
-        .local_get(4)
-        .select()
-        .call(1)
-        .br(0)
-        .end()
-        .end();
+        .local_set(5);
+    // Answer depending on the tag. The message is ignored if the tag isn't the one of any request.
+    for (tag, response) in [
+        (0, 0..private_key_response_end),
+        (2, private_key_response_end..udp_listening_port_response_end),
+        (4, udp_listening_port_response_end..buffer_ptr),
+    ] {
+        instructions
+            .local_get(4)
+            .i32_const(tag)
+            .i32_eq()
+            .if_(wasm_encoder::BlockType::Empty)
+            // Pointer to the public key of the sender.
+            .i32_const(buffer_ptr + 2)
+            .local_get(5)
+            .i32_const(response.start)
+            .i32_const(response.end - response.start)
+            .call(1)
+            .end();
+    }
+    instructions.br(0).end().end();
     let mut code = wasm_encoder::CodeSection::new();
     code.function(&main);
 

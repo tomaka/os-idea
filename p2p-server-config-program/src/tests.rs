@@ -1,8 +1,8 @@
 #![cfg(test)]
 
-use crate::{Config, build_p2p_server_config, p2p_server_config};
+use crate::{BootstrapNode, Config, build_p2p_server_config, p2p_server_config};
 use alloc::{collections::VecDeque, vec, vec::Vec};
-use core::num::NonZero;
+use core::{net::IpAddr, num::NonZero};
 use program_mailbox::{Delivery, DeliveryKind};
 
 /// Sends random valid and invalid messages to programs generated with random configurations, and
@@ -20,11 +20,11 @@ fn fuzz() {
 
     // State of the xorshift random number generator.
     let mut rng = 0x2545_f491_4f6c_dd1du64;
-    // Number of requests of each type, of invalid requests, of other messages, and of messages
+    // Number of requests of each of the three types, of invalid requests, of other messages, and of messages
     // that don't fit in one page.
-    let mut num_messages = [0; 5];
+    let mut num_messages = [0; 6];
 
-    for _ in 0..200 {
+    for iteration in 0..200 {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
@@ -37,6 +37,29 @@ fn fuzz() {
             private_key,
             udp_listening_port: NonZero::new(u16::from_le_bytes([port0, port1]))
                 .unwrap_or(NonZero::<u16>::MAX),
+            // From time to time, the responses take more than one page of memory.
+            bootstrap_nodes: (0..if iteration % 50 == 0 {
+                3000
+            } else {
+                usize::from(num % 5)
+            })
+                .map(|_| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let [pick, port0, port1, ip @ ..] = rng.to_be_bytes();
+                    BootstrapNode {
+                        public_key: [pick; 32],
+                        ip: if pick % 2 == 0 {
+                            IpAddr::from([ip[0], ip[1], ip[2], ip[3]])
+                        } else {
+                            IpAddr::from([ip[4]; 16])
+                        },
+                        udp_port: NonZero::new(u16::from_le_bytes([port0, port1]))
+                            .unwrap_or(NonZero::<u16>::MIN),
+                    }
+                })
+                .collect::<Vec<_>>(),
         };
 
         let mut state = State::default();
@@ -56,32 +79,38 @@ fn fuzz() {
             let mut message = Vec::new();
             let mut kind = DeliveryKind::Request { interface, id };
             match picks[6] % 8 {
-                0..=2 => {
+                0 | 1 => {
                     p2p_server_config::PrivateKeyRequest { tag: () }
                         .encode_into(|bytes| message.extend_from_slice(bytes));
-                    expected.push((sender_public_key, id, true));
+                    expected.push((sender_public_key, id, 0));
                     num_messages[0] += 1;
                 }
-                3..=5 => {
+                2 | 3 => {
                     p2p_server_config::UdpListeningPortRequest { tag: () }
                         .encode_into(|bytes| message.extend_from_slice(bytes));
-                    expected.push((sender_public_key, id, false));
+                    expected.push((sender_public_key, id, 1));
                     num_messages[1] += 1;
+                }
+                4 | 5 => {
+                    p2p_server_config::BootstrapNodesRequest { tag: () }
+                        .encode_into(|bytes| message.extend_from_slice(bytes));
+                    expected.push((sender_public_key, id, 2));
+                    num_messages[2] += 1;
                 }
                 6 => {
                     message = match picks[7] % 5 {
                         // The tags of the responses, and one that doesn't exist.
-                        0 => vec![0x81, [1, 3, 4][usize::from(picks[5] % 3)]],
+                        0 => vec![0x81, [1, 3, 6][usize::from(picks[5] % 3)]],
                         1 => vec![0x82, 0x00],
                         // Seen from the end, these look like a valid request.
                         2 => [vec![0; usize::from(picks[5] % 6)], vec![0x42, 0x81, 0x00]].concat(),
                         3 => Vec::new(),
                         _ => {
-                            num_messages[4] += 1;
+                            num_messages[5] += 1;
                             vec![0x81; 1000 * usize::from(picks[5])]
                         }
                     };
-                    num_messages[2] += 1;
+                    num_messages[3] += 1;
                 }
                 _ => {
                     // The content is the same as the one of a valid request.
@@ -94,7 +123,7 @@ fn fuzz() {
                         DeliveryKind::UserTerminated,
                         DeliveryKind::HandlerTerminated { id },
                     ][usize::from(picks[7] % 5)];
-                    num_messages[3] += 1;
+                    num_messages[4] += 1;
                 }
             }
             let mut delivery = Vec::new();
@@ -180,17 +209,41 @@ fn fuzz() {
 
         let responses = &store.data().responses;
         assert_eq!(responses.len(), expected.len());
-        for ((requester, id, response), (expected_requester, expected_id, is_private_key)) in
+        for ((requester, id, response), (expected_requester, expected_id, request)) in
             responses.iter().zip(&expected)
         {
             assert_eq!((requester, id), (expected_requester, expected_id));
-            if *is_private_key {
-                let response = p2p_server_config::PrivateKeyResponse::decode(response).unwrap();
-                assert_eq!(response.private_key, config.private_key);
-            } else {
-                let response =
-                    p2p_server_config::UdpListeningPortResponse::decode(response).unwrap();
-                assert_eq!(response.port, u64::from(config.udp_listening_port.get()));
+            match request {
+                0 => {
+                    let response = p2p_server_config::PrivateKeyResponse::decode(response).unwrap();
+                    assert_eq!(response.private_key, config.private_key);
+                }
+                1 => {
+                    let response =
+                        p2p_server_config::UdpListeningPortResponse::decode(response).unwrap();
+                    assert_eq!(response.port, u64::from(config.udp_listening_port.get()));
+                }
+                _ => {
+                    let response =
+                        p2p_server_config::BootstrapNodesResponse::decode(response).unwrap();
+                    let nodes = response
+                        .nodes
+                        .into_iter()
+                        .map(|node| BootstrapNode {
+                            public_key: node.public_key,
+                            ip: match node.address {
+                                p2p_server_config::BootstrapNodeAddress::Ipv4Address(
+                                    p2p_server_config::Ipv4Address(ip),
+                                ) => IpAddr::from(ip),
+                                p2p_server_config::BootstrapNodeAddress::Ipv6Address(
+                                    p2p_server_config::Ipv6Address(ip),
+                                ) => IpAddr::from(ip),
+                            },
+                            udp_port: NonZero::new(u16::try_from(node.port).unwrap()).unwrap(),
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(nodes, config.bootstrap_nodes);
+                }
             }
         }
     }

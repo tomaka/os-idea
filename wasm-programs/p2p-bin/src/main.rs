@@ -3,8 +3,8 @@
 //! Peer-to-peer server. Runs a node of the peer-to-peer network of `p2p-lib` on top of the `udp`
 //! interface, and never terminates.
 //!
-//! The private key of the node and the UDP port that it listens on are obtained through the
-//! `p2p-server-config` interface.
+//! The private key of the node, the UDP port that it listens on, and the bootstrap nodes are
+//! obtained through the `p2p-server-config` interface.
 //!
 //! The program waits for UDP datagrams and for timers at the same time. It thus sends its
 //! requests with the `emit_*_with_id` functions and receives their responses with
@@ -91,6 +91,19 @@ fn main() {
     };
 
     request_id += 1;
+    p2p_server_config::emit_bootstrap_nodes_request_with_id(
+        request_id,
+        &p2p_server_config::BootstrapNodesRequest { tag: () },
+    );
+    let Ok(p2p_server_config::BootstrapNodesResponse {
+        tag: (),
+        nodes: bootstrap_nodes,
+    }) = p2p_server_config::BootstrapNodesResponse::decode(&next_response().1)
+    else {
+        panic!("invalid response to the request for the bootstrap nodes")
+    };
+
+    request_id += 1;
     udp::emit_bind_request_with_id(
         request_id,
         &udp::BindRequest {
@@ -146,9 +159,24 @@ fn main() {
             randomness_seed,
             // Arbitrary value. Changing it creates a different network.
             network_id: *b"redshirt peer-to-peer network v1",
-            // TODO: obtain the bootstrap nodes from the configuration; until then, the node waits
-            // for other nodes to connect to it
-            bootstrap_nodes: Vec::new(),
+            bootstrap_nodes: bootstrap_nodes
+                .into_iter()
+                .map(|node| p2p_lib::NodeAddress {
+                    id: p2p_lib::NodeId(node.public_key),
+                    address: SocketAddr::new(
+                        match node.address {
+                            p2p_server_config::BootstrapNodeAddress::Ipv4Address(
+                                p2p_server_config::Ipv4Address(ip),
+                            ) => IpAddr::V4(Ipv4Addr::from(ip)),
+                            p2p_server_config::BootstrapNodeAddress::Ipv6Address(
+                                p2p_server_config::Ipv6Address(ip),
+                            ) => IpAddr::V6(Ipv6Addr::from(ip)),
+                        },
+                        // The ports are at most 65535, as otherwise the decoding fails.
+                        u16::try_from(node.port).unwrap_or_else(|_| unreachable!()),
+                    ),
+                })
+                .collect::<Vec<_>>(),
             target_outgoing_connections: 25,
             max_incoming_connections: 100,
             max_provider_records: 65536,

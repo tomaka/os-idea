@@ -3,7 +3,8 @@
 A machine that joins the network for the first time doesn't know any other machine. The bootstrap
 nodes are well-known machines that it can contact first, in order to discover the others.
 
-`bootstrap-nodes.toml` contains the list of bootstrap nodes. Each node looks like this:
+`bootstrap-nodes.toml` contains the list of bootstrap nodes. It is included in the disk images when
+they are built. Each node looks like this:
 
 ```toml
 [[node]]
