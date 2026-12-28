@@ -79,6 +79,14 @@ enum Command {
         /// replaced.
         #[arg(long, default_value = "DEV1-S")]
         scaleway_instance_type: String,
+        /// Writes the list of changes to the given file, and exits without making them. The file is
+        /// empty if there is nothing to change.
+        #[arg(long)]
+        save_changes_path: Option<PathBuf>,
+        /// Path to a file created with `--save-changes-path`. Rather than asking for confirmation,
+        /// makes the changes if they are exactly the ones in this file, and fails otherwise.
+        #[arg(long, conflicts_with = "save_changes_path")]
+        approved_changes_path: Option<PathBuf>,
     },
     /// Removes everything that `bootnodes-deploy-scaleway` has created on Scaleway. Asks for
     /// confirmation first.
@@ -252,7 +260,7 @@ fn main() {
         } => {
             let client = open_scaleway(scaleway_credentials_path);
             // The type of the Instances is irrelevant, as none is created.
-            run_deployment(&client, "", &[]);
+            run_deployment(&client, "", &[], Confirmation::Ask);
             if let Err(err) = client.object_storage(scaleway::ObjectStorageRequest::DeleteBucket) {
                 eprintln!("Error: {err}");
                 process::exit(1);
@@ -444,6 +452,8 @@ fn main() {
         Command::Build { .. } => {}
         Command::BootnodesDeployScaleway {
             scaleway_instance_type,
+            save_changes_path,
+            approved_changes_path,
             ..
         } => {
             let Some((bootstrap_nodes, client)) = scaleway else {
@@ -457,7 +467,12 @@ fn main() {
                     image_path,
                 })
                 .collect::<Vec<_>>();
-            run_deployment(&client, &scaleway_instance_type, &nodes);
+            let confirmation = match (save_changes_path, approved_changes_path) {
+                (Some(path), _) => Confirmation::Save(path),
+                (None, Some(path)) => Confirmation::Approved(path),
+                (None, None) => Confirmation::Ask,
+            };
+            run_deployment(&client, &scaleway_instance_type, &nodes, confirmation);
         }
         Command::BootnodesDestroyScaleway { .. } | Command::GenerateInitSecretKey { .. } => {
             unreachable!()
@@ -622,9 +637,24 @@ fn open_scaleway(credentials_path: &Path) -> scaleway::Client {
     })
 }
 
-/// Makes Scaleway run exactly the given nodes, after having asked for confirmation. If the user
-/// declines or if an error happens, prints a message and exits the current process.
-fn run_deployment(client: &scaleway::Client, instance_type: &str, nodes: &[deploy::Node]) {
+/// How to decide whether to make the changes found by [`run_deployment`].
+enum Confirmation {
+    /// Ask the user.
+    Ask,
+    /// Write the changes to the given file, and don't make them.
+    Save(PathBuf),
+    /// Make the changes if they are the ones in the given file.
+    Approved(PathBuf),
+}
+
+/// Makes Scaleway run exactly the given nodes, if this is confirmed. If the changes aren't confirmed
+/// or if an error happens, prints a message and exits the current process.
+fn run_deployment(
+    client: &scaleway::Client,
+    instance_type: &str,
+    nodes: &[deploy::Node],
+    confirmation: Confirmation,
+) {
     let plan = match deploy::plan(client, instance_type, nodes) {
         Ok(plan) => plan,
         Err(err) => {
@@ -632,17 +662,47 @@ fn run_deployment(client: &scaleway::Client, instance_type: &str, nodes: &[deplo
             process::exit(1);
         }
     };
+    let changes = plan.to_string();
     if plan.is_empty() {
         println!("Everything is already up to date.");
-        return;
+    } else {
+        println!("The following changes are necessary:\n{changes}");
     }
 
-    println!("The following changes will be made:\n{plan}");
-    println!("Type `yes` to continue:");
-    let mut answer = String::new();
-    if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
-        eprintln!("Nothing has been changed.");
-        process::exit(1);
+    match confirmation {
+        Confirmation::Save(path) => {
+            if let Err(err) = fs::write(&path, changes) {
+                eprintln!("Failed to write `{}`: {err}", path.display());
+                process::exit(1);
+            }
+            return;
+        }
+        Confirmation::Approved(path) => match fs::read_to_string(&path) {
+            Ok(approved) if approved == changes => {}
+            Ok(approved) => {
+                eprintln!(
+                    "These aren't the changes that have been approved. Nothing has been changed. \
+                     The approved changes are:\n{approved}"
+                );
+                process::exit(1);
+            }
+            Err(err) => {
+                eprintln!("Failed to read `{}`: {err}", path.display());
+                process::exit(1);
+            }
+        },
+        Confirmation::Ask if plan.is_empty() => {}
+        Confirmation::Ask => {
+            println!("Type `yes` to continue:");
+            let mut answer = String::new();
+            if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+                eprintln!("Nothing has been changed.");
+                process::exit(1);
+            }
+        }
+    }
+    if plan.is_empty() {
+        return;
     }
 
     if let Err(err) = deploy::apply(client, plan) {

@@ -29,7 +29,8 @@ pub struct Node {
 
 /// Differences between what is running and what must be running. See [`plan`].
 ///
-/// The implementation of `Display` describes the changes to a human, one per line.
+/// The implementation of `Display` describes the changes to a human, one per line. The images are
+/// identified by their hash, so two plans that have the same description do the same thing.
 #[derive(Debug)]
 pub struct Plan {
     /// In the order in which they will be performed.
@@ -73,11 +74,21 @@ impl fmt::Display for Plan {
                 Change::Start { ip, .. } => writeln!(f, "- Start {ip}, which is stopped.")?,
                 Change::Create {
                     ip,
+                    image_tag,
+                    instance_type,
                     replaced_servers,
                     ..
-                } if replaced_servers.is_empty() => writeln!(f, "- Create {ip}.")?,
-                Change::Create { ip, .. } => {
-                    writeln!(f, "- Replace {ip}. The content of its disk will be lost.")?
+                } => {
+                    let verb = if replaced_servers.is_empty() {
+                        "Create"
+                    } else {
+                        "Replace"
+                    };
+                    write!(f, "- {verb} {ip} ({instance_type}, {image_tag}).")?;
+                    if !replaced_servers.is_empty() {
+                        write!(f, " The content of its disk will be lost.")?;
+                    }
+                    writeln!(f)?;
                 }
                 Change::Remove { name, .. } => {
                     writeln!(f, "- Remove {name}. The content of its disk will be lost.")?
