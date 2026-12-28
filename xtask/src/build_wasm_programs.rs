@@ -44,7 +44,7 @@ pub fn build_wasm_programs_unordered(
         .unwrap_or_else(|err| panic!("failed to create {}: {err}", output_dir.display()));
 
     // TODO: list the members of the workspace instead of hardcoding them?
-    let programs = ["http3-test", "p2p-bin", "test", "udp-test"]
+    let programs = ["http3-test", "p2p-bin", "test", "udp-test", "vulkan-test"]
         .into_iter()
         .map(|program_name| {
             let wasi_path = workspace_dir

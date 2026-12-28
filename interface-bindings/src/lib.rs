@@ -31,7 +31,9 @@ use quote::quote;
 /// - One Rust type per rule of the document, whose name is the PascalCase version of the name of
 ///   the rule. Types that contain byte strings or text strings borrow them, and thus have a
 ///   lifetime parameter. Integer literals used as types, for example `tag: 3`, are represented
-///   as `()`, and decoding fails if the value isn't the expected one.
+///   as `()`, and decoding fails if the value isn't the expected one. `uint .size 4` is
+///   represented as a `u32`, and similarly for the other sizes of integers. Fields and items whose
+///   type is of the form `foo / nil` are represented as an `Option`.
 /// - One `emit_foo(request: &Foo)` function per message of the interface, where `foo` is the
 ///   name of the request or notification. If the message expects a response, the function
 ///   returns that response. The function CBOR-encodes its parameter and passes a pointer to and
@@ -1261,6 +1263,38 @@ impl<'d> Generator<'d> {
             return self.type1_expr(choice, context);
         }
 
+        // Types such as `foo / nil` are represented as an `Option`.
+        if let [
+            choice,
+            Type1 {
+                target: Type2::Name { name, .. },
+                operator: None,
+                ..
+            },
+        ] = &ty.choices[..]
+            && (name == "nil" || name == "null")
+        {
+            let inner = self.type1_expr(choice, context)?;
+            let (inner_type, inner_decode, inner_encode) = (inner.ty, inner.decode, inner.encode);
+            return Ok(TypeExpr {
+                ty: quote!(::core::option::Option<#inner_type>),
+                has_lifetime: inner.has_lifetime,
+                decode: quote! {
+                    if decoder.attempt(|decoder| decoder.null()).is_some() {
+                        None
+                    } else {
+                        Some(#inner_decode)
+                    }
+                },
+                encode: quote! {
+                    match value {
+                        Some(value) => { #inner_encode }
+                        None => encoder.null(),
+                    }
+                },
+            });
+        }
+
         let ident = make_ident(context)?;
         let has_lifetime = self.define_type(&ident, ty)?;
         Ok(TypeExpr {
@@ -1294,6 +1328,27 @@ impl<'d> Generator<'d> {
                             .map_err(|_| DecodeError::InvalidValue)?
                     },
                     encode: quote!(encoder.bytes(&value);),
+                });
+            }
+            Some((Operator::Control(control), Type2::Value(Value::Integer(size))))
+                if control == "size"
+                    && matches!(&ty.target, Type2::Name { name, .. } if name == "uint") =>
+            {
+                let ty = match size {
+                    1 => quote!(u8),
+                    2 => quote!(u16),
+                    4 => quote!(u32),
+                    8 => quote!(u64),
+                    // FIXME: support the other sizes
+                    _ => return Err(format!("integers of {size} bytes aren't supported")),
+                };
+                return Ok(TypeExpr {
+                    ty: ty.clone(),
+                    has_lifetime: false,
+                    decode: quote! {
+                        <#ty>::try_from(decoder.uint()?).map_err(|_| DecodeError::InvalidValue)?
+                    },
+                    encode: quote!(encoder.uint(u64::from(value));),
                 });
             }
             Some((operator @ (Operator::InclusiveRange | Operator::ExclusiveRange), end)) => {

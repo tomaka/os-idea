@@ -484,3 +484,53 @@ fn integer_literals() {
         Err(decoding::DecodeError::NoMatchingChoice)
     );
 }
+
+#[test]
+fn sized_integers() {
+    let value = decoding::SizedIntegers(0xff, 0xffff, 0xffff_ffff, 0xffff_ffff_ffff_ffff);
+    let mut encoded = Vec::new();
+    value
+        .clone()
+        .encode_into(|bytes| encoded.extend_from_slice(bytes));
+    assert_eq!(
+        encoded,
+        b"\x84\x18\xff\x19\xff\xff\x1a\xff\xff\xff\xff\x1b\xff\xff\xff\xff\xff\xff\xff\xff"
+    );
+    assert_eq!(decoding::SizedIntegers::decode(&encoded), Ok(value));
+
+    // Each integer in turn is one more than its maximum.
+    for invalid in [
+        &b"\x84\x19\x01\x00\x00\x00\x00"[..],
+        b"\x84\x00\x1a\x00\x01\x00\x00\x00\x00",
+        b"\x84\x00\x00\x1b\x00\x00\x00\x01\x00\x00\x00\x00\x00",
+    ] {
+        assert_eq!(
+            decoding::SizedIntegers::decode(invalid),
+            Err(decoding::DecodeError::InvalidValue)
+        );
+    }
+}
+
+#[test]
+fn nullable() {
+    for (value, expected) in [
+        (
+            decoding::Nullable(Some("a"), Some(5), vec![Some(1), None]),
+            &b"\x83\x61a\x05\x82\x01\xf6"[..],
+        ),
+        (decoding::Nullable(None, None, vec![]), b"\x83\xf6\xf6\x80"),
+    ] {
+        let mut encoded = Vec::new();
+        value
+            .clone()
+            .encode_into(|bytes| encoded.extend_from_slice(bytes));
+        assert_eq!(encoded, expected);
+        assert_eq!(decoding::Nullable::decode(&encoded), Ok(value));
+    }
+
+    // The errors of the inner type are preserved.
+    assert_eq!(
+        decoding::Nullable::decode(b"\x83\xf6\x06\x80"),
+        Err(decoding::DecodeError::InvalidValue)
+    );
+}

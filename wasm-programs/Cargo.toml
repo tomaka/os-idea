@@ -6,7 +6,8 @@ members = [
     "p2p-lib",
     "p2p-lib-quic",
     "test",
-    "udp-test"
+    "udp-test",
+    "vulkan-test"
 ]
 
 # The executor compiles the programs when the system starts, which takes a time that grows with

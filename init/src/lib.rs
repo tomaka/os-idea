@@ -8,6 +8,7 @@ mod kernel_modules;
 mod message_tunneling;
 mod network;
 pub mod udp;
+mod vulkan;
 
 mod random_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
@@ -159,17 +160,33 @@ pub fn run() -> ! {
         std::path::Path::new("/boot/modules"),
         std::path::Path::new("/boot/firmware"),
     );
-    let mut gpu_helpers = gpu::gpus_by_preference()
+    let gpus = gpu::gpus_by_preference();
+    for gpu in &gpus {
+        println!(
+            "GPU {}: Vulkan drivers {:?}",
+            gpu.pci_address.as_deref().unwrap_or("(no PCI address)"),
+            gpu.icds
+        );
+    }
+    // The render nodes only give access to rendering, and are designed to be accessible by
+    // unprivileged processes. See the `vulkan` module.
+    for entry in std::fs::read_dir("/dev/dri")
         .into_iter()
-        .map(|gpu| {
+        .flatten()
+        .flatten()
+    {
+        if entry.file_name().as_encoded_bytes().starts_with(b"renderD")
+            && let Err(err) = std::fs::set_permissions(
+                entry.path(),
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o666),
+            )
+        {
             println!(
-                "GPU {}: Vulkan drivers {:?}",
-                gpu.pci_address.as_deref().unwrap_or("(no PCI address)"),
-                gpu.icds
+                "Failed to set the permissions of {}: {err}",
+                entry.path().display()
             );
-            gpu::GpuHelper::spawn(gpu)
-        })
-        .collect::<Vec<_>>();
+        }
+    }
 
     // The secret key is never written anywhere, and other programs only know the public key.
     let mut secret_key = [0u8; 32];
@@ -242,6 +259,12 @@ pub fn run() -> ! {
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
             .unwrap_or_else(|_| unreachable!());
+        executor_builder
+            .register_native_interface(
+                vulkan::bindings::vulkan::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
         // TODO: the `test` interface is temporary, and should eventually be removed
         executor_builder
             .register_native_interface(
@@ -292,6 +315,7 @@ pub fn run() -> ! {
 
     let mut udp = udp::Udp::new();
     let mut message_tunneling = message_tunneling::MessageTunneling::new();
+    let mut vulkan = vulkan::Vulkan::new(gpus);
 
     // Event loop. Runs the instances that are ready, answers the requests sent on the
     // interfaces implemented natively, and sleeps when nothing is ready.
@@ -309,85 +333,44 @@ pub fn run() -> ! {
         }
 
         match executor.run() {
-            executor::RunOutcome::Ran => {
-                // Check, without waiting, whether the UDP sockets that requests are waiting for
-                // have received datagrams, as the executor might never be idle.
-                let udp_ports = udp
-                    .sockets_to_poll_unordered()
-                    .map(|(port, _)| port)
-                    .collect::<Vec<_>>();
-                if !udp_ports.is_empty() {
-                    let mut poll_fds = udp
-                        .sockets_to_poll_unordered()
-                        .map(|(_, fd)| PollFd {
-                            fd,
-                            events: 0x1, // POLLIN
-                            revents: 0,
-                        })
-                        .collect::<Vec<_>>();
-                    // Mirror of the `timespec` structure: seconds and nanoseconds.
-                    let timeout = [0i64; 2];
-                    // SAFETY: `poll_fds` is a valid array of `pollfd` structures of the given
-                    // length, and `timeout` is a valid `timespec` structure. The signal mask is
-                    // null, meaning that it is left unchanged.
-                    // `ppoll` is used rather than `poll`, as `poll` doesn't exist on some
-                    // architectures such as AArch64.
-                    if let Err(err) = unsafe {
-                        syscalls::syscall!(
-                            syscalls::Sysno::ppoll,
-                            poll_fds.as_mut_ptr(),
-                            poll_fds.len(),
-                            timeout.as_ptr(),
-                            0usize,
-                            8usize
-                        )
-                    } && err != syscalls::Errno::EINTR
-                    {
-                        println!("ppoll failed: {err}");
-                    }
-                    // `poll_fds` is in the same order as `udp_ports`.
-                    for (port, poll_fd) in udp_ports.into_iter().zip(&poll_fds) {
-                        if poll_fd.revents == 0 {
-                            continue;
-                        }
-                        if let Some(response) = udp.on_readable(port) {
-                            executor.respond_native(
-                                &udp::bindings::udp::HASH,
-                                &response.requester,
-                                response.id,
-                                response.message,
-                            );
-                        }
-                    }
-                }
-            }
-            executor::RunOutcome::Idle => {
-                // Sleep until the next timer deadline, until a UDP socket that a request is
-                // waiting for has received a datagram, or until a GPU helper has something to
-                // report.
-                // TODO: also check the GPU helpers when the executor is busy
+            outcome @ (executor::RunOutcome::Ran | executor::RunOutcome::Idle) => {
+                // If the executor is idle, sleep until the next timer deadline, until a UDP socket
+                // that a request is waiting for has received a datagram, or until a GPU helper has
+                // answered a request. Otherwise, check for the same events without waiting, as the
+                // executor might never be idle.
                 // Mirror of the `timespec` structure: seconds and nanoseconds.
-                let timeout = timers.first_key_value().map(|((deadline, _), _)| {
-                    let duration = deadline.saturating_duration_since(now);
-                    [
-                        i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
-                        i64::from(duration.subsec_nanos()),
-                    ]
-                });
+                let timeout = if let executor::RunOutcome::Ran = outcome {
+                    Some([0, 0])
+                } else {
+                    timers.first_key_value().map(|((deadline, _), _)| {
+                        let duration = deadline.saturating_duration_since(now);
+                        [
+                            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+                            i64::from(duration.subsec_nanos()),
+                        ]
+                    })
+                };
                 let udp_ports = udp
                     .sockets_to_poll_unordered()
                     .map(|(port, _)| port)
                     .collect::<Vec<_>>();
+                let vulkan_sockets = vulkan.sockets_to_poll_unordered().collect::<Vec<_>>();
                 let mut poll_fds = udp
                     .sockets_to_poll_unordered()
-                    .map(|(_, fd)| fd)
-                    .chain(gpu_helpers.iter().filter_map(|helper| helper.socket_fd()))
-                    .map(|fd| PollFd {
+                    .map(|(_, fd)| PollFd {
                         fd,
                         events: 0x1, // POLLIN
                         revents: 0,
                     })
+                    .chain(vulkan_sockets.iter().map(|socket| PollFd {
+                        fd: socket.fd,
+                        events: if socket.writable { 0x5 } else { 0x1 }, // POLLIN and POLLOUT
+                        revents: 0,
+                    }))
                     .collect::<Vec<_>>();
+                if poll_fds.is_empty() && timeout == Some([0, 0]) {
+                    continue;
+                }
                 // SAFETY: `poll_fds` is a valid array of `pollfd` structures of the given
                 // length, and the timeout is either null, which means no timeout, or a valid
                 // `timespec` structure. The signal mask is null, meaning that it is left
@@ -410,8 +393,9 @@ pub fn run() -> ! {
                     println!("ppoll failed: {err}");
                 }
                 // The UDP sockets are at the start of `poll_fds`, in the same order as
-                // `udp_ports`.
-                for (port, poll_fd) in udp_ports.into_iter().zip(&poll_fds) {
+                // `udp_ports`, and are followed with the sockets of the GPU helpers.
+                let (udp_poll_fds, vulkan_poll_fds) = poll_fds.split_at(udp_ports.len());
+                for (port, poll_fd) in udp_ports.into_iter().zip(udp_poll_fds) {
                     if poll_fd.revents == 0 {
                         continue;
                     }
@@ -424,8 +408,18 @@ pub fn run() -> ! {
                         );
                     }
                 }
-                for helper in &mut gpu_helpers {
-                    helper.process_events();
+                for (socket, poll_fd) in vulkan_sockets.into_iter().zip(vulkan_poll_fds) {
+                    if poll_fd.revents == 0 {
+                        continue;
+                    }
+                    for response in vulkan.on_ready(&socket.user) {
+                        executor.respond_native(
+                            &vulkan::bindings::vulkan::HASH,
+                            &socket.user,
+                            response.id,
+                            response.message,
+                        );
+                    }
                 }
             }
             executor::RunOutcome::NativeRequest {
@@ -790,6 +784,28 @@ pub fn run() -> ! {
                     Err(err) => println!("Invalid random request: {err:?}"),
                 }
             }
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
+            } if interface == vulkan::bindings::vulkan::HASH => {
+                if let Some(response) = vulkan.request(sender, id, &message) {
+                    executor.respond_native(&vulkan::bindings::vulkan::HASH, &sender, id, response);
+                }
+            }
+            executor::RunOutcome::NativeNotification {
+                interface,
+                sender,
+                message,
+            } if interface == vulkan::bindings::vulkan::HASH => {
+                vulkan.notification(&sender, &message);
+            }
+            executor::RunOutcome::NativeUserTerminated { interface, user }
+                if interface == vulkan::bindings::vulkan::HASH =>
+            {
+                vulkan.user_terminated(&user);
+            }
             // TODO: the `test` interface is temporary, and should eventually be removed
             executor::RunOutcome::NativeRequest {
                 interface,
@@ -836,8 +852,8 @@ pub fn run() -> ! {
                 println!("Invalid notification on the random interface");
             }
             // None of the `executor`, `test`, `realtime-clock`, and `random` interfaces needs to
-            // track its users, and the `timer` and `message-tunneling` interfaces don't need to
-            // know when a user connects.
+            // track its users, and the `timer`, `message-tunneling`, and `vulkan` interfaces don't
+            // need to know when a user connects.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.

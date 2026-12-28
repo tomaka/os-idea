@@ -41,6 +41,7 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime
 interface_bindings::interface_bindings_definitions_only!("../interfaces/test.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/udp.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/vulkan.cddl");
 
 /// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs, for the given
 /// target.
@@ -136,6 +137,7 @@ pub fn build(
         ("p2p-server-config", &[][..], &[][..]),
         ("test", &[test::HASH][..], &[][..]),
         ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
+        ("vulkan-test", &[test::HASH, vulkan::HASH][..], &[][..]),
     ] {
         let Some((hash, _)) = wasm_programs
             .iter()
@@ -174,6 +176,7 @@ pub fn build(
         test::HASH,
         timer::HASH,
         udp::HASH,
+        vulkan::HASH,
     ]
     .into_iter()
     .map(|interface| (interface, *b"<public key of the init program>"))
