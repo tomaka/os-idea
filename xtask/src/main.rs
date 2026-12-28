@@ -55,7 +55,7 @@ enum Command {
         #[arg(long)]
         qemu: Option<PathBuf>,
         /// GPU of the virtual machine.
-        #[arg(long, value_enum, default_value_t = Gpu::None)]
+        #[arg(long, value_enum, default_value_t = Gpu::Framebuffer)]
         gpu: Gpu,
         /// Path to a file created by `generate-p2p-private-key`, which must contain only one key.
         /// This is the private key of the peer-to-peer server. If not provided, a random key is
@@ -220,6 +220,10 @@ pub enum ImageFormat {
 enum Gpu {
     /// No GPU and no monitor. The Vulkan driver falls back to lavapipe, which renders on the CPU.
     None,
+    /// No GPU, but a monitor, which is a window opened by QEMU. Images are shown through the
+    /// framebuffer that the UEFI firmware provides. The Vulkan driver falls back to lavapipe, which
+    /// renders on the CPU.
+    Framebuffer,
     /// virtio-gpu without Vulkan. The monitor is a window opened by QEMU. The Vulkan driver falls
     /// back to lavapipe, which renders on the CPU.
     Virtio,
@@ -558,6 +562,15 @@ fn main() {
             match gpu {
                 Gpu::None => {
                     command.args(["-machine", machine, "-nographic"]);
+                }
+                Gpu::Framebuffer => {
+                    // The console stays on the serial port. QEMU chooses how to open a window.
+                    command.args(["-machine", machine, "-serial", "mon:stdio"]);
+                    match target.architecture() {
+                        Architecture::X86_64 => command.args(["-vga", "std"]),
+                        // The firmware for AArch64 doesn't support the emulated VGA cards.
+                        Architecture::Aarch64 => command.args(["-device", "ramfb"]),
+                    };
                 }
                 Gpu::Virtio => {
                     // The console stays on the serial port. QEMU chooses how to open a window.
