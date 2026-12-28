@@ -625,8 +625,9 @@ fn main() {
                     // OpenGL is provided by ANGLE, which only supports OpenGL ES. The console
                     // stays on the serial port.
                     // On the other platforms, QEMU must be told how to open a window, as the
-                    // default choice has no OpenGL support. A QEMU built without GTK is usually
-                    // built with SDL.
+                    // default choice has no OpenGL support. SDL is preferred, as QEMU 8.2 with GTK
+                    // crashes with `EGL_BAD_ACCESS` on some machines. The QEMU of Homebrew for Linux
+                    // only supports GTK.
                     // TODO: verify these options against the QEMU version in use
                     command.args([
                         "-device",
@@ -642,12 +643,12 @@ fn main() {
                             .is_ok_and(|output| {
                                 String::from_utf8_lossy(&output.stdout)
                                     .lines()
-                                    .any(|line| line.trim() == "gtk")
+                                    .any(|line| line.trim() == "sdl")
                             })
                         {
-                            "gtk,gl=on"
-                        } else {
                             "sdl,gl=on"
+                        } else {
+                            "gtk,gl=on"
                         },
                         "-serial",
                         "mon:stdio",
