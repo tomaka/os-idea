@@ -33,8 +33,8 @@
 ; waiting for an answer, are answered with a `VK_ERROR_DEVICE_LOST` error. The program can then
 ; create a new device.
 ;
-; Every message, every response, and every command starts with a tag that identifies its type. Tags
-; are unique across the whole interface.
+; Every message, every response, and every command starts with a tag that identifies its type. This
+; tag is the xxHash64, with a seed of 0, of its name in this document.
 
 ; TODO: add a way to show images on the screen
 
@@ -77,19 +77,19 @@ message =
 
 ; Response to a request that has failed.
 error = [
-    tag: 0,
+    tag: 0xd6f35dd608d0a203,
     ; Value of `VkResult`.
     result: -2147483648..-1,
 ]
 
 ; Response to a request that has succeeded and that doesn't return anything.
 success = [
-    tag: 1,
+    tag: 0x6d28ab33201fe964,
 ]
 
 ; Response to a request that waits for something, when the timeout has elapsed.
 timeout = [
-    tag: 2,
+    tag: 0xfa61a36833ded806,
 ]
 
 
@@ -97,13 +97,13 @@ timeout = [
 
 ; Asks for the list of GPUs. The first one is the preferred one.
 enumerate-physical-devices-request = [
-    tag: 3,
+    tag: 0xbf37122ff340da56,
 ]
 
 enumerate-physical-devices-response = physical-devices / error
 
 physical-devices = [
-    tag: 4,
+    tag: 0x31afe286defe4c5c,
     ; Never changes while the program is running. Can be empty.
     physical-devices: [ * physical-device-properties ],
 ]
@@ -260,7 +260,7 @@ physical-device-limits = [
 ]
 
 get-format-properties-request = [
-    tag: 5,
+    tag: 0x21119ef0d8b73e86,
     physical-device: physical-device,
     format: format,
 ]
@@ -268,7 +268,7 @@ get-format-properties-request = [
 get-format-properties-response = format-properties / error
 
 format-properties = [
-    tag: 6,
+    tag: 0xc1458d49566daf40,
     ; Values of `VkFormatFeatureFlags`.
     linear-tiling-features: uint .size 4,
     optimal-tiling-features: uint .size 4,
@@ -276,7 +276,7 @@ format-properties = [
 ]
 
 get-image-format-properties-request = [
-    tag: 7,
+    tag: 0x3027c776e2f8f59a,
     physical-device: physical-device,
     flags: image-create-flags,
     image-type: image-type,
@@ -289,7 +289,7 @@ get-image-format-properties-request = [
 get-image-format-properties-response = image-format-properties / error
 
 image-format-properties = [
-    tag: 8,
+    tag: 0xffec1a4770131235,
     max-extent: extent3d,
     max-mip-levels: uint .size 4,
     max-array-layers: uint .size 4,
@@ -302,7 +302,7 @@ image-format-properties = [
 ; # Devices and objects
 
 create-device-request = [
-    tag: 9,
+    tag: 0x3fb93327e3fad5be,
     physical-device: physical-device,
     ; Must not contain multiple times the same family.
     queues: [ + device-queue-create-info ],
@@ -326,7 +326,7 @@ device-queue-create-info = [
 create-device-response = device-created / error
 
 device-created = [
-    tag: 10,
+    tag: 0x170360526236b90d,
     device: device,
 ]
 
@@ -335,7 +335,7 @@ device-created = [
 ; Destroying a device destroys all the objects that were created with it, and destroying a
 ; descriptor pool destroys all the descriptor sets that were allocated from it.
 destroy-notification = [
-    tag: 11,
+    tag: 0x95828c48022a114f,
     ; Identifier of any type of object: device, memory, buffer, image, and so on.
     object: uint,
 ]
@@ -363,7 +363,7 @@ command-buffer = uint
 ; # Memory
 
 allocate-memory-request = [
-    tag: 12,
+    tag: 0xf41b641a02db9675,
     device: device,
     ; In bytes. The content of the memory is initially undefined.
     allocation-size: uint,
@@ -374,7 +374,7 @@ allocate-memory-request = [
 allocate-memory-response = memory-allocated / error
 
 memory-allocated = [
-    tag: 13,
+    tag: 0x36b29c56b3c97f0a,
     memory: device-memory,
 ]
 
@@ -386,7 +386,7 @@ memory-allocated = [
 ;
 ; Either all the ranges are written, or, in case of error, none of them.
 flush-memory-request = [
-    tag: 14,
+    tag: 0x820933dab61afa83,
     memory-ranges: [ * flushed-memory-range ],
 ]
 
@@ -409,7 +409,7 @@ flush-memory-response = success / error
 ; destination is `VK_PIPELINE_STAGE_HOST_BIT`, and must be finished, for example by waiting for a
 ; fence.
 invalidate-memory-request = [
-    tag: 15,
+    tag: 0xde5880e2ed785c6d,
     memory-ranges: [ * invalidated-memory-range ],
 ]
 
@@ -423,7 +423,7 @@ invalidated-memory-range = [
 invalidate-memory-response = memory-invalidated / error
 
 memory-invalidated = [
-    tag: 16,
+    tag: 0x9cf53d587f0a45a1,
     ; Content of each of the ranges of the request, in the same order.
     data: [ * bytes ],
 ]
@@ -432,7 +432,7 @@ memory-invalidated = [
 ; # Buffers and images
 
 create-buffer-request = [
-    tag: 17,
+    tag: 0x7177665c08d099ed,
     device: device,
     size: uint,
     usage: buffer-usage-flags,
@@ -447,7 +447,7 @@ buffer-usage-flags = 0..511
 create-buffer-response = buffer-created / error
 
 buffer-created = [
-    tag: 18,
+    tag: 0x5a928a34df469edd,
     buffer: buffer,
     memory-requirements: memory-requirements,
 ]
@@ -460,7 +460,7 @@ memory-requirements = [
 ]
 
 create-image-request = [
-    tag: 19,
+    tag: 0x011e7eb527fcd387,
     device: device,
     flags: image-create-flags,
     image-type: image-type,
@@ -503,13 +503,13 @@ sample-count = 1..64
 create-image-response = image-created / error
 
 image-created = [
-    tag: 20,
+    tag: 0x1a13c851c7274c17,
     image: image,
     memory-requirements: memory-requirements,
 ]
 
 bind-buffer-memory-request = [
-    tag: 21,
+    tag: 0x9ba469cb92d21aff,
     buffer: buffer,
     memory: device-memory,
     memory-offset: uint,
@@ -518,7 +518,7 @@ bind-buffer-memory-request = [
 bind-buffer-memory-response = success / error
 
 bind-image-memory-request = [
-    tag: 22,
+    tag: 0x54ac3f73664ea8f5,
     image: image,
     memory: device-memory,
     memory-offset: uint,
@@ -528,7 +528,7 @@ bind-image-memory-response = success / error
 
 ; Asks for the location of the texels of an image whose tiling is `VK_IMAGE_TILING_LINEAR`.
 get-image-subresource-layout-request = [
-    tag: 23,
+    tag: 0x02384b82aa066c9b,
     image: image,
     aspect: image-aspect-flags,
     mip-level: uint .size 4,
@@ -538,7 +538,7 @@ get-image-subresource-layout-request = [
 get-image-subresource-layout-response = image-subresource-layout / error
 
 image-subresource-layout = [
-    tag: 24,
+    tag: 0x99cbf0bb15c0eabe,
     offset: uint,
     size: uint,
     row-pitch: uint,
@@ -547,7 +547,7 @@ image-subresource-layout = [
 ]
 
 create-buffer-view-request = [
-    tag: 25,
+    tag: 0x6092323572353cf7,
     device: device,
     buffer: buffer,
     format: format,
@@ -559,12 +559,12 @@ create-buffer-view-request = [
 create-buffer-view-response = buffer-view-created / error
 
 buffer-view-created = [
-    tag: 26,
+    tag: 0x87ca8d42c4937d46,
     buffer-view: buffer-view,
 ]
 
 create-image-view-request = [
-    tag: 27,
+    tag: 0x0953c4f3c5de969b,
     device: device,
     image: image,
     view-type: image-view-type,
@@ -589,7 +589,7 @@ component-swizzle = 0..6
 create-image-view-response = image-view-created / error
 
 image-view-created = [
-    tag: 28,
+    tag: 0x597d7c03a59a5d2c,
     image-view: image-view,
 ]
 
@@ -633,7 +633,7 @@ rect2d = [
 ]
 
 create-sampler-request = [
-    tag: 29,
+    tag: 0x240f253a459f6801,
     device: device,
     mag-filter: filter,
     min-filter: filter,
@@ -670,7 +670,7 @@ compare-op = 0..7
 create-sampler-response = sampler-created / error
 
 sampler-created = [
-    tag: 30,
+    tag: 0x6703bdaa1d230b38,
     sampler: sampler,
 ]
 
@@ -678,7 +678,7 @@ sampler-created = [
 ; # Descriptors
 
 create-descriptor-set-layout-request = [
-    tag: 31,
+    tag: 0x319fe47c22a5b54c,
     device: device,
     bindings: [ * descriptor-set-layout-binding ],
 ]
@@ -707,12 +707,12 @@ shader-stage-flags = 0..63
 create-descriptor-set-layout-response = descriptor-set-layout-created / error
 
 descriptor-set-layout-created = [
-    tag: 32,
+    tag: 0x2433d6def630dc70,
     descriptor-set-layout: descriptor-set-layout,
 ]
 
 create-descriptor-pool-request = [
-    tag: 33,
+    tag: 0x0457a34deb14514a,
     device: device,
     max-sets: uint .size 4,
     pool-sizes: [ * descriptor-pool-size ],
@@ -727,12 +727,12 @@ descriptor-pool-size = [
 create-descriptor-pool-response = descriptor-pool-created / error
 
 descriptor-pool-created = [
-    tag: 34,
+    tag: 0x994b1a8cbccdfe27,
     descriptor-pool: descriptor-pool,
 ]
 
 allocate-descriptor-sets-request = [
-    tag: 35,
+    tag: 0x759034dadc7956d0,
     descriptor-pool: descriptor-pool,
     ; One item per descriptor set to allocate.
     descriptor-sets: [ * descriptor-set-allocate-info ],
@@ -748,14 +748,14 @@ descriptor-set-allocate-info = [
 allocate-descriptor-sets-response = descriptor-sets-allocated / error
 
 descriptor-sets-allocated = [
-    tag: 36,
+    tag: 0x086fd34d69fb71b3,
     ; In the same order as in the request.
     descriptor-sets: [ * descriptor-set ],
 ]
 
 ; In case of error, none of the descriptor sets is modified.
 update-descriptor-sets-request = [
-    tag: 37,
+    tag: 0xd1a6c040552b0451,
     descriptor-writes: [ * write-descriptor-set ],
 ]
 
@@ -770,7 +770,7 @@ write-descriptor-set = [
 
 ; For the types from `VK_DESCRIPTOR_TYPE_SAMPLER` to `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`.
 image-descriptors = [
-    tag: 38,
+    tag: 0xbf81cfe04b6ade3e,
     descriptors: [ * descriptor-image-info ],
 ]
 
@@ -784,7 +784,7 @@ descriptor-image-info = [
 ; For the types from `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER` to
 ; `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC`.
 buffer-descriptors = [
-    tag: 39,
+    tag: 0xb12da9880408e4fc,
     descriptors: [ * descriptor-buffer-info ],
 ]
 
@@ -798,7 +798,7 @@ descriptor-buffer-info = [
 ; For the types `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER` and
 ; `VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER`.
 texel-buffer-descriptors = [
-    tag: 40,
+    tag: 0x876a72054ba1d0bf,
     descriptors: [ * buffer-view ],
 ]
 
@@ -808,7 +808,7 @@ update-descriptor-sets-response = success / error
 ; # Pipelines
 
 create-shader-module-request = [
-    tag: 41,
+    tag: 0xeabf90f0f8411849,
     device: device,
     ; SPIR-V code, where each word is in little endian.
     code: bytes,
@@ -817,12 +817,12 @@ create-shader-module-request = [
 create-shader-module-response = shader-module-created / error
 
 shader-module-created = [
-    tag: 42,
+    tag: 0x0c15d44438cee51a,
     shader-module: shader-module,
 ]
 
 create-pipeline-layout-request = [
-    tag: 43,
+    tag: 0x9507fc57d6616e16,
     device: device,
     set-layouts: [ * descriptor-set-layout ],
     push-constant-ranges: [ * push-constant-range ],
@@ -837,7 +837,7 @@ push-constant-range = [
 create-pipeline-layout-response = pipeline-layout-created / error
 
 pipeline-layout-created = [
-    tag: 44,
+    tag: 0x1d6984c73b70be30,
     pipeline-layout: pipeline-layout,
 ]
 
@@ -857,7 +857,7 @@ specialization-constant = [
 ]
 
 create-compute-pipeline-request = [
-    tag: 45,
+    tag: 0xfedddb3d6a4c9164,
     device: device,
     stage: pipeline-shader-stage,
     layout: pipeline-layout,
@@ -866,12 +866,12 @@ create-compute-pipeline-request = [
 create-compute-pipeline-response = pipeline-created / error
 
 pipeline-created = [
-    tag: 46,
+    tag: 0xda6a45c8496136a7,
     pipeline: pipeline,
 ]
 
 create-graphics-pipeline-request = [
-    tag: 47,
+    tag: 0x582a0c8220e892d5,
     device: device,
     stages: [ + pipeline-shader-stage ],
     vertex-bindings: [ * vertex-input-binding ],
@@ -1044,7 +1044,7 @@ pipeline-rendering-info = [
 ; # Queries
 
 create-query-pool-request = [
-    tag: 48,
+    tag: 0x2630aa9b0645113f,
     device: device,
     query-type: query-type,
     query-count: uint .size 4,
@@ -1061,13 +1061,13 @@ query-pipeline-statistic-flags = 0..2047
 create-query-pool-response = query-pool-created / error
 
 query-pool-created = [
-    tag: 49,
+    tag: 0x33b90ac12a6a16f8,
     query-pool: query-pool,
 ]
 
 ; Asks for the current results, without waiting for them to be available.
 get-query-pool-results-request = [
-    tag: 50,
+    tag: 0x9fcc137fc7ec9e61,
     query-pool: query-pool,
     first-query: uint .size 4,
     query-count: uint .size 4,
@@ -1076,7 +1076,7 @@ get-query-pool-results-request = [
 get-query-pool-results-response = query-pool-results / error
 
 query-pool-results = [
-    tag: 51,
+    tag: 0x9b318c0aca58cc0a,
     ; One item per query. `nil` if the result isn't available.
     results: [ * (query-result / nil) ],
 ]
@@ -1088,7 +1088,7 @@ query-result = [ + uint ]
 ; # Synchronization
 
 create-fence-request = [
-    tag: 52,
+    tag: 0xe6df302400dee8df,
     device: device,
     signaled: bool,
 ]
@@ -1096,12 +1096,12 @@ create-fence-request = [
 create-fence-response = fence-created / error
 
 fence-created = [
-    tag: 53,
+    tag: 0x73a7d6d93cde41c2,
     fence: fence,
 ]
 
 reset-fences-request = [
-    tag: 54,
+    tag: 0xfc10fedd8badb4cf,
     ; Must all belong to the same device.
     fences: [ + fence ],
 ]
@@ -1111,7 +1111,7 @@ reset-fences-response = success / error
 ; Answered once the fences are signaled or the timeout has elapsed. In the meantime, the other
 ; messages continue to be processed.
 wait-for-fences-request = [
-    tag: 55,
+    tag: 0x655ff78ef0a070e4,
     ; Must all belong to the same device.
     fences: [ + fence ],
     ; If `true`, waits for all the fences to be signaled. If `false`, waits for at least one.
@@ -1124,7 +1124,7 @@ wait-for-fences-request = [
 wait-for-fences-response = success / timeout / error
 
 create-semaphore-request = [
-    tag: 56,
+    tag: 0x08ed4b06f1e4405a,
     device: device,
     ; Initial value for timeline semaphores, or `nil` for binary semaphores.
     initial-value: uint / nil,
@@ -1133,12 +1133,12 @@ create-semaphore-request = [
 create-semaphore-response = semaphore-created / error
 
 semaphore-created = [
-    tag: 57,
+    tag: 0x2125953531356754,
     semaphore: semaphore,
 ]
 
 get-semaphore-counter-value-request = [
-    tag: 58,
+    tag: 0x8735ded8b6ee5658,
     ; Must be a timeline semaphore.
     semaphore: semaphore,
 ]
@@ -1146,12 +1146,12 @@ get-semaphore-counter-value-request = [
 get-semaphore-counter-value-response = semaphore-counter-value / error
 
 semaphore-counter-value = [
-    tag: 59,
+    tag: 0x70ad6b464fe5d904,
     value: uint,
 ]
 
 signal-semaphore-request = [
-    tag: 60,
+    tag: 0x11a81c5dbf07ac91,
     ; Must be a timeline semaphore.
     semaphore: semaphore,
     value: uint,
@@ -1161,7 +1161,7 @@ signal-semaphore-response = success / error
 
 ; Similar to `wait-for-fences-request`.
 wait-semaphores-request = [
-    tag: 61,
+    tag: 0x08804262c89440a1,
     ; Must all belong to the same device.
     semaphores: [ + semaphore-wait ],
     wait-all: bool,
@@ -1186,7 +1186,7 @@ access-flags = 0..131071
 ; # Command buffers
 
 create-command-buffer-request = [
-    tag: 62,
+    tag: 0x8401bc38f98f3323,
     device: device,
     ; Queue family that the command buffer can be submitted to.
     queue-family-index: uint .size 4,
@@ -1200,12 +1200,12 @@ create-command-buffer-request = [
 create-command-buffer-response = command-buffer-created / error
 
 command-buffer-created = [
-    tag: 63,
+    tag: 0xc2eedaf6772365b7,
     command-buffer: command-buffer,
 ]
 
 queue-submit-request = [
-    tag: 64,
+    tag: 0x35a7f2698f5d1012,
     device: device,
     queue-family-index: uint .size 4,
     ; Must be inferior to the number of queues created for this family.
@@ -1274,12 +1274,12 @@ command =
 
 ; Binds either a graphics pipeline or a compute pipeline.
 bind-pipeline-command = [
-    tag: 65,
+    tag: 0x0908c611dd9ab1ec,
     pipeline: pipeline,
 ]
 
 bind-descriptor-sets-command = [
-    tag: 66,
+    tag: 0x4824652364280862,
     pipeline-bind-point: pipeline-bind-point,
     layout: pipeline-layout,
     first-set: uint .size 4,
@@ -1291,7 +1291,7 @@ bind-descriptor-sets-command = [
 pipeline-bind-point = 0..1
 
 bind-vertex-buffers-command = [
-    tag: 67,
+    tag: 0xd499ee10ea78e949,
     first-binding: uint .size 4,
     buffers: [ + vertex-buffer ],
 ]
@@ -1302,7 +1302,7 @@ vertex-buffer = [
 ]
 
 bind-index-buffer-command = [
-    tag: 68,
+    tag: 0xc502db052ef96908,
     buffer: buffer,
     offset: uint,
     index-type: index-type,
@@ -1312,7 +1312,7 @@ bind-index-buffer-command = [
 index-type = 0..1
 
 push-constants-command = [
-    tag: 69,
+    tag: 0x53a731eacb2b9c1a,
     layout: pipeline-layout,
     stage-flags: shader-stage-flags,
     offset: uint .size 4,
@@ -1320,51 +1320,51 @@ push-constants-command = [
 ]
 
 set-viewport-command = [
-    tag: 70,
+    tag: 0x71f7430bbe669546,
     first-viewport: uint .size 4,
     viewports: [ + viewport ],
 ]
 
 set-scissor-command = [
-    tag: 71,
+    tag: 0x0f4ca31277375288,
     first-scissor: uint .size 4,
     scissors: [ + rect2d ],
 ]
 
 set-line-width-command = [
-    tag: 72,
+    tag: 0x7842f50d0f18afeb,
     line-width: float32,
 ]
 
 set-depth-bias-command = [
-    tag: 73,
+    tag: 0x4dfbbb688c0e6761,
     depth-bias: depth-bias,
 ]
 
 set-blend-constants-command = [
-    tag: 74,
+    tag: 0xebbbd94653a3b891,
     blend-constants: blend-constants,
 ]
 
 set-depth-bounds-command = [
-    tag: 75,
+    tag: 0x26c96eb62108d878,
     depth-bounds: depth-bounds,
 ]
 
 set-stencil-compare-mask-command = [
-    tag: 76,
+    tag: 0x2badc2189ddb8a49,
     face-mask: stencil-face-flags,
     compare-mask: uint .size 4,
 ]
 
 set-stencil-write-mask-command = [
-    tag: 77,
+    tag: 0x6bf1c1a5f0fd96b7,
     face-mask: stencil-face-flags,
     write-mask: uint .size 4,
 ]
 
 set-stencil-reference-command = [
-    tag: 78,
+    tag: 0xeda804d5c31559dc,
     face-mask: stencil-face-flags,
     reference: uint .size 4,
 ]
@@ -1373,7 +1373,7 @@ set-stencil-reference-command = [
 stencil-face-flags = 1..3
 
 begin-rendering-command = [
-    tag: 79,
+    tag: 0xb7a555324016c6b3,
     render-area: rect2d,
     layer-count: uint .size 4,
     view-mask: uint .size 4,
@@ -1428,11 +1428,11 @@ clear-depth-stencil-value = [
 ]
 
 end-rendering-command = [
-    tag: 80,
+    tag: 0x8e5f657efb82eb68,
 ]
 
 draw-command = [
-    tag: 81,
+    tag: 0x4e1e68b2a2b21033,
     vertex-count: uint .size 4,
     instance-count: uint .size 4,
     first-vertex: uint .size 4,
@@ -1440,7 +1440,7 @@ draw-command = [
 ]
 
 draw-indexed-command = [
-    tag: 82,
+    tag: 0x7401015d637d88e9,
     index-count: uint .size 4,
     instance-count: uint .size 4,
     first-index: uint .size 4,
@@ -1449,7 +1449,7 @@ draw-indexed-command = [
 ]
 
 draw-indirect-command = [
-    tag: 83,
+    tag: 0xbd9011ebd2b5fee9,
     buffer: buffer,
     offset: uint,
     draw-count: uint .size 4,
@@ -1457,7 +1457,7 @@ draw-indirect-command = [
 ]
 
 draw-indexed-indirect-command = [
-    tag: 84,
+    tag: 0x29f4acb83cdf8c20,
     buffer: buffer,
     offset: uint,
     draw-count: uint .size 4,
@@ -1465,19 +1465,19 @@ draw-indexed-indirect-command = [
 ]
 
 clear-attachments-command = [
-    tag: 85,
+    tag: 0xbab921689aa0298b,
     attachments: [ + (clear-color-attachment / clear-depth-stencil-attachment) ],
     rects: [ + clear-rect ],
 ]
 
 clear-color-attachment = [
-    tag: 86,
+    tag: 0x7db4e61f9567cbce,
     color-attachment: uint .size 4,
     clear-value: clear-color-value,
 ]
 
 clear-depth-stencil-attachment = [
-    tag: 87,
+    tag: 0x2985a3e6272f783c,
     aspect-mask: image-aspect-flags,
     clear-value: clear-depth-stencil-value,
 ]
@@ -1489,20 +1489,20 @@ clear-rect = [
 ]
 
 dispatch-command = [
-    tag: 88,
+    tag: 0xaf249a164dd5d96f,
     group-count-x: uint .size 4,
     group-count-y: uint .size 4,
     group-count-z: uint .size 4,
 ]
 
 dispatch-indirect-command = [
-    tag: 89,
+    tag: 0x11d6d388560a0034,
     buffer: buffer,
     offset: uint,
 ]
 
 copy-buffer-command = [
-    tag: 90,
+    tag: 0xb08afe83670089c9,
     src-buffer: buffer,
     dst-buffer: buffer,
     regions: [ + buffer-copy ],
@@ -1515,7 +1515,7 @@ buffer-copy = [
 ]
 
 copy-image-command = [
-    tag: 91,
+    tag: 0x1fd31bd037140b24,
     src-image: image,
     src-image-layout: image-layout,
     dst-image: image,
@@ -1532,7 +1532,7 @@ image-copy = [
 ]
 
 copy-buffer-to-image-command = [
-    tag: 92,
+    tag: 0x33eda037909e21c9,
     src-buffer: buffer,
     dst-image: image,
     dst-image-layout: image-layout,
@@ -1540,7 +1540,7 @@ copy-buffer-to-image-command = [
 ]
 
 copy-image-to-buffer-command = [
-    tag: 93,
+    tag: 0xf0e79d4b3e8daea0,
     src-image: image,
     src-image-layout: image-layout,
     dst-buffer: buffer,
@@ -1559,7 +1559,7 @@ buffer-image-copy = [
 ]
 
 blit-image-command = [
-    tag: 94,
+    tag: 0x7ef0989a0a7c151f,
     src-image: image,
     src-image-layout: image-layout,
     dst-image: image,
@@ -1578,7 +1578,7 @@ image-blit = [
 ]
 
 resolve-image-command = [
-    tag: 95,
+    tag: 0xdd11ee8b01688711,
     src-image: image,
     src-image-layout: image-layout,
     dst-image: image,
@@ -1587,14 +1587,14 @@ resolve-image-command = [
 ]
 
 update-buffer-command = [
-    tag: 96,
+    tag: 0x18a0ff557867ebcd,
     dst-buffer: buffer,
     dst-offset: uint,
     data: bytes,
 ]
 
 fill-buffer-command = [
-    tag: 97,
+    tag: 0x69080ee80a4c52fe,
     dst-buffer: buffer,
     dst-offset: uint,
     ; Can be `VK_WHOLE_SIZE`.
@@ -1603,7 +1603,7 @@ fill-buffer-command = [
 ]
 
 clear-color-image-command = [
-    tag: 98,
+    tag: 0xaa704e9fb7643ae8,
     image: image,
     image-layout: image-layout,
     color: clear-color-value,
@@ -1611,7 +1611,7 @@ clear-color-image-command = [
 ]
 
 clear-depth-stencil-image-command = [
-    tag: 99,
+    tag: 0x129a97b41edaa53d,
     image: image,
     image-layout: image-layout,
     depth-stencil: clear-depth-stencil-value,
@@ -1619,7 +1619,7 @@ clear-depth-stencil-image-command = [
 ]
 
 pipeline-barrier-command = [
-    tag: 100,
+    tag: 0xcba4e2e013aae010,
     memory-barriers: [ * memory-barrier ],
     buffer-memory-barriers: [ * buffer-memory-barrier ],
     image-memory-barriers: [ * image-memory-barrier ],
@@ -1664,7 +1664,7 @@ queue-family-transfer = [
 ]
 
 begin-query-command = [
-    tag: 101,
+    tag: 0x2a2a69c91c5f09a1,
     query-pool: query-pool,
     query: uint .size 4,
     ; `true` if `VK_QUERY_CONTROL_PRECISE_BIT` is set.
@@ -1672,27 +1672,27 @@ begin-query-command = [
 ]
 
 end-query-command = [
-    tag: 102,
+    tag: 0x16d0d87da796527b,
     query-pool: query-pool,
     query: uint .size 4,
 ]
 
 reset-query-pool-command = [
-    tag: 103,
+    tag: 0x613a6f183c4ff337,
     query-pool: query-pool,
     first-query: uint .size 4,
     query-count: uint .size 4,
 ]
 
 write-timestamp-command = [
-    tag: 104,
+    tag: 0x550f58463bcccad3,
     stage: pipeline-stage-flags,
     query-pool: query-pool,
     query: uint .size 4,
 ]
 
 copy-query-pool-results-command = [
-    tag: 105,
+    tag: 0x5357a4e6aa7e8a77,
     query-pool: query-pool,
     first-query: uint .size 4,
     query-count: uint .size 4,

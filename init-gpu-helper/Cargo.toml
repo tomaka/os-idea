@@ -16,3 +16,4 @@ libloading = "0.9.1"
 [dev-dependencies]
 naga = { version = "31.0.1", default-features = false, features = ["spv-out", "wgsl-in"] }
 rand = "0.10.3"
+twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash64"] }

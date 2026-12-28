@@ -1549,3 +1549,27 @@ fn compute_then_draw() {
         }
     }
 }
+
+/// Verifies that the tags of the interface are the ones that its documentation describes.
+#[test]
+fn tags_are_hashes_of_names() {
+    let mut name = None;
+    let mut num_tags = 0;
+    for line in include_str!("../../../interfaces/vulkan.cddl").lines() {
+        if let Some((rule, _)) = line.split_once(" = [") {
+            name = Some(rule);
+        } else if let Some(tag) = line.trim().strip_prefix("tag: ") {
+            let name = name.take().unwrap();
+            assert_eq!(
+                tag,
+                format!(
+                    "{:#018x},",
+                    twox_hash::XxHash64::oneshot(0, name.as_bytes())
+                ),
+                "wrong tag for {name}"
+            );
+            num_tags += 1;
+        }
+    }
+    assert!(num_tags > 100);
+}
