@@ -310,18 +310,20 @@ pub fn build_disk_image(
         // TODO: not sure whether necessary
         let sectors_length = ((sectors_length * 512) / 4096) * 4096 / 512;
 
-        disk.add_partition(
-            "boot",
-            sectors_length * 512,
-            gpt::partition_types::EFI,
-            0,
-            None,
-        )
-        .unwrap(); // TODO: don't panic; convert error
+        let partition_id = disk
+            .add_partition(
+                "boot",
+                sectors_length * 512,
+                gpt::partition_types::EFI,
+                0,
+                None,
+            )
+            .unwrap(); // TODO: don't panic; convert error
         let mut partitions = disk.take_partitions();
-        for partition in partitions.values_mut() {
-            partition.part_guid = uuid::uuid!("dbe182bb-c470-418f-b0cf-a7906109c73e");
-        }
+        partitions
+            .get_mut(&partition_id)
+            .unwrap_or_else(|| unreachable!())
+            .part_guid = uuid::uuid!("dbe182bb-c470-418f-b0cf-a7906109c73e");
         disk.update_partitions(partitions).unwrap(); // TODO: don't panic; convert error
         let mut file = disk.write().unwrap(); // TODO: don't panic; convert error
 
