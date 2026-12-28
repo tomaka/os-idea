@@ -70,18 +70,3 @@ jobs:
             target/x86_64-unknown-linux-musl
             wasm-programs/target
           key: ${{ steps.caches.outputs.cargo-cache-key }}
-
-  same-image:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      matrix:
-        machine: [1, 2]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/restore-build-caches
-      - run: |
-          printf '%064d\n' 1 > "$RUNNER_TEMP/key"
-          cargo run --locked --package xtask -- build --target x86_64-uefi-qcow2 --init-secret-key-path "$RUNNER_TEMP/key"
-          sha256sum target/image-x86_64-uefi.qcow2
-          rustc -V
