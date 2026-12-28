@@ -35,7 +35,7 @@ pub struct BuildOutput {
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/message-tunneling.cddl");
-interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server-config.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/test.cddl");
@@ -85,29 +85,29 @@ pub fn build(
     let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
     overall.inc(1);
 
-    let p2p_server_config_wasm =
-        p2p_server_config_program::build_p2p_server_config(&p2p_server_config_program::Config {
+    let p2p_server_starter_wasm =
+        p2p_server_starter::build_p2p_server_starter(&p2p_server_starter::Config {
             private_key: p2p_private_key,
             udp_listening_port: p2p_udp_port,
             bootstrap_nodes: bootstrap_nodes
                 .iter()
-                .map(|node| p2p_server_config_program::BootstrapNode {
+                .map(|node| p2p_server_starter::BootstrapNode {
                     public_key: node.public_key,
                     ip: IpAddr::V4(node.ip),
                     udp_port: node.port,
                 })
                 .collect::<Vec<_>>(),
         });
-    let p2p_server_config_path = project_root.join("target").join("p2p-server-config.wasm");
-    fs::write(&p2p_server_config_path, &p2p_server_config_wasm).unwrap_or_else(|err| {
+    let p2p_server_starter_path = project_root.join("target").join("p2p-server-starter.wasm");
+    fs::write(&p2p_server_starter_path, &p2p_server_starter_wasm).unwrap_or_else(|err| {
         panic!(
             "failed to write {}: {err}",
-            p2p_server_config_path.display()
+            p2p_server_starter_path.display()
         )
     });
     wasm_programs.push((
-        *blake3::hash(&p2p_server_config_wasm).as_bytes(),
-        p2p_server_config_path,
+        *blake3::hash(&p2p_server_starter_wasm).as_bytes(),
+        p2p_server_starter_path,
     ));
 
     // Document that describes the programs to start. It is generated, as the hashes of the programs
@@ -131,9 +131,13 @@ pub fn build(
         (
             "p2p-bin",
             &[random::HASH, realtime_clock::HASH, timer::HASH, udp::HASH][..],
-            &[(p2p_server_config::HASH, "p2p-server-config")][..],
+            &[][..],
         ),
-        ("p2p-server-config", &[][..], &[][..]),
+        (
+            "p2p-server-starter",
+            &[][..],
+            &[(p2p_server::HASH, "p2p-bin")][..],
+        ),
         ("test", &[test::HASH][..], &[][..]),
         ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
     ] {

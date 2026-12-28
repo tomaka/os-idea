@@ -1418,9 +1418,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "p2p-server-config-program"
+name = "p2p-server-starter"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "interface-bindings",
  "program-mailbox",
  "wasm-encoder 0.263.0",
@@ -2767,7 +2768,7 @@ dependencies = [
  "gpt",
  "indicatif",
  "interface-bindings",
- "p2p-server-config-program",
+ "p2p-server-starter",
  "rand",
  "rusty-s3",
  "serde_json",
