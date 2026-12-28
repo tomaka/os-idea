@@ -1,6 +1,7 @@
 extern crate alloc;
 
 use std::{
+    fs,
     path::{Path, PathBuf},
     process,
 };
@@ -30,6 +31,10 @@ enum Command {
         /// Architecture and firmware of the machine that the disk image boots on.
         #[arg(long, value_enum)]
         target: Target,
+        /// Path to a file containing the 32 bytes of the secret key of `init`. If not provided, a
+        /// random key is generated, and the disk image is different every time it is built.
+        #[arg(long)]
+        init_secret_key_path: Option<PathBuf>,
     },
     /// Builds the disk image, then boots it with QEMU. Only for the targets that boot with UEFI.
     Run {
@@ -47,11 +52,20 @@ enum Command {
         /// GPU of the virtual machine.
         #[arg(long, value_enum, default_value_t = Gpu::None)]
         gpu: Gpu,
+        /// Path to a file containing the 32 bytes of the secret key of `init`. If not provided, a
+        /// random key is generated.
+        #[arg(long)]
+        init_secret_key_path: Option<PathBuf>,
     },
     /// Builds the disk image, then runs it on a Scaleway Instance using OpenTofu. If there is
     /// already one, it is replaced if the image has changed, and the content of its disk is lost.
     /// See `deploy/scaleway/main.tf` for how to configure it.
-    Deploy,
+    Deploy {
+        /// Path to a file containing the 32 bytes of the secret key of `init`. The Instance is
+        /// replaced if the key is different from the one of the previous deployment.
+        #[arg(long)]
+        init_secret_key_path: PathBuf,
+    },
     /// Removes everything that `deploy` has created on Scaleway.
     Destroy,
 }
@@ -187,7 +201,7 @@ fn main() {
         .to_path_buf();
 
     let target = match cli.command {
-        Command::Build { target }
+        Command::Build { target, .. }
         | Command::Run {
             target: Some(target),
             ..
@@ -206,7 +220,7 @@ fn main() {
                 process::exit(1);
             }
         }
-        Command::Deploy => {
+        Command::Deploy { .. } => {
             // This is done before the build, which can take a long time, in order to detect as
             // early as possible that OpenTofu isn't installed.
             tofu::run(&project_root, &["init"]);
@@ -228,6 +242,37 @@ fn main() {
         process::exit(1);
     }
 
+    let init_secret_key = match &cli.command {
+        Command::Build {
+            init_secret_key_path: Some(path),
+            ..
+        }
+        | Command::Run {
+            init_secret_key_path: Some(path),
+            ..
+        }
+        | Command::Deploy {
+            init_secret_key_path: path,
+        } => match fs::read(path).map(<[u8; 32]>::try_from) {
+            Ok(Ok(key)) => key,
+            Ok(Err(content)) => {
+                eprintln!(
+                    "The secret key in `{}` must be exactly 32 bytes long, but the file contains \
+                     {} bytes.",
+                    path.display(),
+                    content.len()
+                );
+                process::exit(1);
+            }
+            Err(err) => {
+                eprintln!("Failed to read `{}`: {err}", path.display());
+                process::exit(1);
+            }
+        },
+        Command::Build { .. } | Command::Run { .. } => rand::random::<[u8; 32]>(),
+        Command::Destroy => unreachable!(),
+    };
+
     let raw_image_path = project_root
         .join("target")
         .join(format!("image-{}.img", target.name()));
@@ -244,7 +289,7 @@ fn main() {
         gpu_libraries,
         firmware: gpu_firmware,
         wasm_programs,
-    } = build::build(&multi, &project_root, target);
+    } = build::build(&multi, &project_root, target, init_secret_key);
 
     disk_image::build_disk_image(
         &multi,
@@ -277,7 +322,7 @@ fn main() {
 
     match cli.command {
         Command::Build { .. } => {}
-        Command::Deploy => tofu::run(&project_root, &["apply"]),
+        Command::Deploy { .. } => tofu::run(&project_root, &["apply"]),
         Command::Destroy => unreachable!(),
         Command::Run {
             firmware,

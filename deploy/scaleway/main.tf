@@ -7,11 +7,12 @@
 #     secret_key = "..."
 #     project_id = "..."
 #
-# Then, from the root of the repository, `cargo run -- deploy` builds the disk image and applies this
-# configuration, and `cargo run -- destroy` removes everything.
+# Then, from the root of the repository, `cargo run -- deploy --init-secret-key-path <path>` builds
+# the disk image and applies this configuration, and `cargo run -- destroy` removes everything.
 #
-# After modifying Redshirt, run `deploy` again. If the image has changed, this replaces the disk and
-# the Instance, and everything stored on the disk is lost. The IP address stays the same.
+# After modifying Redshirt, run `deploy` again with the same key. If the image has changed, this
+# replaces the disk and the Instance, and everything stored on the disk is lost. The IP address
+# stays the same.
 
 terraform {
   required_version = ">= 1.6"
