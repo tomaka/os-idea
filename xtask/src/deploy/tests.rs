@@ -109,6 +109,18 @@ fn random_deployments() {
                     }
                     _ => panic!("{method} {target}"),
                 }
+            } else if let ["instance", "v1", "zones", "fr-par-1", "products", "servers"] = &*path {
+                let types = if query.ends_with("&page=1") {
+                    (0..100)
+                        .map(|n| (format!("T{n}"), json!({ "arch": "x86_64" })))
+                        .collect::<serde_json::Map<_, _>>()
+                } else {
+                    [("A", "x86_64"), ("B", "x86_64"), ("C", "arm64")]
+                        .into_iter()
+                        .map(|(name, arch)| (String::from(name), json!({ "arch": arch })))
+                        .collect::<serde_json::Map<_, _>>()
+                };
+                (200, json!({ "servers": types }))
             } else {
                 let [product, "v1", "zones", "fr-par-1", path @ ..] = &*path else {
                     panic!("{method} {target}")
@@ -287,6 +299,10 @@ fn random_deployments() {
     })
     .unwrap();
     let directory = tempfile::tempdir().unwrap();
+
+    for (instance_type, is_valid) in [("T5", true), ("B", true), ("C", false), ("D", false)] {
+        assert_eq!(client.check_instance_type(instance_type).is_ok(), is_valid);
+    }
 
     for _ in 0..6 {
         // Instances and volumes that don't belong to the deployment.

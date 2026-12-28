@@ -144,12 +144,6 @@ impl Client {
         &self.config.credentials.project_id
     }
 
-    /// Returns the zone that contains everything.
-    #[inline]
-    pub fn zone(&self) -> &str {
-        &self.config.zone
-    }
-
     /// Returns the name of the bucket that the [`ObjectStorageRequest`]s apply to.
     #[inline]
     pub fn bucket_name(&self) -> &str {
@@ -177,6 +171,33 @@ impl Client {
     pub fn delete(&self, product: Product, path: &str) -> Result<(), String> {
         self.request(product, "DELETE", path, None)?;
         Ok(())
+    }
+
+    /// Returns an error if no x86-64 Instance of the given type can be created in the zone.
+    pub fn check_instance_type(&self, instance_type: &str) -> Result<(), String> {
+        for page in 1.. {
+            let path = format!("products/servers?per_page=100&page={page}");
+            let response = self
+                .get(Product::Instance, &path)?
+                .ok_or_else(|| format!("GET {path}: not found or access denied"))?;
+            let Some(types) = response["servers"].as_object() else {
+                return Err(format!("GET {path}: unexpected response"));
+            };
+            match types.get(instance_type).map(|ty| &ty["arch"]) {
+                Some(arch) if arch == "x86_64" => return Ok(()),
+                Some(arch) => {
+                    return Err(format!(
+                        "the architecture of `{instance_type}` is {arch} rather than \"x86_64\""
+                    ));
+                }
+                None if types.len() < 100 => break,
+                None => {}
+            }
+        }
+        Err(format!(
+            "there is no Instance type named `{instance_type}` in the zone {}",
+            self.config.zone
+        ))
     }
 
     /// Returns all the objects of the project that have the given tag.

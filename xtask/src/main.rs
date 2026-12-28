@@ -75,11 +75,8 @@ enum Command {
         /// ignored.
         #[arg(long)]
         init_secret_keys_path: PathBuf,
-        /// Zone of Scaleway where the nodes run, and where their IP addresses have been reserved.
-        /// The nodes that run in other zones are ignored, and thus aren't removed.
-        #[arg(long, default_value = "fr-par-1", value_parser = parse_zone)]
-        scaleway_zone: String,
-        /// Type of the Instances. Changing it replaces all the nodes.
+        /// Type of the Instances. If it is different from the previous deployment, all the nodes are
+        /// replaced.
         #[arg(long, default_value = "DEV1-S")]
         scaleway_instance_type: String,
     },
@@ -89,9 +86,6 @@ enum Command {
         /// See the same option of `bootnodes-deploy-scaleway`.
         #[arg(long)]
         scaleway_credentials_path: PathBuf,
-        /// Zone of Scaleway where the nodes run. The ones that run in other zones aren't removed.
-        #[arg(long, default_value = "fr-par-1", value_parser = parse_zone)]
-        scaleway_zone: String,
     },
     /// Generates a secret key for `init`, adds it at the end of a file, and prints the corresponding
     /// public key.
@@ -255,9 +249,8 @@ fn main() {
         Command::BootnodesDeployScaleway { .. } => Target::X86_64UefiQcow2,
         Command::BootnodesDestroyScaleway {
             ref scaleway_credentials_path,
-            ref scaleway_zone,
         } => {
-            let client = open_scaleway(scaleway_credentials_path, scaleway_zone);
+            let client = open_scaleway(scaleway_credentials_path);
             // The type of the Instances is irrelevant, as none is created.
             run_deployment(&client, "", &[]);
             if let Err(err) = client.object_storage(scaleway::ObjectStorageRequest::DeleteBucket) {
@@ -319,7 +312,7 @@ fn main() {
     let scaleway = match &cli.command {
         Command::BootnodesDeployScaleway {
             scaleway_credentials_path,
-            scaleway_zone,
+            scaleway_instance_type,
             ..
         } => {
             let nodes_path = project_root
@@ -339,7 +332,11 @@ fn main() {
                 );
                 process::exit(1);
             }
-            let client = open_scaleway(scaleway_credentials_path, scaleway_zone);
+            let client = open_scaleway(scaleway_credentials_path);
+            if let Err(err) = client.check_instance_type(scaleway_instance_type) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
             Some((nodes, client))
         }
         _ => None,
@@ -596,23 +593,9 @@ fn main() {
     }
 }
 
-/// Parses the name of a zone of Scaleway. It is inserted in URLs, and must thus only contain
-/// characters that are valid there.
-fn parse_zone(zone: &str) -> Result<String, String> {
-    if !zone.is_empty()
-        && zone
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-    {
-        Ok(String::from(zone))
-    } else {
-        Err(String::from("not the name of a zone, such as `fr-par-1`"))
-    }
-}
-
 /// Reads the credentials of Scaleway, and checks that Scaleway accepts them. If something is
 /// invalid, prints an error and exits the current process.
-fn open_scaleway(credentials_path: &Path, zone: &str) -> scaleway::Client {
+fn open_scaleway(credentials_path: &Path) -> scaleway::Client {
     let credentials = fs::read_to_string(credentials_path)
         .map_err(|err| err.to_string())
         .and_then(|source| scaleway::parse_credentials(&source))
@@ -621,14 +604,12 @@ fn open_scaleway(credentials_path: &Path, zone: &str) -> scaleway::Client {
             process::exit(1);
         });
 
-    // The name of a zone is the name of its region followed with a number.
-    let region = zone.rsplit_once('-').map_or(zone, |(region, _)| region);
     scaleway::Client::new(scaleway::Config {
         credentials,
         api_url: String::from("https://api.scaleway.com"),
-        object_storage_url: format!("https://s3.{region}.scw.cloud"),
-        region: String::from(region),
-        zone: String::from(zone),
+        object_storage_url: String::from("https://s3.fr-par.scw.cloud"),
+        region: String::from("fr-par"),
+        zone: String::from("fr-par-1"),
         poll_interval: Duration::from_secs(3),
     })
     .and_then(|client| {
@@ -652,14 +633,11 @@ fn run_deployment(client: &scaleway::Client, instance_type: &str, nodes: &[deplo
         }
     };
     if plan.is_empty() {
-        println!("There is nothing to change in the zone {}.", client.zone());
+        println!("Everything is already up to date.");
         return;
     }
 
-    println!(
-        "The following changes will be made in the zone {}:\n{plan}",
-        client.zone()
-    );
+    println!("The following changes will be made:\n{plan}");
     println!("Type `yes` to continue:");
     let mut answer = String::new();
     if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
