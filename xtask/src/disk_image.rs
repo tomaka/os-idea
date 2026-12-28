@@ -291,9 +291,14 @@ pub fn build_disk_image(
             .overwrite_lba0(&mut file)
             .unwrap(); // TODO: don't panic; convert error
 
+        // The GUIDs of the disk and of the partition are arbitrary, but always the same, as the disk
+        // image would otherwise be different every time it is built.
         let mut disk = gpt::GptConfig::new()
             .writable(true)
-            .create_from_device(file, None)
+            .create_from_device(
+                file,
+                Some(uuid::uuid!("1b95c325-1316-4da9-87e7-ee3c4bdca0c3")),
+            )
             .unwrap(); // TODO: don't panic; convert error
 
         let (start_sector, sectors_length) = disk
@@ -313,6 +318,11 @@ pub fn build_disk_image(
             None,
         )
         .unwrap(); // TODO: don't panic; convert error
+        let mut partitions = disk.take_partitions();
+        for partition in partitions.values_mut() {
+            partition.part_guid = uuid::uuid!("dbe182bb-c470-418f-b0cf-a7906109c73e");
+        }
+        disk.update_partitions(partitions).unwrap(); // TODO: don't panic; convert error
         let mut file = disk.write().unwrap(); // TODO: don't panic; convert error
 
         bar.set_message("formatting");
