@@ -1,6 +1,6 @@
 extern crate alloc;
 
-use core::time::Duration;
+use core::{num::NonZero, time::Duration};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -16,7 +16,7 @@ mod build_wasm_programs;
 mod cargo;
 mod deploy;
 mod disk_image;
-mod init_secret_keys;
+mod p2p_private_keys;
 mod qcow2;
 mod scaleway;
 
@@ -35,10 +35,11 @@ enum Command {
         /// Architecture and firmware of the machine that the disk image boots on.
         #[arg(long, value_enum)]
         target: Target,
-        /// Path to a file created by `generate-init-secret-key`, which must contain only one key.
-        /// This is the secret key of `init`. If not provided, a random key is generated, and the disk image is different every time it is built.
+        /// Path to a file created by `generate-p2p-private-key`, which must contain only one key.
+        /// This is the private key of the peer-to-peer server. If not provided, a random key is
+        /// generated, and the disk image is different every time it is built.
         #[arg(long)]
-        init_secret_key_path: Option<PathBuf>,
+        p2p_private_key_path: Option<PathBuf>,
     },
     /// Builds the disk image, then boots it with QEMU. Only for the targets that boot with UEFI.
     Run {
@@ -56,10 +57,11 @@ enum Command {
         /// GPU of the virtual machine.
         #[arg(long, value_enum, default_value_t = Gpu::None)]
         gpu: Gpu,
-        /// Path to a file created by `generate-init-secret-key`, which must contain only one key.
-        /// This is the secret key of `init`. If not provided, a random key is generated.
+        /// Path to a file created by `generate-p2p-private-key`, which must contain only one key.
+        /// This is the private key of the peer-to-peer server. If not provided, a random key is
+        /// generated.
         #[arg(long)]
-        init_secret_key_path: Option<PathBuf>,
+        p2p_private_key_path: Option<PathBuf>,
     },
     /// Runs the nodes listed in `bootstrap-nodes.toml` on Scaleway. Builds one disk image and creates
     /// one Instance per node. The nodes that already exist are replaced one after the other if their
@@ -70,11 +72,11 @@ enum Command {
         /// and the `project_id` of the Scaleway project to use.
         #[arg(long)]
         scaleway_credentials_path: PathBuf,
-        /// Path to a file created by `generate-init-secret-key`, containing the secret key of the
-        /// `init` of each node, in any order. The keys that don't correspond to any node are
-        /// ignored.
+        /// Path to a file created by `generate-p2p-private-key`, containing the private key of the
+        /// peer-to-peer server of each node, in any order. The keys that don't correspond to any
+        /// node are ignored.
         #[arg(long)]
-        init_secret_keys_path: PathBuf,
+        p2p_private_keys_path: PathBuf,
         /// Type of the Instances. If it is different from the previous deployment, all the nodes are
         /// replaced.
         #[arg(long, default_value = "DEV1-S")]
@@ -95,9 +97,9 @@ enum Command {
         #[arg(long)]
         scaleway_credentials_path: PathBuf,
     },
-    /// Generates a secret key for `init`, adds it at the end of a file, and prints the corresponding
-    /// public key.
-    GenerateInitSecretKey {
+    /// Generates a private key for the peer-to-peer server, adds it at the end of a file, and prints
+    /// the corresponding public key.
+    GenerateP2pPrivateKey {
         /// Path of the file. Created if it doesn't exist. Contains one key per line, as 64 lowercase
         /// hexadecimal digits. Lines starting with `#` are ignored.
         path: PathBuf,
@@ -267,11 +269,10 @@ fn main() {
             }
             return;
         }
-        Command::GenerateInitSecretKey { ref path } => {
-            let secret_key = rand::random::<[u8; 32]>();
-            let public_key =
-                x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret_key));
-            let public_key = init_secret_keys::format_key(public_key.as_bytes());
+        Command::GenerateP2pPrivateKey { ref path } => {
+            let private_key = rand::random::<[u8; 32]>();
+            let public_key = ed25519_dalek::SigningKey::from_bytes(&private_key).verifying_key();
+            let public_key = p2p_private_keys::format_key(public_key.as_bytes());
 
             let mut options = fs::OpenOptions::new();
             options.read(true).append(true).create(true);
@@ -285,7 +286,7 @@ fn main() {
                 };
                 let lines = format!(
                     "{separator}# Public key: {public_key}\n{}\n",
-                    init_secret_keys::format_key(&secret_key)
+                    p2p_private_keys::format_key(&private_key)
                 );
                 io::Write::write_all(&mut file, lines.as_bytes())
             });
@@ -317,23 +318,23 @@ fn main() {
 
     // Everything that comes from the user is checked before building anything, in order to report
     // errors early.
+    let nodes_path = project_root
+        .join("bootstrap-nodes")
+        .join("bootstrap-nodes.toml");
+    let bootstrap_nodes = fs::read_to_string(&nodes_path)
+        .map_err(|err| err.to_string())
+        .and_then(|source| bootstrap_nodes::parse_by_document_order(&source))
+        .unwrap_or_else(|err| {
+            eprintln!("Invalid `{}`: {err}", nodes_path.display());
+            process::exit(1);
+        });
     let scaleway = match &cli.command {
         Command::BootnodesDeployScaleway {
             scaleway_credentials_path,
             scaleway_instance_type,
             ..
         } => {
-            let nodes_path = project_root
-                .join("bootstrap-nodes")
-                .join("bootstrap-nodes.toml");
-            let nodes = fs::read_to_string(&nodes_path)
-                .map_err(|err| err.to_string())
-                .and_then(|source| bootstrap_nodes::parse_by_document_order(&source))
-                .unwrap_or_else(|err| {
-                    eprintln!("Invalid `{}`: {err}", nodes_path.display());
-                    process::exit(1);
-                });
-            if nodes.is_empty() {
+            if bootstrap_nodes.is_empty() {
                 eprintln!(
                     "There is no node in `bootstrap-nodes.toml`. Please use \
                      `bootnodes-destroy-scaleway` in order to remove all the nodes."
@@ -345,24 +346,25 @@ fn main() {
                 eprintln!("Error: {err}");
                 process::exit(1);
             }
-            Some((nodes, client))
+            Some(client)
         }
         _ => None,
     };
 
-    // For each image to build, the secret key of `init` and the path where to write the image.
+    // For each image to build, the private key of the peer-to-peer server, the UDP port that it
+    // listens on, and the path where to write the image.
     let images = match &cli.command {
         Command::Build {
-            init_secret_key_path,
+            p2p_private_key_path,
             ..
         }
         | Command::Run {
-            init_secret_key_path,
+            p2p_private_key_path,
             ..
         } => {
-            let init_secret_key = match init_secret_key_path {
+            let p2p_private_key = match p2p_private_key_path {
                 Some(path) => {
-                    let [key] = *read_init_secret_keys(path) else {
+                    let [key] = *read_p2p_private_keys(path) else {
                         eprintln!("`{}` must contain exactly one key.", path.display());
                         process::exit(1);
                     };
@@ -370,44 +372,52 @@ fn main() {
                 }
                 None => rand::random::<[u8; 32]>(),
             };
-            vec![(init_secret_key, image_path.clone())]
+            // Arbitrary value.
+            // TODO: let the user choose the port
+            let p2p_udp_port = NonZero::new(7467).unwrap_or_else(|| unreachable!());
+            vec![(p2p_private_key, p2p_udp_port, image_path.clone())]
         }
         Command::BootnodesDeployScaleway {
-            init_secret_keys_path,
+            p2p_private_keys_path,
             ..
         } => {
-            let Some((bootstrap_nodes, _)) = &scaleway else {
-                unreachable!()
-            };
-            let secret_keys = read_init_secret_keys(init_secret_keys_path);
+            let private_keys = read_p2p_private_keys(p2p_private_keys_path);
             let deploy_dir = project_root.join("target").join("deploy");
             fs::create_dir_all(&deploy_dir)
                 .unwrap_or_else(|err| panic!("failed to create {}: {err}", deploy_dir.display()));
             bootstrap_nodes
                 .iter()
                 .map(|node| {
-                    let Some(secret_key) = secret_keys.iter().find(|secret_key| {
-                        let secret_key = x25519_dalek::StaticSecret::from(**secret_key);
-                        x25519_dalek::PublicKey::from(&secret_key).to_bytes() == node.public_key
+                    let Some(private_key) = private_keys.iter().find(|private_key| {
+                        ed25519_dalek::SigningKey::from_bytes(private_key)
+                            .verifying_key()
+                            .to_bytes()
+                            == node.public_key
                     }) else {
                         eprintln!(
-                            "None of the secret keys corresponds to the public key of the node {}.",
+                            "None of the private keys corresponds to the public key of the node {}. \
+                             The public keys of the private keys that were provided are:",
                             node.ip
                         );
+                        for private_key in &private_keys {
+                            let public_key =
+                                ed25519_dalek::SigningKey::from_bytes(private_key).verifying_key();
+                            eprintln!("{}", p2p_private_keys::format_key(public_key.as_bytes()));
+                        }
                         process::exit(1);
                     };
-                    (*secret_key, deploy_dir.join(format!("{}.qcow2", node.ip)))
+                    (*private_key, node.port, deploy_dir.join(format!("{}.qcow2", node.ip)))
                 })
                 .collect::<Vec<_>>()
         }
-        Command::BootnodesDestroyScaleway { .. } | Command::GenerateInitSecretKey { .. } => {
+        Command::BootnodesDestroyScaleway { .. } | Command::GenerateP2pPrivateKey { .. } => {
             unreachable!()
         }
     };
 
     let multi = indicatif::MultiProgress::new();
 
-    for (init_secret_key, image_path) in &images {
+    for (p2p_private_key, p2p_udp_port, image_path) in &images {
         let build::BuildOutput {
             kernel,
             kernel_modules,
@@ -418,7 +428,14 @@ fn main() {
             gpu_libraries,
             firmware: gpu_firmware,
             wasm_programs,
-        } = build::build(&multi, &project_root, target, *init_secret_key);
+        } = build::build(
+            &multi,
+            &project_root,
+            target,
+            *p2p_private_key,
+            *p2p_udp_port,
+            &bootstrap_nodes,
+        );
 
         disk_image::build_disk_image(
             &multi,
@@ -456,13 +473,13 @@ fn main() {
             approved_changes_path,
             ..
         } => {
-            let Some((bootstrap_nodes, client)) = scaleway else {
+            let Some(client) = scaleway else {
                 unreachable!()
             };
             let nodes = bootstrap_nodes
                 .iter()
                 .zip(images)
-                .map(|(node, (_, image_path))| deploy::Node {
+                .map(|(node, (_, _, image_path))| deploy::Node {
                     ip: node.ip,
                     image_path,
                 })
@@ -474,7 +491,7 @@ fn main() {
             };
             run_deployment(&client, &scaleway_instance_type, &nodes, confirmation);
         }
-        Command::BootnodesDestroyScaleway { .. } | Command::GenerateInitSecretKey { .. } => {
+        Command::BootnodesDestroyScaleway { .. } | Command::GenerateP2pPrivateKey { .. } => {
             unreachable!()
         }
         Command::Run {
@@ -712,12 +729,12 @@ fn run_deployment(
     println!("Done.");
 }
 
-/// Reads a file containing secret keys of `init`. If it can't be read or if its content is invalid,
+/// Reads a file containing private keys of peer-to-peer servers. If it can't be read or if its content is invalid,
 /// prints an error and exits the current process.
-fn read_init_secret_keys(path: &Path) -> Vec<[u8; 32]> {
+fn read_p2p_private_keys(path: &Path) -> Vec<[u8; 32]> {
     fs::read_to_string(path)
         .map_err(|err| err.to_string())
-        .and_then(|source| init_secret_keys::parse_by_document_order(&source))
+        .and_then(|source| p2p_private_keys::parse_by_document_order(&source))
         .unwrap_or_else(|err| {
             eprintln!("Invalid `{}`: {err}", path.display());
             process::exit(1);

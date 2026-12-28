@@ -5,6 +5,7 @@ members = [
     "executor",
     "interface-bindings",
     "interface-parser",
+    "p2p-server-config-program",
     "program-mailbox",
     "startup-programs-document",
     "startup-programs-document-exec",

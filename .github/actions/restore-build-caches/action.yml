@@ -2,7 +2,7 @@ name: Prepare the build of the x86-64 disk image
 description: >
   Installs Rust, and restores what previous runs of the CI have built. Must be used after having
   checked out the repository. Never saves anything in the cache, as pull requests can read the
-  cache, and what is built during a deployment contains secret keys.
+  cache, and what is built during a deployment contains private keys.
 
 outputs:
   kernel-cache-hit:

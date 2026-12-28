@@ -592,6 +592,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "p2p-bin"
+version = "0.1.0"
+dependencies = [
+ "interface-bindings",
+ "p2p-lib",
+ "program-mailbox",
+]
+
+[[package]]
 name = "p2p-lib"
 version = "0.1.0"
 dependencies = [

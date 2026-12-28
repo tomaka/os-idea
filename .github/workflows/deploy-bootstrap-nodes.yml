@@ -6,11 +6,11 @@
 #
 # - `SCALEWAY_CREDENTIALS`: Content of the file to pass to `--scaleway-credentials-path`. The API key
 #   of `bootstrap-nodes-plan` only needs to be able to read.
-# - `INIT_SECRET_KEYS`: Content of the file to pass to `--init-secret-keys-path`.
+# - `P2P_PRIVATE_KEYS`: Content of the file to pass to `--p2p-private-keys-path`.
 #
 # The `bootstrap-nodes` environment must additionally have a required reviewer.
 #
-# The disk images and everything that is built here contain the secret keys, and must never be
+# The disk images and everything that is built here contain the private keys, and must never be
 # uploaded as artifacts or saved in the cache.
 name: Deploy bootstrap nodes
 
@@ -50,16 +50,16 @@ jobs:
       - name: Build the images and find the changes
         env:
           SCALEWAY_CREDENTIALS: ${{ secrets.SCALEWAY_CREDENTIALS }}
-          INIT_SECRET_KEYS: ${{ secrets.INIT_SECRET_KEYS }}
+          P2P_PRIVATE_KEYS: ${{ secrets.P2P_PRIVATE_KEYS }}
           INSTANCE_TYPE: ${{ inputs.instance_type }}
         run: |
           umask 077
           printf '%s\n' "$SCALEWAY_CREDENTIALS" > "$RUNNER_TEMP/scaleway-credentials"
-          printf '%s\n' "$INIT_SECRET_KEYS" > "$RUNNER_TEMP/init-secret-keys"
-          unset SCALEWAY_CREDENTIALS INIT_SECRET_KEYS
+          printf '%s\n' "$P2P_PRIVATE_KEYS" > "$RUNNER_TEMP/p2p-private-keys"
+          unset SCALEWAY_CREDENTIALS P2P_PRIVATE_KEYS
           cargo run --locked --package xtask -- bootnodes-deploy-scaleway \
             --scaleway-credentials-path "$RUNNER_TEMP/scaleway-credentials" \
-            --init-secret-keys-path "$RUNNER_TEMP/init-secret-keys" \
+            --p2p-private-keys-path "$RUNNER_TEMP/p2p-private-keys" \
             --scaleway-instance-type "$INSTANCE_TYPE" \
             --save-changes-path "$RUNNER_TEMP/changes.md"
 
@@ -108,15 +108,15 @@ jobs:
       - name: Build the images and make the changes
         env:
           SCALEWAY_CREDENTIALS: ${{ secrets.SCALEWAY_CREDENTIALS }}
-          INIT_SECRET_KEYS: ${{ secrets.INIT_SECRET_KEYS }}
+          P2P_PRIVATE_KEYS: ${{ secrets.P2P_PRIVATE_KEYS }}
           INSTANCE_TYPE: ${{ inputs.instance_type }}
         run: |
           umask 077
           printf '%s\n' "$SCALEWAY_CREDENTIALS" > "$RUNNER_TEMP/scaleway-credentials"
-          printf '%s\n' "$INIT_SECRET_KEYS" > "$RUNNER_TEMP/init-secret-keys"
-          unset SCALEWAY_CREDENTIALS INIT_SECRET_KEYS
+          printf '%s\n' "$P2P_PRIVATE_KEYS" > "$RUNNER_TEMP/p2p-private-keys"
+          unset SCALEWAY_CREDENTIALS P2P_PRIVATE_KEYS
           cargo run --locked --package xtask -- bootnodes-deploy-scaleway \
             --scaleway-credentials-path "$RUNNER_TEMP/scaleway-credentials" \
-            --init-secret-keys-path "$RUNNER_TEMP/init-secret-keys" \
+            --p2p-private-keys-path "$RUNNER_TEMP/p2p-private-keys" \
             --scaleway-instance-type "$INSTANCE_TYPE" \
             --approved-changes-path "$RUNNER_TEMP/changes.md"

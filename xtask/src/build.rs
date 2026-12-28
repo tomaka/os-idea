@@ -1,7 +1,11 @@
-use crate::{Target, build_init, build_init_gpu_helper, build_kernel, build_wasm_programs};
+use crate::{
+    Target, bootstrap_nodes, build_init, build_init_gpu_helper, build_kernel, build_wasm_programs,
+};
 use alloc::collections::BTreeMap;
+use core::{net::IpAddr, num::NonZero};
 use std::{
     ffi::OsStr,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -31,6 +35,7 @@ pub struct BuildOutput {
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/message-tunneling.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server-config.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/test.cddl");
@@ -40,8 +45,10 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/udp.cddl
 /// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs, for the given
 /// target.
 ///
-/// `init_secret_key` is the X25519 secret key embedded in `init`. Building the same code twice with
-/// the same key gives the same outputs.
+/// `p2p_private_key` is the Ed25519 private key of the peer-to-peer server, and `p2p_udp_port` the
+/// UDP port that it listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
+/// contacts, and can contain the server itself. Building the same code twice with the same
+/// parameters gives the same outputs.
 ///
 /// # Panic
 ///
@@ -51,7 +58,9 @@ pub fn build(
     multi: &indicatif::MultiProgress,
     project_root: &Path,
     target: Target,
-    init_secret_key: [u8; 32],
+    p2p_private_key: [u8; 32],
+    p2p_udp_port: NonZero<u16>,
+    bootstrap_nodes: &[bootstrap_nodes::BootstrapNode],
 ) -> BuildOutput {
     let overall = multi.add(indicatif::ProgressBar::new(4));
     overall.set_style(
@@ -60,9 +69,6 @@ pub fn build(
             .progress_chars("=> "),
     );
     overall.set_prefix("Building");
-
-    let init_secret_key = x25519_dalek::StaticSecret::from(init_secret_key);
-    let init_public_key = x25519_dalek::PublicKey::from(&init_secret_key);
 
     let build_kernel::KernelBuildOutput {
         kernel,
@@ -76,14 +82,41 @@ pub fn build(
         firmware,
     } = build_init_gpu_helper::build_init_gpu_helper(multi, project_root, target).unwrap();
     overall.inc(1);
-    let wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
+    let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
     overall.inc(1);
+
+    let p2p_server_config_wasm =
+        p2p_server_config_program::build_p2p_server_config(&p2p_server_config_program::Config {
+            private_key: p2p_private_key,
+            udp_listening_port: p2p_udp_port,
+            bootstrap_nodes: bootstrap_nodes
+                .iter()
+                .map(|node| p2p_server_config_program::BootstrapNode {
+                    public_key: node.public_key,
+                    ip: IpAddr::V4(node.ip),
+                    udp_port: node.port,
+                })
+                .collect::<Vec<_>>(),
+        });
+    let p2p_server_config_path = project_root.join("target").join("p2p-server-config.wasm");
+    fs::write(&p2p_server_config_path, &p2p_server_config_wasm).unwrap_or_else(|err| {
+        panic!(
+            "failed to write {}: {err}",
+            p2p_server_config_path.display()
+        )
+    });
+    wasm_programs.push((
+        *blake3::hash(&p2p_server_config_wasm).as_bytes(),
+        p2p_server_config_path,
+    ));
 
     // Document that describes the programs to start. It is generated, as the hashes of the programs
     // are only known after they have been built.
-    // `http3-test` also uses the interfaces that WASI functions are converted to.
+    // `http3-test` and `p2p-bin` also use the interfaces that WASI functions are converted to.
     let mut startup_programs = String::new();
-    for (name, interfaces) in [
+    // For each program, its name, the interfaces that are handled by the system, and the interfaces
+    // that are handled by another program alongside with the name of that program.
+    for (name, system_interfaces, program_interfaces) in [
         (
             "http3-test",
             &[
@@ -93,9 +126,16 @@ pub fn build(
                 timer::HASH,
                 udp::HASH,
             ][..],
+            &[][..],
         ),
-        ("test", &[test::HASH][..]),
-        ("udp-test", &[test::HASH, udp::HASH][..]),
+        (
+            "p2p-bin",
+            &[random::HASH, realtime_clock::HASH, timer::HASH, udp::HASH][..],
+            &[(p2p_server_config::HASH, "p2p-server-config")][..],
+        ),
+        ("p2p-server-config", &[][..], &[][..]),
+        ("test", &[test::HASH][..], &[][..]),
+        ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
     ] {
         let Some((hash, _)) = wasm_programs
             .iter()
@@ -107,9 +147,15 @@ pub fn build(
             "[programs.{name}]\nhash = \"{}\"\n\n[programs.{name}.interfaces]\n",
             blake3::Hash::from_bytes(*hash)
         ));
-        for interface in interfaces {
+        for interface in system_interfaces {
             startup_programs.push_str(&format!(
                 "{} = {{ type = \"system\" }}\n",
+                blake3::Hash::from_bytes(*interface)
+            ));
+        }
+        for (interface, handler) in program_interfaces {
+            startup_programs.push_str(&format!(
+                "{} = {{ type = \"program\", name = \"{handler}\" }}\n",
                 blake3::Hash::from_bytes(*interface)
             ));
         }
@@ -118,6 +164,8 @@ pub fn build(
 
     // All the interfaces built in the system are implemented by `init`. This list must match the
     // interfaces that `init` registers.
+    // `init` generates its keys when it starts. In the meantime, its public key is represented by a
+    // placeholder, which `init` replaces and which must thus be the same as in the code of `init`.
     let system_programs = [
         executor::HASH,
         message_tunneling::HASH,
@@ -128,7 +176,7 @@ pub fn build(
         udp::HASH,
     ]
     .into_iter()
-    .map(|interface| (interface, init_public_key.to_bytes()))
+    .map(|interface| (interface, *b"<public key of the init program>"))
     .collect::<BTreeMap<_, _>>();
 
     let init2 = startup_programs_document_exec::build_init2(&startup_programs, &system_programs)
@@ -143,13 +191,7 @@ pub fn build(
             )
         });
 
-    let init = build_init::build_init(
-        multi,
-        build_init::Config {
-            architecture: target.architecture(),
-            secret_key: *init_secret_key.as_bytes(),
-        },
-    );
+    let init = build_init::build_init(multi, target.architecture());
     overall.inc(1);
     overall.finish_and_clear();
 

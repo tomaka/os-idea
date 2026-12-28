@@ -1,5 +1,5 @@
-use crate::init_secret_keys;
-use core::net::Ipv4Addr;
+use crate::p2p_private_keys;
+use core::{net::Ipv4Addr, num::NonZero};
 
 #[cfg(test)]
 mod tests;
@@ -9,7 +9,9 @@ mod tests;
 pub struct BootstrapNode {
     /// Public IP address of the node. Different for each node.
     pub ip: Ipv4Addr,
-    /// X25519 public key of the `init` of the node. Different for each node.
+    /// UDP port that the peer-to-peer server of the node listens on.
+    pub port: NonZero<u16>,
+    /// Ed25519 public key of the peer-to-peer server of the node. Different for each node.
     pub public_key: [u8; 32],
 }
 
@@ -33,7 +35,7 @@ pub fn parse_by_document_order(source: &str) -> Result<Vec<BootstrapNode>, Strin
     for table in tables {
         if let Some((field, _)) = table
             .iter()
-            .find(|(field, _)| !matches!(*field, "ip" | "public_key"))
+            .find(|(field, _)| !matches!(*field, "ip" | "port" | "public_key"))
         {
             return Err(format!("unknown field `{field}` in a node"));
         }
@@ -45,12 +47,23 @@ pub fn parse_by_document_order(source: &str) -> Result<Vec<BootstrapNode>, Strin
             return Err(format!("`{ip}` isn't a valid IPv4 address"));
         };
 
+        let Some(port) = table
+            .get("port")
+            .and_then(|port| port.as_integer())
+            .and_then(|port| u16::try_from(port).ok())
+            .and_then(NonZero::new)
+        else {
+            return Err(format!(
+                "the node {ip} has no `port`, or it isn't an integer between 1 and 65535"
+            ));
+        };
+
         let Some(public_key_hex) = table.get("public_key").and_then(|key| key.as_str()) else {
             return Err(format!(
                 "the node {ip} has no `public_key`, or it isn't a string"
             ));
         };
-        let Some(public_key) = init_secret_keys::parse_key(public_key_hex) else {
+        let Some(public_key) = p2p_private_keys::parse_key(public_key_hex) else {
             return Err(format!(
                 "the `public_key` of the node {ip} isn't made of 64 lowercase hexadecimal digits"
             ));
@@ -64,7 +77,11 @@ pub fn parse_by_document_order(source: &str) -> Result<Vec<BootstrapNode>, Strin
                 "several nodes have the public key {public_key_hex}"
             ));
         }
-        nodes.push(BootstrapNode { ip, public_key });
+        nodes.push(BootstrapNode {
+            ip,
+            port,
+            public_key,
+        });
     }
     Ok(nodes)
 }
