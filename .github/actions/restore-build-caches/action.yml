@@ -1,0 +1,87 @@
+name: Prepare the build of the x86-64 disk image
+description: >
+  Installs Rust, and restores what previous runs of the CI have built. Must be used after having
+  checked out the repository. Never saves anything in the cache, as pull requests can read the
+  cache, and what is built during a deployment contains secret keys.
+
+outputs:
+  kernel-cache-hit:
+    description: Contains `true` if the kernel was found in the cache.
+    value: ${{ steps.kernel.outputs.cache-hit }}
+  kernel-cache-key:
+    description: Key to use in order to save the kernel in the cache.
+    value: ${{ steps.kernel.outputs.cache-primary-key }}
+  gpu-helper-cache-hit:
+    description: Contains `true` if the GPU helper was found in the cache.
+    value: ${{ steps.gpu-helper.outputs.cache-hit }}
+  gpu-helper-cache-key:
+    description: Key to use in order to save the GPU helper in the cache.
+    value: ${{ steps.gpu-helper.outputs.cache-primary-key }}
+  cargo-cache-hit:
+    description: Contains `true` if the output of Cargo was found in the cache.
+    value: ${{ steps.cargo.outputs.cache-hit }}
+  cargo-cache-key:
+    description: Key to use in order to save the output of Cargo in the cache.
+    value: ${{ steps.cargo.outputs.cache-primary-key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --target wasm32-wasip1,x86_64-unknown-linux-musl
+        rustup default stable
+        echo "RUSTC_HASH=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+
+    # The caches of the kernel and of the GPU helper have no `restore-keys`, as their content is
+    # only valid for the exact inputs that it was built from. The hashed files must be the same
+    # as the `inputs` in `build_kernel.rs` and `build_init_gpu_helper.rs`.
+    - name: Restore the kernel
+      id: kernel
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          target/kernel/x86_64-uefi/kernel.efi
+          target/kernel/x86_64-uefi/modules
+        key: kernel-x86_64-uefi-${{ hashFiles('xtask/linux-*.tar.gz', 'xtask/kernel-builder-Dockerfile', 'xtask/src/build_kernel.rs') }}
+
+    - name: Restore the GPU helper
+      id: gpu-helper
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          target/init-gpu-helper/x86_64-uefi/gpu
+          target/init-gpu-helper/x86_64-uefi/firmware
+        key: gpu-helper-x86_64-uefi-${{ hashFiles('init-gpu-helper/Cargo.toml', 'init-gpu-helper/Cargo.lock', 'init-gpu-helper/protocol.cddl', 'init-gpu-helper/src/main.rs', 'xtask/init-gpu-helper-Dockerfile', 'xtask/src/build_init_gpu_helper.rs') }}
+
+    - name: Restore Cargo dependencies and build artifacts
+      id: cargo
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          target/debug
+          target/x86_64-unknown-linux-musl
+          wasm-programs/target
+        key: cargo-x86-64-${{ env.RUSTC_HASH }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: cargo-x86-64-${{ env.RUSTC_HASH }}-
+
+    # `xtask` compares modification times, and the checkout has just given the current time to
+    # all the source files.
+    - name: Mark the restored kernel as up to date
+      if: steps.kernel.outputs.cache-hit == 'true'
+      shell: bash
+      run: touch target/kernel/x86_64-uefi/kernel.efi
+
+    - name: Mark the restored GPU helper as up to date
+      if: steps.gpu-helper.outputs.cache-hit == 'true'
+      shell: bash
+      run: touch target/init-gpu-helper/x86_64-uefi/gpu/init-gpu-helper
+
+    - name: Download the kernel source code
+      if: steps.kernel.outputs.cache-hit != 'true'
+      shell: bash
+      run: git lfs pull --include 'xtask/linux-*.tar.gz'
