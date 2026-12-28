@@ -564,7 +564,9 @@ fn open_scaleway(
     project_root: &Path,
     credentials_path: &Path,
 ) -> (bootstrap_nodes::BootstrapNodes, scaleway::Client) {
-    let nodes_path = project_root.join("bootstrap-nodes.toml");
+    let nodes_path = project_root
+        .join("bootstrap-nodes")
+        .join("bootstrap-nodes.toml");
     let nodes = fs::read_to_string(&nodes_path)
         .map_err(|err| err.to_string())
         .and_then(|source| bootstrap_nodes::parse(&source))

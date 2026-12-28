@@ -23,7 +23,8 @@ pub struct BootstrapNode {
     pub public_key: [u8; 32],
 }
 
-/// Parses the content of `bootstrap-nodes.toml`. See the comment in this file for its format.
+/// Parses the content of `bootstrap-nodes.toml`. See the `README.md` next to this file for its
+/// format.
 ///
 /// If the document is invalid, returns a human-readable error message.
 pub fn parse(source: &str) -> Result<BootstrapNodes, String> {
