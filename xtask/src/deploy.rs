@@ -84,15 +84,9 @@ impl fmt::Display for Plan {
                     } else {
                         "Replace"
                     };
-                    write!(f, "- {verb} {ip} ({instance_type}, {image_tag}).")?;
-                    if !replaced_servers.is_empty() {
-                        write!(f, " The content of its disk will be lost.")?;
-                    }
-                    writeln!(f)?;
+                    writeln!(f, "- {verb} {ip} ({instance_type}, {image_tag}).")?;
                 }
-                Change::Remove { name, .. } => {
-                    writeln!(f, "- Remove {name}. The content of its disk will be lost.")?
-                }
+                Change::Remove { name, .. } => writeln!(f, "- Remove {name}.")?,
             }
         }
         if self.leftovers {
