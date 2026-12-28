@@ -1,0 +1,5 @@
+# List of the bootstrap nodes. See `README.md`.
+
+# [[node]]
+# ip = "203.0.113.1"
+# public_key = "<64 lowercase hexadecimal digits>"

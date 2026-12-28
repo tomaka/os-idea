@@ -40,11 +40,19 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/udp.cddl
 /// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs, for the given
 /// target.
 ///
+/// `init_secret_key` is the X25519 secret key embedded in `init`. Building the same code twice with
+/// the same key gives the same outputs.
+///
 /// # Panic
 ///
 /// Panics if building the kernel, `init-gpu-helper`, or the Wasm programs fails, or if the list of
 /// programs to start is invalid.
-pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Target) -> BuildOutput {
+pub fn build(
+    multi: &indicatif::MultiProgress,
+    project_root: &Path,
+    target: Target,
+    init_secret_key: [u8; 32],
+) -> BuildOutput {
     let overall = multi.add(indicatif::ProgressBar::new(4));
     overall.set_style(
         indicatif::ProgressStyle::with_template("{prefix:>16.bold} [{bar:30}] {pos}/{len}")
@@ -53,7 +61,7 @@ pub fn build(multi: &indicatif::MultiProgress, project_root: &Path, target: Targ
     );
     overall.set_prefix("Building");
 
-    let init_secret_key = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
+    let init_secret_key = x25519_dalek::StaticSecret::from(init_secret_key);
     let init_public_key = x25519_dalek::PublicKey::from(&init_secret_key);
 
     let build_kernel::KernelBuildOutput {

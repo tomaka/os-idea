@@ -1,18 +1,24 @@
 extern crate alloc;
 
+use core::time::Duration;
 use std::{
+    fs, io,
     path::{Path, PathBuf},
     process,
 };
 
+mod bootstrap_nodes;
 mod build;
 mod build_init;
 mod build_init_gpu_helper;
 mod build_kernel;
 mod build_wasm_programs;
 mod cargo;
+mod deploy;
 mod disk_image;
+mod init_secret_keys;
 mod qcow2;
+mod scaleway;
 
 #[derive(clap::Parser)]
 #[command(about = "Build tooling for the project")]
@@ -29,6 +35,10 @@ enum Command {
         /// Architecture and firmware of the machine that the disk image boots on.
         #[arg(long, value_enum)]
         target: Target,
+        /// Path to a file created by `generate-init-secret-key`, which must contain only one key.
+        /// This is the secret key of `init`. If not provided, a random key is generated, and the disk image is different every time it is built.
+        #[arg(long)]
+        init_secret_key_path: Option<PathBuf>,
     },
     /// Builds the disk image, then boots it with QEMU. Only for the targets that boot with UEFI.
     Run {
@@ -46,6 +56,43 @@ enum Command {
         /// GPU of the virtual machine.
         #[arg(long, value_enum, default_value_t = Gpu::None)]
         gpu: Gpu,
+        /// Path to a file created by `generate-init-secret-key`, which must contain only one key.
+        /// This is the secret key of `init`. If not provided, a random key is generated.
+        #[arg(long)]
+        init_secret_key_path: Option<PathBuf>,
+    },
+    /// Runs the nodes listed in `bootstrap-nodes.toml` on Scaleway. Builds one disk image and creates
+    /// one Instance per node. The nodes that already exist are replaced one after the other if their
+    /// image has changed, in which case the content of their disk is lost, and the ones that are no
+    /// longer in the list are removed. Shows the changes and asks for confirmation first.
+    BootnodesDeployScaleway {
+        /// Path to a TOML file containing the `access_key` and `secret_key` of a Scaleway API key,
+        /// and the `project_id` of the Scaleway project to use.
+        #[arg(long)]
+        scaleway_credentials_path: PathBuf,
+        /// Path to a file created by `generate-init-secret-key`, containing the secret key of the
+        /// `init` of each node, in any order. The keys that don't correspond to any node are
+        /// ignored.
+        #[arg(long)]
+        init_secret_keys_path: PathBuf,
+        /// Type of the Instances. If it is different from the previous deployment, all the nodes are
+        /// replaced.
+        #[arg(long, default_value = "DEV1-S")]
+        scaleway_instance_type: String,
+    },
+    /// Removes everything that `bootnodes-deploy-scaleway` has created on Scaleway. Asks for
+    /// confirmation first.
+    BootnodesDestroyScaleway {
+        /// See the same option of `bootnodes-deploy-scaleway`.
+        #[arg(long)]
+        scaleway_credentials_path: PathBuf,
+    },
+    /// Generates a secret key for `init`, adds it at the end of a file, and prints the corresponding
+    /// public key.
+    GenerateInitSecretKey {
+        /// Path of the file. Created if it doesn't exist. Contains one key per line, as 64 lowercase
+        /// hexadecimal digits. Lines starting with `#` are ignored.
+        path: PathBuf,
     },
 }
 
@@ -180,7 +227,7 @@ fn main() {
         .to_path_buf();
 
     let target = match cli.command {
-        Command::Build { target }
+        Command::Build { target, .. }
         | Command::Run {
             target: Some(target),
             ..
@@ -199,6 +246,48 @@ fn main() {
                 process::exit(1);
             }
         }
+        Command::BootnodesDeployScaleway { .. } => Target::X86_64UefiQcow2,
+        Command::BootnodesDestroyScaleway {
+            ref scaleway_credentials_path,
+        } => {
+            let client = open_scaleway(scaleway_credentials_path);
+            // The type of the Instances is irrelevant, as none is created.
+            run_deployment(&client, "", &[]);
+            if let Err(err) = client.object_storage(scaleway::ObjectStorageRequest::DeleteBucket) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
+            return;
+        }
+        Command::GenerateInitSecretKey { ref path } => {
+            let secret_key = rand::random::<[u8; 32]>();
+            let public_key =
+                x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret_key));
+            let public_key = init_secret_keys::format_key(public_key.as_bytes());
+
+            let mut options = fs::OpenOptions::new();
+            options.read(true).append(true).create(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let result = options.open(path).and_then(|mut file| {
+                // The last line of the existing content might not be terminated.
+                let separator = match io::read_to_string(&file)? {
+                    content if content.is_empty() || content.ends_with('\n') => "",
+                    _ => "\n",
+                };
+                let lines = format!(
+                    "{separator}# Public key: {public_key}\n{}\n",
+                    init_secret_keys::format_key(&secret_key)
+                );
+                io::Write::write_all(&mut file, lines.as_bytes())
+            });
+            if let Err(err) = result {
+                eprintln!("Failed to write `{}`: {err}", path.display());
+                process::exit(1);
+            }
+            println!("{public_key}");
+            return;
+        }
     };
 
     if matches!(cli.command, Command::Run { .. }) && target.boot_method() != BootMethod::Uefi {
@@ -213,52 +302,166 @@ fn main() {
     let raw_image_path = project_root
         .join("target")
         .join(format!("image-{}.img", target.name()));
-
-    let multi = indicatif::MultiProgress::new();
-
-    let build::BuildOutput {
-        kernel,
-        kernel_modules,
-        device_trees,
-        init,
-        init2,
-        gpu_helper,
-        gpu_libraries,
-        firmware: gpu_firmware,
-        wasm_programs,
-    } = build::build(&multi, &project_root, target);
-
-    disk_image::build_disk_image(
-        &multi,
-        target,
-        kernel,
-        kernel_modules,
-        device_trees,
-        init,
-        init2,
-        gpu_helper,
-        gpu_libraries,
-        gpu_firmware,
-        wasm_programs.into_iter(),
-        project_root
-            .join("target")
-            .join("base-image")
-            .join(target.name()),
-        &raw_image_path,
-    )
-    .unwrap();
-
     let image_path = match target.image_format() {
-        ImageFormat::Raw => raw_image_path,
-        ImageFormat::Qcow2 => {
-            let qcow2_image_path = raw_image_path.with_extension("qcow2");
-            qcow2::convert_to_qcow2(&multi, &raw_image_path, &qcow2_image_path).unwrap();
-            qcow2_image_path
+        ImageFormat::Raw => raw_image_path.clone(),
+        ImageFormat::Qcow2 => raw_image_path.with_extension("qcow2"),
+    };
+
+    // Everything that comes from the user is checked before building anything, in order to report
+    // errors early.
+    let scaleway = match &cli.command {
+        Command::BootnodesDeployScaleway {
+            scaleway_credentials_path,
+            scaleway_instance_type,
+            ..
+        } => {
+            let nodes_path = project_root
+                .join("bootstrap-nodes")
+                .join("bootstrap-nodes.toml");
+            let nodes = fs::read_to_string(&nodes_path)
+                .map_err(|err| err.to_string())
+                .and_then(|source| bootstrap_nodes::parse_by_document_order(&source))
+                .unwrap_or_else(|err| {
+                    eprintln!("Invalid `{}`: {err}", nodes_path.display());
+                    process::exit(1);
+                });
+            if nodes.is_empty() {
+                eprintln!(
+                    "There is no node in `bootstrap-nodes.toml`. Please use \
+                     `bootnodes-destroy-scaleway` in order to remove all the nodes."
+                );
+                process::exit(1);
+            }
+            let client = open_scaleway(scaleway_credentials_path);
+            if let Err(err) = client.check_instance_type(scaleway_instance_type) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
+            Some((nodes, client))
+        }
+        _ => None,
+    };
+
+    // For each image to build, the secret key of `init` and the path where to write the image.
+    let images = match &cli.command {
+        Command::Build {
+            init_secret_key_path,
+            ..
+        }
+        | Command::Run {
+            init_secret_key_path,
+            ..
+        } => {
+            let init_secret_key = match init_secret_key_path {
+                Some(path) => {
+                    let [key] = *read_init_secret_keys(path) else {
+                        eprintln!("`{}` must contain exactly one key.", path.display());
+                        process::exit(1);
+                    };
+                    key
+                }
+                None => rand::random::<[u8; 32]>(),
+            };
+            vec![(init_secret_key, image_path.clone())]
+        }
+        Command::BootnodesDeployScaleway {
+            init_secret_keys_path,
+            ..
+        } => {
+            let Some((bootstrap_nodes, _)) = &scaleway else {
+                unreachable!()
+            };
+            let secret_keys = read_init_secret_keys(init_secret_keys_path);
+            let deploy_dir = project_root.join("target").join("deploy");
+            fs::create_dir_all(&deploy_dir)
+                .unwrap_or_else(|err| panic!("failed to create {}: {err}", deploy_dir.display()));
+            bootstrap_nodes
+                .iter()
+                .map(|node| {
+                    let Some(secret_key) = secret_keys.iter().find(|secret_key| {
+                        let secret_key = x25519_dalek::StaticSecret::from(**secret_key);
+                        x25519_dalek::PublicKey::from(&secret_key).to_bytes() == node.public_key
+                    }) else {
+                        eprintln!(
+                            "None of the secret keys corresponds to the public key of the node {}.",
+                            node.ip
+                        );
+                        process::exit(1);
+                    };
+                    (*secret_key, deploy_dir.join(format!("{}.qcow2", node.ip)))
+                })
+                .collect::<Vec<_>>()
+        }
+        Command::BootnodesDestroyScaleway { .. } | Command::GenerateInitSecretKey { .. } => {
+            unreachable!()
         }
     };
 
+    let multi = indicatif::MultiProgress::new();
+
+    for (init_secret_key, image_path) in &images {
+        let build::BuildOutput {
+            kernel,
+            kernel_modules,
+            device_trees,
+            init,
+            init2,
+            gpu_helper,
+            gpu_libraries,
+            firmware: gpu_firmware,
+            wasm_programs,
+        } = build::build(&multi, &project_root, target, *init_secret_key);
+
+        disk_image::build_disk_image(
+            &multi,
+            target,
+            kernel,
+            kernel_modules,
+            device_trees,
+            init,
+            init2,
+            gpu_helper,
+            gpu_libraries,
+            gpu_firmware,
+            wasm_programs.into_iter(),
+            project_root
+                .join("target")
+                .join("base-image")
+                .join(target.name()),
+            &raw_image_path,
+        )
+        .unwrap();
+
+        match target.image_format() {
+            ImageFormat::Raw => {}
+            ImageFormat::Qcow2 => {
+                qcow2::convert_to_qcow2(&multi, &raw_image_path, image_path).unwrap();
+            }
+        }
+    }
+
     match cli.command {
         Command::Build { .. } => {}
+        Command::BootnodesDeployScaleway {
+            scaleway_instance_type,
+            ..
+        } => {
+            let Some((bootstrap_nodes, client)) = scaleway else {
+                unreachable!()
+            };
+            let nodes = bootstrap_nodes
+                .iter()
+                .zip(images)
+                .map(|(node, (_, image_path))| deploy::Node {
+                    ip: node.ip,
+                    image_path,
+                })
+                .collect::<Vec<_>>();
+            run_deployment(&client, &scaleway_instance_type, &nodes);
+        }
+        Command::BootnodesDestroyScaleway { .. } | Command::GenerateInitSecretKey { .. } => {
+            unreachable!()
+        }
         Command::Run {
             firmware,
             qemu,
@@ -388,6 +591,77 @@ fn main() {
             }
         }
     }
+}
+
+/// Reads the credentials of Scaleway, and checks that Scaleway accepts them. If something is
+/// invalid, prints an error and exits the current process.
+fn open_scaleway(credentials_path: &Path) -> scaleway::Client {
+    let credentials = fs::read_to_string(credentials_path)
+        .map_err(|err| err.to_string())
+        .and_then(|source| scaleway::parse_credentials(&source))
+        .unwrap_or_else(|err| {
+            eprintln!("Invalid `{}`: {err}", credentials_path.display());
+            process::exit(1);
+        });
+
+    scaleway::Client::new(scaleway::Config {
+        credentials,
+        api_url: String::from("https://api.scaleway.com"),
+        object_storage_url: String::from("https://s3.fr-par.scw.cloud"),
+        region: String::from("fr-par"),
+        zone: String::from("fr-par-1"),
+        poll_interval: Duration::from_secs(3),
+    })
+    .and_then(|client| {
+        client.list_with_tag_unordered(scaleway::Product::Instance, "servers", "")?;
+        Ok(client)
+    })
+    .unwrap_or_else(|err| {
+        eprintln!("Failed to access Scaleway: {err}");
+        process::exit(1);
+    })
+}
+
+/// Makes Scaleway run exactly the given nodes, after having asked for confirmation. If the user
+/// declines or if an error happens, prints a message and exits the current process.
+fn run_deployment(client: &scaleway::Client, instance_type: &str, nodes: &[deploy::Node]) {
+    let plan = match deploy::plan(client, instance_type, nodes) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            process::exit(1);
+        }
+    };
+    if plan.is_empty() {
+        println!("Everything is already up to date.");
+        return;
+    }
+
+    println!("The following changes will be made:\n{plan}");
+    println!("Type `yes` to continue:");
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+        eprintln!("Nothing has been changed.");
+        process::exit(1);
+    }
+
+    if let Err(err) = deploy::apply(client, plan) {
+        eprintln!("Error: {err}\nRunning the same command again resumes the deployment.");
+        process::exit(1);
+    }
+    println!("Done.");
+}
+
+/// Reads a file containing secret keys of `init`. If it can't be read or if its content is invalid,
+/// prints an error and exits the current process.
+fn read_init_secret_keys(path: &Path) -> Vec<[u8; 32]> {
+    fs::read_to_string(path)
+        .map_err(|err| err.to_string())
+        .and_then(|source| init_secret_keys::parse_by_document_order(&source))
+        .unwrap_or_else(|err| {
+            eprintln!("Invalid `{}`: {err}", path.display());
+            process::exit(1);
+        })
 }
 
 /// Tries to find a UEFI firmware file for the given architecture usable by QEMU.
