@@ -64,7 +64,7 @@ enum Command {
     /// one Instance per node. The nodes that already exist are replaced one after the other if their
     /// image has changed, in which case the content of their disk is lost, and the ones that are no
     /// longer in the list are removed. Shows the changes and asks for confirmation first.
-    Deploy {
+    BootnodesDeploy {
         /// Path to a TOML file containing the `access_key` and `secret_key` of a Scaleway API key,
         /// and the `project_id` of the Scaleway project to use.
         #[arg(long)]
@@ -75,9 +75,10 @@ enum Command {
         #[arg(long = "init-secret-key-path", required = true)]
         init_secret_key_paths: Vec<PathBuf>,
     },
-    /// Removes everything that `deploy` has created on Scaleway. Asks for confirmation first.
-    Destroy {
-        /// See the same option of `deploy`.
+    /// Removes everything that `bootnodes-deploy` has created on Scaleway. Asks for confirmation
+    /// first.
+    BootnodesDestroy {
+        /// See the same option of `bootnodes-deploy`.
         #[arg(long)]
         scaleway_credentials_path: PathBuf,
     },
@@ -238,8 +239,8 @@ fn main() {
                 process::exit(1);
             }
         }
-        Command::Deploy { .. } => Target::X86_64UefiQcow2,
-        Command::Destroy {
+        Command::BootnodesDeploy { .. } => Target::X86_64UefiQcow2,
+        Command::BootnodesDestroy {
             ref scaleway_credentials_path,
         } => {
             let (nodes, client) = open_scaleway(&project_root, scaleway_credentials_path);
@@ -297,15 +298,15 @@ fn main() {
     // Everything that comes from the user is checked before building anything, in order to report
     // errors early.
     let scaleway = match &cli.command {
-        Command::Deploy {
+        Command::BootnodesDeploy {
             scaleway_credentials_path,
             ..
         } => {
             let (nodes, client) = open_scaleway(&project_root, scaleway_credentials_path);
             if nodes.nodes.is_empty() {
                 eprintln!(
-                    "There is no node in `bootstrap-nodes.toml`. Please use `destroy` in order to \
-                     remove all the nodes."
+                    "There is no node in `bootstrap-nodes.toml`. Please use `bootnodes-destroy` \
+                     in order to remove all the nodes."
                 );
                 process::exit(1);
             }
@@ -330,7 +331,7 @@ fn main() {
             };
             vec![(init_secret_key, image_path.clone())]
         }
-        Command::Deploy {
+        Command::BootnodesDeploy {
             init_secret_key_paths,
             ..
         } => {
@@ -362,7 +363,7 @@ fn main() {
                 })
                 .collect::<Vec<_>>()
         }
-        Command::Destroy { .. } | Command::GenerateInitSecretKey { .. } => unreachable!(),
+        Command::BootnodesDestroy { .. } | Command::GenerateInitSecretKey { .. } => unreachable!(),
     };
 
     let multi = indicatif::MultiProgress::new();
@@ -410,7 +411,7 @@ fn main() {
 
     match cli.command {
         Command::Build { .. } => {}
-        Command::Deploy { .. } => {
+        Command::BootnodesDeploy { .. } => {
             let Some((bootstrap_nodes, client)) = scaleway else {
                 unreachable!()
             };
@@ -425,7 +426,7 @@ fn main() {
                 .collect::<Vec<_>>();
             run_deployment(&client, &bootstrap_nodes.instance_type, &nodes);
         }
-        Command::Destroy { .. } | Command::GenerateInitSecretKey { .. } => unreachable!(),
+        Command::BootnodesDestroy { .. } | Command::GenerateInitSecretKey { .. } => unreachable!(),
         Command::Run {
             firmware,
             qemu,

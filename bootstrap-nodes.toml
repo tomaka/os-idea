@@ -1,4 +1,4 @@
-# List of the bootstrap nodes, which `cargo run -- deploy` runs on Scaleway.
+# List of the bootstrap nodes, which `cargo run -- bootnodes-deploy` runs on Scaleway.
 #
 # Each node looks like this:
 #
@@ -6,13 +6,13 @@
 #     ip = "203.0.113.1"
 #     public_key = "<64 lowercase hexadecimal digits>"
 #
-# - `ip` is an IPv4 address reserved in the Scaleway console, in the zone below. `deploy` never
-#   reserves or releases addresses.
+# - `ip` is an IPv4 address reserved in the Scaleway console, in the zone below.
+#   `bootnodes-deploy` never reserves or releases addresses.
 # - `public_key` is the public key of `init`. `cargo run -- generate-init-secret-key <path>` generates
 #   a secret key and prints the corresponding public key.
 
-# Zone that contains all the nodes. `cargo run -- destroy` must be used before changing it, as the
-# nodes in the previous zone would otherwise be forgotten.
+# Zone that contains all the nodes. `cargo run -- bootnodes-destroy` must be used before changing
+# it, as the nodes in the previous zone would otherwise be forgotten.
 zone = "fr-par-1"
 
 # Type of the Instances. Changing it replaces all the nodes.

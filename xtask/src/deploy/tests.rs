@@ -303,7 +303,7 @@ fn random_deployments() {
         };
 
         for _ in 0..10 {
-            // An empty list of nodes is the equivalent of `destroy`.
+            // An empty list of nodes is the equivalent of `bootnodes-destroy`.
             let nodes = (0..5)
                 .filter(|_| rand::random())
                 .map(|n| {
