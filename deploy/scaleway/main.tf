@@ -1,4 +1,4 @@
-# Runs Redshirt on Scaleway Instances, using OpenTofu.
+# Runs the bootstrap nodes on Scaleway Instances, using OpenTofu.
 #
 # First, create a file named `terraform.tfvars` next to this one. It is ignored by git, and can also
 # contain any of the other variables below:
@@ -7,16 +7,14 @@
 #     secret_key = "..."
 #     project_id = "..."
 #
-# Then, from the root of the repository, use `cargo run -- deploy`. For example, for two nodes:
-#
-#     cargo run -- deploy --node alice=<path to a secret key> --node bob=<path to a secret key>
-#
-# This builds the disk images and applies this configuration. The list always describes all the
-# nodes: running `deploy` again without one of them removes it. If the image of a node has changed,
-# this replaces its disk and its Instance, and everything stored on the disk is lost. Its IP address
-# stays the same.
+# Then, from the root of the repository, `cargo run -- deploy` builds the disk image of each node
+# found in `bootstrap-nodes.toml` and applies this configuration. A node that is no longer in the
+# list is removed. If the image of a node has changed, this replaces its disk and its Instance, and
+# everything stored on the disk is lost.
 #
 # `cargo run -- destroy` removes everything.
+#
+# The IP addresses must have been reserved beforehand, and are never released.
 
 terraform {
   required_version = ">= 1.6"
@@ -46,7 +44,7 @@ variable "project_id" {
 }
 
 variable "nodes" {
-  description = "Path to the qcow2 disk image of each node, by name of node. Set by `xtask`."
+  description = "Path to the qcow2 disk image of each node, by IPv4 address of node. Set by `xtask`."
   type        = map(string)
 }
 
@@ -128,16 +126,23 @@ resource "scaleway_block_volume" "root" {
   }
 }
 
-resource "scaleway_instance_ip" "node" {
+data "scaleway_instance_ip" "node" {
   for_each = var.nodes
-  type     = "routed_ipv4"
+  address  = each.key
+
+  lifecycle {
+    postcondition {
+      condition     = try(self.address, null) == each.key
+      error_message = "The IP address ${each.key} isn't reserved in the zone ${var.zone} of the project."
+    }
+  }
 }
 
 resource "scaleway_instance_server" "node" {
   for_each = var.nodes
   name     = "redshirt-${each.key}"
   type     = var.instance_type
-  ip_id    = scaleway_instance_ip.node[each.key].id
+  ip_id    = data.scaleway_instance_ip.node[each.key].id
 
   root_volume {
     volume_id   = scaleway_block_volume.root[each.key].id
@@ -149,9 +154,4 @@ resource "scaleway_instance_server" "node" {
   lifecycle {
     replace_triggered_by = [terraform_data.image[each.key]]
   }
-}
-
-output "ip_addresses" {
-  description = "Public IPv4 address of each node."
-  value       = { for node, ip in scaleway_instance_ip.node : node => ip.address }
 }

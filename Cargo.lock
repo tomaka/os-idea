@@ -2288,6 +2288,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "toml_edit",
  "uuid",
  "wasi-to-redshirt",
  "x25519-dalek",

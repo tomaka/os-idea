@@ -1,11 +1,12 @@
 extern crate alloc;
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process,
 };
 
+mod bootstrap_nodes;
 mod build;
 mod build_init;
 mod build_init_gpu_helper;
@@ -57,52 +58,24 @@ enum Command {
         #[arg(long)]
         init_secret_key_path: Option<PathBuf>,
     },
-    /// Runs nodes on Scaleway using OpenTofu. Builds one disk image and creates one Instance per
-    /// node. The nodes that already exist are replaced if their image has changed, in which case the
-    /// content of their disk is lost, and the ones that are no longer in the list are removed. See
-    /// `deploy/scaleway/main.tf` for how to configure it.
+    /// Runs the nodes listed in `bootstrap-nodes.toml` on Scaleway, using OpenTofu. Builds one disk
+    /// image and creates one Instance per node. The nodes that already exist are replaced if their
+    /// image has changed, in which case the content of their disk is lost, and the ones that are no
+    /// longer in the list are removed. See `deploy/scaleway/main.tf` for how to configure it.
     Deploy {
-        /// Name of a node, and path to a file containing the 32 bytes of the secret key of its
-        /// `init`. Must be passed once for each node.
-        #[arg(
-            long = "node",
-            value_name = "NAME=INIT_SECRET_KEY_PATH",
-            required = true
-        )]
-        nodes: Vec<Node>,
+        /// Path to a file containing the 32 bytes of the secret key of the `init` of a node. Can be
+        /// passed multiple times. There must be one for each node of the list, in any order. The
+        /// keys that don't correspond to any node are ignored.
+        #[arg(long = "init-secret-key-path", required = true)]
+        init_secret_key_paths: Vec<PathBuf>,
     },
     /// Removes everything that `deploy` has created on Scaleway.
     Destroy,
-}
-
-/// See the `--node` option of [`Command::Deploy`].
-#[derive(Debug, Clone)]
-struct Node {
-    /// Only contains lowercase ASCII letters, digits, and dashes. Never empty.
-    name: String,
-    /// Path to the file containing the secret key of `init`.
-    init_secret_key_path: PathBuf,
-}
-
-impl core::str::FromStr for Node {
-    type Err = &'static str;
-
-    fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let Some((name, init_secret_key_path)) = input.split_once('=') else {
-            return Err("expected `<name>=<path>`");
-        };
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-        {
-            return Err("the name must only contain lowercase letters, digits, and dashes");
-        }
-        Ok(Node {
-            name: name.to_owned(),
-            init_secret_key_path: PathBuf::from(init_secret_key_path),
-        })
-    }
+    /// Generates a secret key for `init`, and prints the corresponding public key.
+    GenerateInitSecretKey {
+        /// Path of the file to create. Must not exist yet.
+        path: PathBuf,
+    },
 }
 
 /// Architecture and firmware that the operating system is built for. See the `--target` option
@@ -255,15 +228,35 @@ fn main() {
                 process::exit(1);
             }
         }
-        Command::Deploy { .. } => {
-            // This is done before the build, which can take a long time, in order to detect as
-            // early as possible that OpenTofu isn't installed.
-            tofu::run(&project_root, &["init"]);
-            Target::X86_64UefiQcow2
-        }
+        Command::Deploy { .. } => Target::X86_64UefiQcow2,
         Command::Destroy => {
             tofu::run(&project_root, &["init"]);
             tofu::run(&project_root, &["destroy", "-var", "nodes={}"]);
+            return;
+        }
+        Command::GenerateInitSecretKey { ref path } => {
+            let secret_key = rand::random::<[u8; 32]>();
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            if let Err(err) = options
+                .open(path)
+                .and_then(|mut file| io::Write::write_all(&mut file, &secret_key))
+            {
+                eprintln!("Failed to create `{}`: {err}", path.display());
+                process::exit(1);
+            }
+            let public_key =
+                x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret_key));
+            println!(
+                "{}",
+                public_key
+                    .as_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            );
             return;
         }
     };
@@ -285,8 +278,33 @@ fn main() {
         ImageFormat::Qcow2 => raw_image_path.with_extension("qcow2"),
     };
 
-    // For each image to build, path to the secret key of `init`, or `None` to generate a random
-    // one, and path where to write the image.
+    // Everything that comes from the user is checked before building anything, in order to report
+    // errors early.
+    let bootstrap_nodes = if let Command::Deploy { .. } = cli.command {
+        let path = project_root.join("bootstrap-nodes.toml");
+        let nodes = fs::read_to_string(&path)
+            .map_err(|err| err.to_string())
+            .and_then(|source| bootstrap_nodes::parse_by_document_order(&source));
+        match nodes {
+            Ok(nodes) if nodes.is_empty() => {
+                eprintln!(
+                    "There is no node in `{}`. Please use `destroy` in order to remove all the \
+                     nodes.",
+                    path.display()
+                );
+                process::exit(1);
+            }
+            Ok(nodes) => nodes,
+            Err(err) => {
+                eprintln!("Invalid `{}`: {err}", path.display());
+                process::exit(1);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    // For each image to build, the secret key of `init` and the path where to write the image.
     let images = match &cli.command {
         Command::Build {
             init_secret_key_path,
@@ -295,59 +313,52 @@ fn main() {
         | Command::Run {
             init_secret_key_path,
             ..
-        } => vec![(init_secret_key_path.as_deref(), image_path.clone())],
-        Command::Deploy { nodes } => {
+        } => {
+            let init_secret_key = match init_secret_key_path {
+                Some(path) => read_init_secret_key(path),
+                None => rand::random::<[u8; 32]>(),
+            };
+            vec![(init_secret_key, image_path.clone())]
+        }
+        Command::Deploy {
+            init_secret_key_paths,
+        } => {
+            let secret_keys = init_secret_key_paths
+                .iter()
+                .map(|path| read_init_secret_key(path))
+                .collect::<Vec<_>>();
             let deploy_dir = project_root.join("target").join("deploy");
             fs::create_dir_all(&deploy_dir)
                 .unwrap_or_else(|err| panic!("failed to create {}: {err}", deploy_dir.display()));
-            nodes
+            bootstrap_nodes
                 .iter()
                 .map(|node| {
-                    (
-                        Some(&*node.init_secret_key_path),
-                        deploy_dir.join(format!("{}.qcow2", node.name)),
-                    )
+                    let Some(secret_key) = secret_keys.iter().find(|secret_key| {
+                        let secret_key = x25519_dalek::StaticSecret::from(**secret_key);
+                        x25519_dalek::PublicKey::from(&secret_key).to_bytes() == node.public_key
+                    }) else {
+                        eprintln!(
+                            "None of the secret keys corresponds to the public key of the node {}.",
+                            node.ip
+                        );
+                        process::exit(1);
+                    };
+                    (*secret_key, deploy_dir.join(format!("{}.qcow2", node.ip)))
                 })
                 .collect::<Vec<_>>()
         }
-        Command::Destroy => unreachable!(),
+        Command::Destroy | Command::GenerateInitSecretKey { .. } => unreachable!(),
     };
 
-    // All the keys are read before building anything, in order to report errors early.
-    let mut images_with_keys = Vec::<([u8; 32], PathBuf)>::with_capacity(images.len());
-    for (init_secret_key_path, image_path) in images {
-        let init_secret_key = match init_secret_key_path {
-            None => rand::random::<[u8; 32]>(),
-            Some(path) => match fs::read(path).map(<[u8; 32]>::try_from) {
-                Ok(Ok(key)) => key,
-                Ok(Err(content)) => {
-                    eprintln!(
-                        "The secret key in `{}` must be exactly 32 bytes long, but the file \
-                         contains {} bytes.",
-                        path.display(),
-                        content.len()
-                    );
-                    process::exit(1);
-                }
-                Err(err) => {
-                    eprintln!("Failed to read `{}`: {err}", path.display());
-                    process::exit(1);
-                }
-            },
-        };
-        if images_with_keys
-            .iter()
-            .any(|(key, path)| *key == init_secret_key || *path == image_path)
-        {
-            eprintln!("Each node must have a different name and a different secret key.");
-            process::exit(1);
-        }
-        images_with_keys.push((init_secret_key, image_path));
+    if let Command::Deploy { .. } = cli.command {
+        // This is done before the build, which can take a long time, in order to detect as early as
+        // possible that OpenTofu isn't installed.
+        tofu::run(&project_root, &["init"]);
     }
 
     let multi = indicatif::MultiProgress::new();
 
-    for (init_secret_key, image_path) in &images_with_keys {
+    for (init_secret_key, image_path) in &images {
         let build::BuildOutput {
             kernel,
             kernel_modules,
@@ -390,10 +401,10 @@ fn main() {
 
     match cli.command {
         Command::Build { .. } => {}
-        Command::Deploy { nodes } => {
+        Command::Deploy { .. } => {
             // OpenTofu parses the values of the variables that aren't strings as expressions.
             let mut nodes_variable = String::from("nodes={");
-            for (node, (_, image_path)) in nodes.iter().zip(&images_with_keys) {
+            for (node, (_, image_path)) in bootstrap_nodes.iter().zip(&images) {
                 let Some(image_path) = image_path.to_str() else {
                     eprintln!("The path `{}` isn't valid UTF-8.", image_path.display());
                     process::exit(1);
@@ -403,12 +414,12 @@ fn main() {
                     .replace('"', "\\\"")
                     .replace("${", "$${")
                     .replace("%{", "%%{");
-                nodes_variable.push_str(&format!("\"{}\"=\"{image_path}\",", node.name));
+                nodes_variable.push_str(&format!("\"{}\"=\"{image_path}\",", node.ip));
             }
             nodes_variable.push('}');
             tofu::run(&project_root, &["apply", "-var", &nodes_variable]);
         }
-        Command::Destroy => unreachable!(),
+        Command::Destroy | Command::GenerateInitSecretKey { .. } => unreachable!(),
         Command::Run {
             firmware,
             qemu,
@@ -536,6 +547,27 @@ fn main() {
                     process::exit(1);
                 }
             }
+        }
+    }
+}
+
+/// Reads a file containing the secret key of `init`. If it can't be read or if its content is
+/// invalid, prints an error and exits the current process.
+fn read_init_secret_key(path: &Path) -> [u8; 32] {
+    match fs::read(path).map(<[u8; 32]>::try_from) {
+        Ok(Ok(key)) => key,
+        Ok(Err(content)) => {
+            eprintln!(
+                "The secret key in `{}` must be exactly 32 bytes long, but the file contains {} \
+                 bytes.",
+                path.display(),
+                content.len()
+            );
+            process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("Failed to read `{}`: {err}", path.display());
+            process::exit(1);
         }
     }
 }

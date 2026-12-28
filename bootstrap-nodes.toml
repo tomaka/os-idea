@@ -1,0 +1,12 @@
+# List of the bootstrap nodes, which `cargo run -- deploy` runs on Scaleway.
+#
+# Each node looks like this:
+#
+#     [[node]]
+#     ip = "203.0.113.1"
+#     public_key = "<64 lowercase hexadecimal digits>"
+#
+# - `ip` is an IPv4 address reserved in the Scaleway console, in the zone where the nodes are
+#   deployed. `deploy` never reserves or releases addresses.
+# - `public_key` is the public key of `init`. `cargo run -- generate-init-secret-key <path>` generates
+#   a secret key and prints the corresponding public key.
