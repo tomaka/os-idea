@@ -54,8 +54,8 @@ impl fmt::Debug for Config {
 ///
 /// The generated program contains the private key, and must thus be kept secret.
 ///
-/// The generated program returns once the node has been started. It traps if the node can't be
-/// started.
+/// The generated program never returns, as the node is shut down when the program that has started
+/// it terminates. It traps if the node can't be started.
 ///
 /// # Panic
 ///
@@ -162,7 +162,7 @@ pub fn build_p2p_server_starter(config: &Config) -> Vec<u8> {
         .i32_const(request_len)
         .call(0)
         // Wait for the response. As this program doesn't handle any interface and only sends one
-        // request, the message is always about this request.
+        // request, the first message is always about this request.
         .i32_const(request_len)
         .i32_const(i32::from(RESPONSE_BUFFER_LEN))
         .call(1)
@@ -189,7 +189,16 @@ pub fn build_p2p_server_starter(config: &Config) -> Vec<u8> {
             .unreachable()
             .end();
     }
-    instructions.end();
+    // The node is running. Wait forever, as no other message is ever received.
+    instructions
+        .loop_(wasm_encoder::BlockType::Empty)
+        .i32_const(request_len)
+        .i32_const(i32::from(RESPONSE_BUFFER_LEN))
+        .call(1)
+        .drop()
+        .br(0)
+        .end()
+        .end();
     let mut code = wasm_encoder::CodeSection::new();
     code.function(&main);
 

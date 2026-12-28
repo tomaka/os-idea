@@ -4,7 +4,8 @@
 //! network of `p2p-lib` on top of the `udp` interface. Never terminates.
 //!
 //! The program doesn't run any node until it is asked to, and can run any number of nodes at the
-//! same time. Each node has its own private key and UDP port.
+//! same time. Each node has its own private key and UDP port, and is shut down when the program that
+//! has asked for it terminates.
 //!
 //! The program waits for requests, for UDP datagrams, and for timers at the same time. It thus
 //! sends its own requests with the `emit_*_with_id` functions and receives their responses with
@@ -95,11 +96,18 @@ struct StartingNode {
     /// UDP port to listen on. Always between 1 and 65535.
     local_port: u64,
     bootstrap_nodes: Vec<p2p_lib::NodeAddress>,
+    /// `true` if `requester` has terminated, in which case the node must not be started.
+    cancelled: bool,
 }
 
 /// Node that is running.
 struct RunningNode {
     node: p2p_lib::Node,
+    /// Public key of the program that has asked for the node to be started.
+    requester: [u8; 32],
+    private_key: [u8; 32],
+    /// Identifier of the `next-incoming-on-port` request that hasn't been answered yet.
+    next_incoming: u32,
     /// Identifier of the latest `wake-up-in` request, and moment when it is answered, if it
     /// hasn't been answered yet.
     wake_up: Option<(u32, Duration)>,
@@ -192,6 +200,7 @@ fn main() {
                                 ),
                             })
                             .collect::<Vec<_>>(),
+                        cancelled: false,
                     }),
                 );
                 udp::emit_bind_request_with_id(
@@ -208,23 +217,57 @@ fn main() {
                     // Only the requests sent by this program are answered, and only once.
                     unreachable!()
                 };
-                // A request to wake up a node is ignored if a more recent one has been sent.
-                if let PendingRequest::WakeUp { local_port } = &request {
-                    let Some(node) = nodes.get_mut(local_port) else {
-                        // Nodes never stop.
-                        unreachable!()
-                    };
-                    if node.wake_up.is_none_or(|(latest_id, _)| latest_id != id) {
+                // Ignore the responses that concern a node that has been shut down, even if another
+                // node now listens on the same port, and the requests to wake up a node that have
+                // been replaced with a more recent one.
+                match &request {
+                    PendingRequest::NextIncoming { local_port }
+                        if nodes
+                            .get(local_port)
+                            .is_none_or(|node| node.next_incoming != id) =>
+                    {
                         continue;
                     }
-                    node.wake_up = None;
+                    PendingRequest::WakeUp { local_port }
+                        if nodes
+                            .get(local_port)
+                            .and_then(|node| node.wake_up)
+                            .is_none_or(|(latest_id, _)| latest_id != id) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
                 }
                 request
             }
             program_mailbox::DeliveryKind::HandlerTerminated { .. } => {
                 panic!("the handler of an interface has terminated")
             }
-            // Nodes continue running after the program that has started them terminates.
+            program_mailbox::DeliveryKind::UserTerminated => {
+                // Shut down all the nodes that this program has started. The other nodes of the
+                // network notice it because these nodes stop answering.
+                nodes.retain(|local_port, node| {
+                    if node.requester != *delivery.sender_public_key {
+                        return true;
+                    }
+                    private_keys.remove(&node.private_key);
+                    udp::emit_unbind_notification(&udp::UnbindNotification {
+                        tag: (),
+                        local_port: *local_port,
+                    });
+                    false
+                });
+                for request in pending_requests.values_mut() {
+                    if let PendingRequest::Bind(node)
+                    | PendingRequest::RandomnessSeed(node)
+                    | PendingRequest::RealtimeNow { node, .. } = request
+                        && node.requester == *delivery.sender_public_key
+                    {
+                        node.cancelled = true;
+                    }
+                }
+                continue;
+            }
             _ => continue,
         };
 
@@ -291,6 +334,27 @@ fn main() {
                 else {
                     unreachable!()
                 };
+                if node.cancelled {
+                    private_keys.remove(&node.private_key);
+                    udp::emit_unbind_notification(&udp::UnbindNotification {
+                        tag: (),
+                        local_port: node.local_port,
+                    });
+                    continue;
+                }
+                let request_id = insert_request(
+                    &mut pending_requests,
+                    PendingRequest::NextIncoming {
+                        local_port: node.local_port,
+                    },
+                );
+                udp::emit_next_incoming_on_port_request_with_id(
+                    request_id,
+                    &udp::NextIncomingOnPortRequest {
+                        tag: (),
+                        local_port: node.local_port,
+                    },
+                );
                 nodes.insert(
                     node.local_port,
                     RunningNode {
@@ -308,6 +372,9 @@ fn main() {
                                 realtime: Duration::from_nanos(nanoseconds),
                             },
                         ),
+                        requester: node.requester,
+                        private_key: node.private_key,
+                        next_incoming: request_id,
                         wake_up: None,
                     },
                 );
@@ -315,19 +382,6 @@ fn main() {
                     &node.requester,
                     node.requester_id,
                     p2p_server::StartNodeResponse::NodeStarted(p2p_server::NodeStarted { tag: () }),
-                );
-                let request_id = insert_request(
-                    &mut pending_requests,
-                    PendingRequest::NextIncoming {
-                        local_port: node.local_port,
-                    },
-                );
-                udp::emit_next_incoming_on_port_request_with_id(
-                    request_id,
-                    &udp::NextIncomingOnPortRequest {
-                        tag: (),
-                        local_port: node.local_port,
-                    },
                 );
                 node.local_port
             }
@@ -351,11 +405,11 @@ fn main() {
                             ),
                             datagram.payload,
                         ),
-                        // The port is never unbound.
+                        // The port is only unbound when the node is shut down.
                         _ => unreachable!(),
                     };
                 let Some(node) = nodes.get_mut(&local_port) else {
-                    // Nodes never stop.
+                    // Checked above.
                     unreachable!()
                 };
                 node.node
@@ -364,6 +418,7 @@ fn main() {
                     &mut pending_requests,
                     PendingRequest::NextIncoming { local_port },
                 );
+                node.next_incoming = request_id;
                 udp::emit_next_incoming_on_port_request_with_id(
                     request_id,
                     &udp::NextIncomingOnPortRequest {
@@ -373,11 +428,18 @@ fn main() {
                 );
                 local_port
             }
-            PendingRequest::WakeUp { local_port } => local_port,
+            PendingRequest::WakeUp { local_port } => {
+                let Some(node) = nodes.get_mut(&local_port) else {
+                    // Checked above.
+                    unreachable!()
+                };
+                node.wake_up = None;
+                local_port
+            }
         };
 
         let Some(node) = nodes.get_mut(&local_port) else {
-            // Nodes never stop.
+            // The node has been accessed just above.
             unreachable!()
         };
         let now = start.elapsed();

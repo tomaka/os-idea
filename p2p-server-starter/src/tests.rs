@@ -104,14 +104,19 @@ fn fuzz() {
             .func_wrap(
                 "interface",
                 "wait_for_message",
-                |mut caller: wasmi::Caller<'_, State>, ptr: u32, len: u32| -> u32 {
+                |mut caller: wasmi::Caller<'_, State>,
+                 ptr: u32,
+                 len: u32|
+                 -> Result<u32, wasmi::Error> {
                     let memory = caller
                         .get_export("memory")
                         .and_then(wasmi::Extern::into_memory)
                         .unwrap();
-                    // The program must only wait for a message once, after sending its request.
                     let state = caller.data_mut();
-                    assert!(!state.delivered);
+                    // Once the node is running, the program waits forever. Interrupt it.
+                    if state.delivered {
+                        return Err(wasmi::Error::i32_exit(0));
+                    }
                     state.delivered = true;
                     let &[(id, _)] = &*state.requests else {
                         panic!()
@@ -135,18 +140,27 @@ fn fuzz() {
                             .write(&mut caller, usize::try_from(ptr).unwrap(), &message)
                             .unwrap();
                     }
-                    message_len
+                    Ok(message_len)
                 },
             )
             .unwrap();
-        let result = linker
+        let err = linker
             .instantiate_and_start(&mut store, &module)
             .and_then(|instance| instance.get_typed_func::<(), ()>(&store, "main"))
             .unwrap()
-            .call(&mut store, ());
+            .call(&mut store, ())
+            .unwrap_err();
 
         // The program traps unless the node has been started.
-        assert_eq!(result.is_ok(), iteration % 5 == 0);
+        if iteration % 5 == 0 {
+            assert_eq!(err.i32_exit_status(), Some(0), "{err}");
+        } else {
+            assert_eq!(
+                err.as_trap_code(),
+                Some(wasmi::TrapCode::UnreachableCodeReached),
+                "{err}"
+            );
+        }
         let state = store.data();
         assert!(state.delivered);
         let request = p2p_server::StartNodeRequest::decode(&state.requests[0].1).unwrap();
