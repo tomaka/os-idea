@@ -558,6 +558,19 @@ fn main() {
                     "virt"
                 }
             };
+            // By default, QEMU emulates the CPU, which is slow. On macOS, the virtual machine can
+            // instead run directly on the CPU of the host if it has the same architecture. QEMU
+            // tries the accelerators in order, and emulates the CPU if hardware virtualization isn't
+            // available.
+            // TODO: use KVM on Linux
+            if cfg!(target_os = "macos")
+                && match target.architecture() {
+                    Architecture::X86_64 => cfg!(target_arch = "x86_64"),
+                    Architecture::Aarch64 => cfg!(target_arch = "aarch64"),
+                }
+            {
+                command.args(["-accel", "hvf", "-accel", "tcg"]);
+            }
             match gpu {
                 Gpu::None => {
                     command.args(["-machine", machine, "-nographic"]);
