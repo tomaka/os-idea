@@ -1,4 +1,4 @@
-use crate::init_secret_keys;
+use crate::p2p_private_keys;
 use core::net::Ipv4Addr;
 
 #[cfg(test)]
@@ -9,7 +9,7 @@ mod tests;
 pub struct BootstrapNode {
     /// Public IP address of the node. Different for each node.
     pub ip: Ipv4Addr,
-    /// X25519 public key of the `init` of the node. Different for each node.
+    /// Ed25519 public key of the peer-to-peer server of the node. Different for each node.
     pub public_key: [u8; 32],
 }
 
@@ -50,7 +50,7 @@ pub fn parse_by_document_order(source: &str) -> Result<Vec<BootstrapNode>, Strin
                 "the node {ip} has no `public_key`, or it isn't a string"
             ));
         };
-        let Some(public_key) = init_secret_keys::parse_key(public_key_hex) else {
+        let Some(public_key) = p2p_private_keys::parse_key(public_key_hex) else {
             return Err(format!(
                 "the `public_key` of the node {ip} isn't made of 64 lowercase hexadecimal digits"
             ));

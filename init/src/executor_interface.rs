@@ -1,19 +1,18 @@
 //! Native implementation of the `executor` interface.
 //!
-//! The programs are read from the disk and run in the same [`executor::Executor`] as the program
+//! The programs run in the same [`executor::Executor`] as the program
 //! that has requested to start them.
 
 use crate::alloc_mmap::Mmap;
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::fmt;
-use std::path::Path;
 
 pub mod bindings {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 }
 
-/// Reads the Wasm program at the given path, compiles it, and adds an instance of it to the given
-/// executor. Returns the public key of the instance, which is randomly generated.
+/// Compiles the given Wasm program, and adds an instance of it to the given executor. Returns the
+/// public key of the instance, which is randomly generated.
 ///
 /// `interfaces` contains, for each interface that the program has access to, the public key of the
 /// program that handles it. `native_public_key` designates the native implementation, and must be
@@ -29,14 +28,10 @@ pub mod bindings {
 pub fn start_program(
     executor: &executor::Executor<Mmap, Mmap, Mmap>,
     native_public_key: [u8; 32],
-    path: &Path,
+    wasm: &[u8],
     interfaces: &BTreeMap<[u8; 32], [u8; 32]>,
 ) -> Result<[u8; 32], StartProgramError> {
-    let wasm = std::fs::read(path).map_err(|err| match err.kind() {
-        std::io::ErrorKind::OutOfMemory => StartProgramError::OutOfMemory,
-        _ => StartProgramError::Unavailable(err),
-    })?;
-    let module = executor::ModuleBuilder::new(&wasm, Mmap::read_write_exec())
+    let module = executor::ModuleBuilder::new(wasm, Mmap::read_write_exec())
         .build()
         .map_err(StartProgramError::Compile)?;
 
@@ -95,8 +90,6 @@ pub fn start_program(
 /// Error returned by [`start_program`].
 #[derive(Debug)]
 pub enum StartProgramError {
-    /// The program doesn't exist on the disk or can't be read.
-    Unavailable(std::io::Error),
     /// Not enough memory to load the program or to allocate its stack.
     OutOfMemory,
     /// Failed to compile the program.
@@ -113,7 +106,6 @@ pub enum StartProgramError {
 impl fmt::Display for StartProgramError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StartProgramError::Unavailable(err) => write!(f, "failed to read: {err}"),
             StartProgramError::OutOfMemory => write!(f, "not enough memory"),
             StartProgramError::Compile(err) => write!(f, "failed to compile: {err}"),
             StartProgramError::MissingInterface { interface } => {
@@ -154,13 +146,6 @@ mod tests {
             );
         }
         let executor = executor_builder.build();
-
-        let path = std::env::temp_dir().join(format!("init-start-program-{}", std::process::id()));
-        // The file doesn't exist yet.
-        assert!(matches!(
-            start_program(&executor, NATIVE_PUBLIC_KEY, &path, &BTreeMap::new()),
-            Err(StartProgramError::Unavailable(_))
-        ));
 
         // Public keys of the programs that have been started.
         let mut started = Vec::<[u8; 32]>::new();
@@ -226,7 +211,6 @@ mod tests {
             if truncated {
                 wasm.pop();
             }
-            std::fs::write(&path, &wasm).unwrap_or_else(|err| panic!("{err}"));
 
             let unbound = used
                 .iter()
@@ -236,7 +220,7 @@ mod tests {
                 *interface >= 2 && interfaces.get(&[*interface; 32]) == Some(&NATIVE_PUBLIC_KEY)
             });
 
-            let outcome = start_program(&executor, NATIVE_PUBLIC_KEY, &path, &interfaces);
+            let outcome = start_program(&executor, NATIVE_PUBLIC_KEY, &wasm, &interfaces);
             let outcome_index = match outcome {
                 Err(StartProgramError::Compile(_)) => {
                     assert!(truncated);
@@ -277,7 +261,6 @@ mod tests {
             };
             num_outcomes[outcome_index] += 1;
         }
-        std::fs::remove_file(&path).unwrap_or_else(|err| panic!("{err}"));
 
         // Only the programs that have been started exist in the executor.
         let mut connections = BTreeSet::new();

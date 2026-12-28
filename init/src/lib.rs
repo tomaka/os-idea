@@ -51,16 +51,12 @@ struct Timex {
     _unused2: [i64; 19],
 }
 
-/// Configuration passed to [`run`].
-pub struct Config {
-    /// Secret key of the program.
-    pub secret_key: [u8; 32],
-}
-
 /// Entry point of the init program. Starts `init2.wasm`, which is found on the boot partition and is
 /// expected to start all the other programs through the `executor` interface, then runs the programs
 /// forever.
-pub fn run(config: Config) -> ! {
+///
+/// The public key of the init program is different every time it starts.
+pub fn run() -> ! {
     // The programs are stored on the boot partition, which is mounted read-only at `/boot`.
     // In order to find it, mount `sysfs` and `devtmpfs`, then look for the block device whose
     // GPT partition name is `boot`. `/proc` is needed in order to configure the kernel.
@@ -175,7 +171,19 @@ pub fn run(config: Config) -> ! {
         })
         .collect::<Vec<_>>();
 
-    let secret_key = x25519_dalek::StaticSecret::from(config.secret_key);
+    // The secret key is never written anywhere, and other programs only know the public key.
+    let mut secret_key = [0u8; 32];
+    // SAFETY: `secret_key` is a valid writable buffer of the given length.
+    unsafe {
+        syscalls::syscall!(
+            syscalls::Sysno::getrandom,
+            secret_key.as_mut_ptr(),
+            secret_key.len(),
+            0
+        )
+    }
+    .unwrap_or_else(|err| panic!("getrandom failed: {err}"));
+    let secret_key = x25519_dalek::StaticSecret::from(secret_key);
 
     println!("Hello world");
 
@@ -246,16 +254,34 @@ pub fn run(config: Config) -> ! {
 
     // `init2.wasm` is the only program started by `init` itself. It only has access to the
     // `executor` interface.
-    if let Err(err) = executor_interface::start_program(
-        &executor,
-        x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
-        std::path::Path::new("/boot/init2.wasm"),
-        &alloc::collections::BTreeMap::from([(
-            executor_interface::bindings::executor::HASH,
-            x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
-        )]),
-    ) {
-        println!("Failed to start /boot/init2.wasm: {err}");
+    match std::fs::read("/boot/init2.wasm") {
+        Ok(mut wasm) => {
+            // `init2.wasm` indicates which programs use the interfaces implemented natively, and thus
+            // contains the public key of `init`. As this public key isn't known when `init2.wasm` is
+            // built, it contains a placeholder instead. The placeholder must be the same as in
+            // `xtask`.
+            let mut offset = 0;
+            while let Some(candidate) = wasm.get_mut(offset..).and_then(|w| w.get_mut(..32)) {
+                if candidate == b"<public key of the init program>" {
+                    candidate
+                        .copy_from_slice(x25519_dalek::PublicKey::from(&secret_key).as_bytes());
+                }
+                offset += 1;
+            }
+
+            if let Err(err) = executor_interface::start_program(
+                &executor,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+                &wasm,
+                &alloc::collections::BTreeMap::from([(
+                    executor_interface::bindings::executor::HASH,
+                    x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+                )]),
+            ) {
+                println!("Failed to start /boot/init2.wasm: {err}");
+            }
+        }
+        Err(err) => println!("Failed to read /boot/init2.wasm: {err}"),
     }
 
     // Requests sent on the timer interface and not answered yet, indexed by the moment when
@@ -421,12 +447,22 @@ pub fn run(config: Config) -> ! {
                         path.push_str(".wasm");
 
                         // TODO: this blocks all the programs while the new one is being compiled
-                        let outcome = executor_interface::start_program(
-                            &executor,
-                            x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
-                            std::path::Path::new(&path),
-                            &interfaces,
-                        );
+                        let outcome = match std::fs::read(&path) {
+                            Ok(wasm) => executor_interface::start_program(
+                                &executor,
+                                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+                                &wasm,
+                                &interfaces,
+                            ),
+                            Err(err) if err.kind() == std::io::ErrorKind::OutOfMemory => {
+                                Err(executor_interface::StartProgramError::OutOfMemory)
+                            }
+                            // The request is never answered if the program can't be found.
+                            Err(err) => {
+                                println!("Failed to read {path}: {err}");
+                                continue;
+                            }
+                        };
                         if let Err(err) = &outcome {
                             println!("Failed to start {path}: {err}");
                         }
@@ -439,8 +475,6 @@ pub fn run(config: Config) -> ! {
                                 }
                                 .encode_into(|bytes| response.extend_from_slice(bytes));
                             }
-                            // The request is never answered if the program can't be found.
-                            Err(executor_interface::StartProgramError::Unavailable(_)) => continue,
                             Err(
                                 executor_interface::StartProgramError::OutOfMemory
                                 | executor_interface::StartProgramError::Compile(

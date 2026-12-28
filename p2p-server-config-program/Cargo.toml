@@ -1,0 +1,13 @@
+[package]
+name = "p2p-server-config-program"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+interface-bindings = { path = "../interface-bindings" }
+wasm-encoder = { version = "0.263.0", default-features = false }
+
+[dev-dependencies]
+program-mailbox = { path = "../program-mailbox" }
+wasmi = "2.0.5"

@@ -1,26 +1,18 @@
 use crate::{Architecture, cargo};
 use std::{fs, path::Path, path::PathBuf, process};
 
-/// Configuration passed to [`build_init`].
-pub struct Config {
-    /// Architecture to build the init program for.
-    pub architecture: Architecture,
-    /// Secret key embedded in the init program and passed to `init::run()`.
-    pub secret_key: [u8; 32],
-}
-
 /// Builds the init program and returns the path to the resulting executable.
 ///
 /// The `init` crate is a library. This function creates a Cargo project in `target/init-runner`
-/// that depends on it and whose `main` function calls `init::run()` with the values found in
-/// `config`, then builds that project.
+/// that depends on it and whose `main` function calls `init::run()`, then builds that
+/// project.
 /// The location of the project is always the same, as it is found in the debug information of the
 /// executable, which would otherwise be different every time it is built.
 ///
 /// # Panic
 ///
 /// Panics if creating the project fails or if the build fails.
-pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
+pub fn build_init(multi: &indicatif::MultiProgress, architecture: Architecture) -> PathBuf {
     let bar = multi.add(indicatif::ProgressBar::new_spinner());
     bar.set_style(
         indicatif::ProgressStyle::with_template("{spinner:.green} {prefix:>14.bold} {wide_msg}")
@@ -36,7 +28,7 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
         .to_path_buf();
     let init_dir = project_root.join("init");
     let target_dir = project_root.join("target");
-    let rust_target = match config.architecture {
+    let rust_target = match architecture {
         Architecture::X86_64 => "x86_64-unknown-linux-musl",
         Architecture::Aarch64 => "aarch64-unknown-linux-musl",
     };
@@ -69,17 +61,8 @@ pub fn build_init(multi: &indicatif::MultiProgress, config: Config) -> PathBuf {
     fs::write(runner_dir.join("Cargo.toml"), cargo_toml)
         .unwrap_or_else(|err| panic!("failed to write Cargo.toml: {err}"));
     fs::write(
-        runner_dir.join("src").join("secret_key.bin"),
-        config.secret_key,
-    )
-    .unwrap_or_else(|err| panic!("failed to write secret_key.bin: {err}"));
-    fs::write(
         runner_dir.join("src").join("main.rs"),
-        "fn main() {\n    \
-             init::run(init::Config {\n        \
-                 secret_key: *include_bytes!(\"secret_key.bin\"),\n    \
-             })\n\
-         }\n",
+        "fn main() {\n    init::run()\n}\n",
     )
     .unwrap_or_else(|err| panic!("failed to write main.rs: {err}"));
     // Reuse the lock file of `init` so that dependency versions stay pinned.

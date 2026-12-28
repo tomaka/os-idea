@@ -1,5 +1,5 @@
 [package]
-name = "p2p-test"
+name = "p2p-bin"
 version = "0.1.0"
 edition = "2024"
 publish = false

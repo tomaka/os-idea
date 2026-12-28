@@ -592,6 +592,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "p2p-bin"
+version = "0.1.0"
+dependencies = [
+ "interface-bindings",
+ "p2p-lib",
+ "program-mailbox",
+]
+
+[[package]]
 name = "p2p-lib"
 version = "0.1.0"
 dependencies = [
@@ -616,15 +625,6 @@ dependencies = [
  "sha2",
  "siphasher",
  "x25519-dalek",
-]
-
-[[package]]
-name = "p2p-test"
-version = "0.1.0"
-dependencies = [
- "interface-bindings",
- "p2p-lib",
- "program-mailbox",
 ]
 
 [[package]]

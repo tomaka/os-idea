@@ -1,0 +1,32 @@
+; Gives access to the configuration of a peer-to-peer server. The peer-to-peer server uses this
+; interface, and the program that handles it decides of the configuration.
+;
+; The configuration never changes: a given request always has the same response.
+;
+; Every message and every response starts with a tag that identifies its type. Tags are unique
+; across the whole interface.
+
+message =
+    [ private-key-request, private-key-response ] /
+    [ udp-listening-port-request, udp-listening-port-response ]
+
+; Asks for the private key that identifies the server towards the other nodes of the network.
+private-key-request = [
+    tag: 0,
+]
+
+private-key-response = [
+    tag: 1,
+    ; Ed25519 private key. Must not be shared with anyone else than the server.
+    private-key: bytes .size 32,
+]
+
+; Asks for the UDP port that the server must listen on.
+udp-listening-port-request = [
+    tag: 2,
+]
+
+udp-listening-port-response = [
+    tag: 3,
+    port: 1..65535,
+]

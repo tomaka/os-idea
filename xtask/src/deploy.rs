@@ -6,7 +6,7 @@
 //! which means that a deployment that was interrupted can be resumed from any machine.
 //!
 //! Importing an image as a snapshot requires uploading it to a bucket first. As the image contains
-//! the secret key of the node, it is deleted from the bucket as soon as it has been imported.
+//! the private key of the node, it is deleted from the bucket as soon as it has been imported.
 //!
 //! The IP addresses are neither reserved nor released.
 
@@ -245,7 +245,7 @@ pub fn apply(client: &Client, plan: Plan) -> Result<(), String> {
                         )?;
                         Ok(id)
                     });
-                // This is done even if the import has failed, as the image contains a secret key.
+                // This is done even if the import has failed, as the image contains a private key.
                 client.object_storage(ObjectStorageRequest::DeleteObject)?;
                 let snapshot_id = snapshot?;
 
