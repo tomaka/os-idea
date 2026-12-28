@@ -229,7 +229,7 @@ enum Gpu {
     Virtio,
     /// virtio-gpu with Venus, which forwards Vulkan to the GPU of the host. Requires a QEMU
     /// built with virglrenderer with Venus support, and a host with a working Vulkan driver.
-    /// There is a monitor, but it isn't visible.
+    /// The monitor is a window opened by QEMU.
     /// On macOS, the QEMU of Homebrew doesn't support this, and a patched QEMU must be passed
     /// with `--qemu`.
     Venus,
@@ -624,6 +624,9 @@ fn main() {
                     // Venus needs blob resources, and a display with OpenGL support. On macOS,
                     // OpenGL is provided by ANGLE, which only supports OpenGL ES. The console
                     // stays on the serial port.
+                    // On the other platforms, QEMU must be told how to open a window, as the
+                    // default choice has no OpenGL support. A QEMU built without GTK is usually
+                    // built with SDL.
                     // TODO: verify these options against the QEMU version in use
                     command.args([
                         "-device",
@@ -632,9 +635,19 @@ fn main() {
                         "none",
                         "-display",
                         if cfg!(target_os = "macos") {
-                            "egl-headless,gl=es"
+                            "cocoa,gl=es"
+                        } else if process::Command::new(&qemu)
+                            .args(["-display", "help"])
+                            .output()
+                            .is_ok_and(|output| {
+                                String::from_utf8_lossy(&output.stdout)
+                                    .lines()
+                                    .any(|line| line.trim() == "gtk")
+                            })
+                        {
+                            "gtk,gl=on"
                         } else {
-                            "egl-headless"
+                            "sdl,gl=on"
                         },
                         "-serial",
                         "mon:stdio",
