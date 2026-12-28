@@ -13,6 +13,7 @@ mod build_wasm_programs;
 mod cargo;
 mod disk_image;
 mod qcow2;
+mod tofu;
 
 #[derive(clap::Parser)]
 #[command(about = "Build tooling for the project")]
@@ -47,6 +48,12 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Gpu::None)]
         gpu: Gpu,
     },
+    /// Builds the disk image, then runs it on a Scaleway Instance using OpenTofu. If there is
+    /// already one, it is replaced if the image has changed, and the content of its disk is lost.
+    /// See `deploy/scaleway/main.tf` for how to configure it.
+    Deploy,
+    /// Removes everything that `deploy` has created on Scaleway.
+    Destroy,
 }
 
 /// Architecture and firmware that the operating system is built for. See the `--target` option
@@ -199,6 +206,17 @@ fn main() {
                 process::exit(1);
             }
         }
+        Command::Deploy => {
+            // This is done before the build, which can take a long time, in order to detect as
+            // early as possible that OpenTofu isn't installed.
+            tofu::run(&project_root, &["init"]);
+            Target::X86_64UefiQcow2
+        }
+        Command::Destroy => {
+            tofu::run(&project_root, &["init"]);
+            tofu::run(&project_root, &["destroy"]);
+            return;
+        }
     };
 
     if matches!(cli.command, Command::Run { .. }) && target.boot_method() != BootMethod::Uefi {
@@ -259,6 +277,8 @@ fn main() {
 
     match cli.command {
         Command::Build { .. } => {}
+        Command::Deploy => tofu::run(&project_root, &["apply"]),
+        Command::Destroy => unreachable!(),
         Command::Run {
             firmware,
             qemu,

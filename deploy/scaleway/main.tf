@@ -7,29 +7,16 @@
 #     secret_key = "..."
 #     project_id = "..."
 #
-# Then, from the root of the repository:
+# Then, from the root of the repository, `cargo run -- deploy` builds the disk image and applies this
+# configuration, and `cargo run -- destroy` removes everything.
 #
-#     tofu -chdir=deploy/scaleway init
-#     tofu -chdir=deploy/scaleway apply
-#
-# This builds the disk image as well. OpenTofu doesn't show the progress of the build, which takes a
-# long time if the kernel needs to be compiled. In order to see it, build the image beforehand with
-# `cargo run -- build --target x86_64-uefi-qcow2`.
-#
-# After modifying Redshirt, run `apply` again. If the image has changed, this replaces the disk and
+# After modifying Redshirt, run `deploy` again. If the image has changed, this replaces the disk and
 # the Instance, and everything stored on the disk is lost. The IP address stays the same.
-#
-# `tofu -chdir=deploy/scaleway destroy -refresh=false` removes everything. Without
-# `-refresh=false`, it would build the image first.
 
 terraform {
   required_version = ">= 1.6"
 
   required_providers {
-    external = {
-      source  = "hashicorp/external"
-      version = "~> 2.4"
-    }
     scaleway = {
       source  = "scaleway/scaleway"
       version = "~> 2.96"
@@ -75,25 +62,23 @@ provider "scaleway" {
   region = join("-", slice(split("-", var.zone), 0, 2))
 }
 
-# Builds the disk image. As this is a data source, the build happens before OpenTofu determines what
-# has to be replaced. The program must print a JSON object on stdout, and nothing else.
-data "external" "image" {
-  program = ["sh", "-c", <<-EOT
-    cargo run --locked --package xtask -- build --target x86_64-uefi-qcow2 >&2 &&
-    echo '{ "path": "target/image-x86_64-uefi.qcow2" }'
-    EOT
-  ]
-  working_dir = "${path.module}/../.."
-}
-
 locals {
-  image_path = "${path.module}/../../${data.external.image.result.path}"
+  # Written by `cargo run -- build --target x86_64-uefi-qcow2`.
+  image_path = "${path.module}/../../target/image-x86_64-uefi.qcow2"
 }
 
 # Changes whenever the content of the image changes. The resources below that are derived from the
 # image refer to it in `replace_triggered_by`, as the provider doesn't replace them by itself.
 resource "terraform_data" "image" {
-  input = filesha256(local.image_path)
+  # `destroy` also evaluates this, and must work even if the image no longer exists.
+  input = try(filesha256(local.image_path), null)
+
+  lifecycle {
+    precondition {
+      condition     = fileexists(local.image_path)
+      error_message = "The disk image must be built first. Please use `cargo run -- deploy`."
+    }
+  }
 }
 
 # The names of buckets are shared between all the users of Scaleway, and must thus be unique. The
