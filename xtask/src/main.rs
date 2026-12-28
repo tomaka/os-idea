@@ -57,17 +57,52 @@ enum Command {
         #[arg(long)]
         init_secret_key_path: Option<PathBuf>,
     },
-    /// Builds the disk image, then runs it on a Scaleway Instance using OpenTofu. If there is
-    /// already one, it is replaced if the image has changed, and the content of its disk is lost.
-    /// See `deploy/scaleway/main.tf` for how to configure it.
+    /// Runs nodes on Scaleway using OpenTofu. Builds one disk image and creates one Instance per
+    /// node. The nodes that already exist are replaced if their image has changed, in which case the
+    /// content of their disk is lost, and the ones that are no longer in the list are removed. See
+    /// `deploy/scaleway/main.tf` for how to configure it.
     Deploy {
-        /// Path to a file containing the 32 bytes of the secret key of `init`. The Instance is
-        /// replaced if the key is different from the one of the previous deployment.
-        #[arg(long)]
-        init_secret_key_path: PathBuf,
+        /// Name of a node, and path to a file containing the 32 bytes of the secret key of its
+        /// `init`. Must be passed once for each node.
+        #[arg(
+            long = "node",
+            value_name = "NAME=INIT_SECRET_KEY_PATH",
+            required = true
+        )]
+        nodes: Vec<Node>,
     },
     /// Removes everything that `deploy` has created on Scaleway.
     Destroy,
+}
+
+/// See the `--node` option of [`Command::Deploy`].
+#[derive(Debug, Clone)]
+struct Node {
+    /// Only contains lowercase ASCII letters, digits, and dashes. Never empty.
+    name: String,
+    /// Path to the file containing the secret key of `init`.
+    init_secret_key_path: PathBuf,
+}
+
+impl core::str::FromStr for Node {
+    type Err = &'static str;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let Some((name, init_secret_key_path)) = input.split_once('=') else {
+            return Err("expected `<name>=<path>`");
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return Err("the name must only contain lowercase letters, digits, and dashes");
+        }
+        Ok(Node {
+            name: name.to_owned(),
+            init_secret_key_path: PathBuf::from(init_secret_key_path),
+        })
+    }
 }
 
 /// Architecture and firmware that the operating system is built for. See the `--target` option
@@ -228,7 +263,7 @@ fn main() {
         }
         Command::Destroy => {
             tofu::run(&project_root, &["init"]);
-            tofu::run(&project_root, &["destroy"]);
+            tofu::run(&project_root, &["destroy", "-var", "nodes={}"]);
             return;
         }
     };
@@ -242,87 +277,137 @@ fn main() {
         process::exit(1);
     }
 
-    let init_secret_key = match &cli.command {
-        Command::Build {
-            init_secret_key_path: Some(path),
-            ..
-        }
-        | Command::Run {
-            init_secret_key_path: Some(path),
-            ..
-        }
-        | Command::Deploy {
-            init_secret_key_path: path,
-        } => match fs::read(path).map(<[u8; 32]>::try_from) {
-            Ok(Ok(key)) => key,
-            Ok(Err(content)) => {
-                eprintln!(
-                    "The secret key in `{}` must be exactly 32 bytes long, but the file contains \
-                     {} bytes.",
-                    path.display(),
-                    content.len()
-                );
-                process::exit(1);
-            }
-            Err(err) => {
-                eprintln!("Failed to read `{}`: {err}", path.display());
-                process::exit(1);
-            }
-        },
-        Command::Build { .. } | Command::Run { .. } => rand::random::<[u8; 32]>(),
-        Command::Destroy => unreachable!(),
-    };
-
     let raw_image_path = project_root
         .join("target")
         .join(format!("image-{}.img", target.name()));
+    let image_path = match target.image_format() {
+        ImageFormat::Raw => raw_image_path.clone(),
+        ImageFormat::Qcow2 => raw_image_path.with_extension("qcow2"),
+    };
+
+    // For each image to build, path to the secret key of `init`, or `None` to generate a random
+    // one, and path where to write the image.
+    let images = match &cli.command {
+        Command::Build {
+            init_secret_key_path,
+            ..
+        }
+        | Command::Run {
+            init_secret_key_path,
+            ..
+        } => vec![(init_secret_key_path.as_deref(), image_path.clone())],
+        Command::Deploy { nodes } => {
+            let deploy_dir = project_root.join("target").join("deploy");
+            fs::create_dir_all(&deploy_dir)
+                .unwrap_or_else(|err| panic!("failed to create {}: {err}", deploy_dir.display()));
+            nodes
+                .iter()
+                .map(|node| {
+                    (
+                        Some(&*node.init_secret_key_path),
+                        deploy_dir.join(format!("{}.qcow2", node.name)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+        Command::Destroy => unreachable!(),
+    };
+
+    // All the keys are read before building anything, in order to report errors early.
+    let mut images_with_keys = Vec::<([u8; 32], PathBuf)>::with_capacity(images.len());
+    for (init_secret_key_path, image_path) in images {
+        let init_secret_key = match init_secret_key_path {
+            None => rand::random::<[u8; 32]>(),
+            Some(path) => match fs::read(path).map(<[u8; 32]>::try_from) {
+                Ok(Ok(key)) => key,
+                Ok(Err(content)) => {
+                    eprintln!(
+                        "The secret key in `{}` must be exactly 32 bytes long, but the file \
+                         contains {} bytes.",
+                        path.display(),
+                        content.len()
+                    );
+                    process::exit(1);
+                }
+                Err(err) => {
+                    eprintln!("Failed to read `{}`: {err}", path.display());
+                    process::exit(1);
+                }
+            },
+        };
+        if images_with_keys
+            .iter()
+            .any(|(key, path)| *key == init_secret_key || *path == image_path)
+        {
+            eprintln!("Each node must have a different name and a different secret key.");
+            process::exit(1);
+        }
+        images_with_keys.push((init_secret_key, image_path));
+    }
 
     let multi = indicatif::MultiProgress::new();
 
-    let build::BuildOutput {
-        kernel,
-        kernel_modules,
-        device_trees,
-        init,
-        init2,
-        gpu_helper,
-        gpu_libraries,
-        firmware: gpu_firmware,
-        wasm_programs,
-    } = build::build(&multi, &project_root, target, init_secret_key);
+    for (init_secret_key, image_path) in &images_with_keys {
+        let build::BuildOutput {
+            kernel,
+            kernel_modules,
+            device_trees,
+            init,
+            init2,
+            gpu_helper,
+            gpu_libraries,
+            firmware: gpu_firmware,
+            wasm_programs,
+        } = build::build(&multi, &project_root, target, *init_secret_key);
 
-    disk_image::build_disk_image(
-        &multi,
-        target,
-        kernel,
-        kernel_modules,
-        device_trees,
-        init,
-        init2,
-        gpu_helper,
-        gpu_libraries,
-        gpu_firmware,
-        wasm_programs.into_iter(),
-        project_root
-            .join("target")
-            .join("base-image")
-            .join(target.name()),
-        &raw_image_path,
-    )
-    .unwrap();
+        disk_image::build_disk_image(
+            &multi,
+            target,
+            kernel,
+            kernel_modules,
+            device_trees,
+            init,
+            init2,
+            gpu_helper,
+            gpu_libraries,
+            gpu_firmware,
+            wasm_programs.into_iter(),
+            project_root
+                .join("target")
+                .join("base-image")
+                .join(target.name()),
+            &raw_image_path,
+        )
+        .unwrap();
 
-    let image_path = match target.image_format() {
-        ImageFormat::Raw => raw_image_path,
-        ImageFormat::Qcow2 => {
-            let qcow2_image_path = raw_image_path.with_extension("qcow2");
-            qcow2::convert_to_qcow2(&multi, &raw_image_path, &qcow2_image_path).unwrap();
-            qcow2_image_path
+        match target.image_format() {
+            ImageFormat::Raw => {}
+            ImageFormat::Qcow2 => {
+                qcow2::convert_to_qcow2(&multi, &raw_image_path, image_path).unwrap();
+            }
         }
-    };
+    }
 
     match cli.command {
         Command::Build { .. } => {}
-        Command::Deploy { .. } => tofu::run(&project_root, &["apply"]),
+        Command::Deploy { nodes } => {
+            // OpenTofu parses the values of the variables that aren't strings as expressions.
+            let mut nodes_variable = String::from("nodes={");
+            for (node, (_, image_path)) in nodes.iter().zip(&images_with_keys) {
+                let Some(image_path) = image_path.to_str() else {
+                    eprintln!("The path `{}` isn't valid UTF-8.", image_path.display());
+                    process::exit(1);
+                };
+                let image_path = image_path
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace("${", "$${")
+                    .replace("%{", "%%{");
+                nodes_variable.push_str(&format!("\"{}\"=\"{image_path}\",", node.name));
+            }
+            nodes_variable.push('}');
+            tofu::run(&project_root, &["apply", "-var", &nodes_variable]);
+        }
         Command::Destroy => unreachable!(),
         Command::Run {
             firmware,
