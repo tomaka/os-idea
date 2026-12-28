@@ -19,35 +19,48 @@ jobs:
       # the kernel needs to be compiled.
       - uses: actions/checkout@v7
 
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target wasm32-wasip1,x86_64-unknown-linux-musl
-          rustup default stable
-          echo "RUSTC_HASH=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_ENV"
+      - name: Prepare the build
+        id: caches
+        uses: ./.github/actions/restore-build-caches
 
-      # The caches of the kernel and of the GPU helper have no `restore-keys`, as their content is
-      # only valid for the exact inputs that it was built from. The hashed files must be the same
-      # as the `inputs` in `build_kernel.rs` and `build_init_gpu_helper.rs`.
-      - name: Restore the kernel
-        id: kernel
-        uses: actions/cache/restore@v6
+      - name: Build
+        run: cargo run --locked --package xtask -- build --target x86_64-uefi
+
+      # These are saved even if a later part of the build has failed, so that the kernel isn't
+      # compiled again by the next run. `xtask` writes the files checked here last.
+      - name: Save the kernel
+        if: always() && steps.caches.outputs.kernel-cache-hit != 'true' && hashFiles('target/kernel/x86_64-uefi/kernel.efi') != ''
+        uses: actions/cache/save@v6
         with:
           path: |
-            target/kernel/x86-64/kernel.efi
-            target/kernel/x86-64/modules
-          key: kernel-x86-64-${{ hashFiles('xtask/linux-*.tar.gz', 'xtask/kernel-builder-Dockerfile', 'xtask/src/build_kernel.rs') }}
+            target/kernel/x86_64-uefi/kernel.efi
+            target/kernel/x86_64-uefi/modules
+          key: ${{ steps.caches.outputs.kernel-cache-key }}
 
-      - name: Restore the GPU helper
-        id: gpu-helper
-        uses: actions/cache/restore@v6
+      # This is done even if the kernel comes from the cache, so that the latest run always has it.
+      # See `AGENTS.md` for how to use this artifact.
+      - name: Upload the kernel
+        if: always() && hashFiles('target/kernel/x86_64-uefi/kernel.efi') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-x86_64-uefi
+          path: |
+            target/kernel/x86_64-uefi/kernel.efi
+            target/kernel/x86_64-uefi/modules
+          if-no-files-found: error
+
+      - name: Save the GPU helper
+        if: always() && steps.caches.outputs.gpu-helper-cache-hit != 'true' && hashFiles('target/init-gpu-helper/x86_64-uefi/gpu/init-gpu-helper') != ''
+        uses: actions/cache/save@v6
         with:
           path: |
-            target/init-gpu-helper/x86-64/gpu
-            target/init-gpu-helper/x86-64/firmware
-          key: gpu-helper-x86-64-${{ hashFiles('init-gpu-helper/Cargo.toml', 'init-gpu-helper/Cargo.lock', 'init-gpu-helper/protocol.cddl', 'init-gpu-helper/src/main.rs', 'xtask/init-gpu-helper-Dockerfile', 'xtask/src/build_init_gpu_helper.rs') }}
+            target/init-gpu-helper/x86_64-uefi/gpu
+            target/init-gpu-helper/x86_64-uefi/firmware
+          key: ${{ steps.caches.outputs.gpu-helper-cache-key }}
 
-      - name: Cache Cargo dependencies and build artifacts
-        uses: actions/cache@v6
+      - name: Save Cargo dependencies and build artifacts
+        if: steps.caches.outputs.cargo-cache-hit != 'true'
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -56,42 +69,4 @@ jobs:
             target/debug
             target/x86_64-unknown-linux-musl
             wasm-programs/target
-          key: cargo-x86-64-${{ env.RUSTC_HASH }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-x86-64-${{ env.RUSTC_HASH }}-
-
-      # `xtask` compares modification times, and the checkout has just given the current time to
-      # all the source files.
-      - name: Mark the restored kernel as up to date
-        if: steps.kernel.outputs.cache-hit == 'true'
-        run: touch target/kernel/x86-64/kernel.efi
-
-      - name: Mark the restored GPU helper as up to date
-        if: steps.gpu-helper.outputs.cache-hit == 'true'
-        run: touch target/init-gpu-helper/x86-64/gpu/init-gpu-helper
-
-      - name: Download the kernel source code
-        if: steps.kernel.outputs.cache-hit != 'true'
-        run: git lfs pull --include 'xtask/linux-*.tar.gz'
-
-      - name: Build
-        run: cargo run --locked --package xtask -- build --target x86-64
-
-      # These are saved even if a later part of the build has failed, so that the kernel isn't
-      # compiled again by the next run. `xtask` writes the files checked here last.
-      - name: Save the kernel
-        if: always() && steps.kernel.outputs.cache-hit != 'true' && hashFiles('target/kernel/x86-64/kernel.efi') != ''
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            target/kernel/x86-64/kernel.efi
-            target/kernel/x86-64/modules
-          key: ${{ steps.kernel.outputs.cache-primary-key }}
-
-      - name: Save the GPU helper
-        if: always() && steps.gpu-helper.outputs.cache-hit != 'true' && hashFiles('target/init-gpu-helper/x86-64/gpu/init-gpu-helper') != ''
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            target/init-gpu-helper/x86-64/gpu
-            target/init-gpu-helper/x86-64/firmware
-          key: ${{ steps.gpu-helper.outputs.cache-primary-key }}
+          key: ${{ steps.caches.outputs.cargo-cache-key }}

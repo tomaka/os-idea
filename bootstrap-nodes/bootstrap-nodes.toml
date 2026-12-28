@@ -1,0 +1,5 @@
+# List of the bootstrap nodes. See `README.md`.
+
+[[node]]
+ip = "51.15.143.201"
+public_key = "6f07fd56089844577053882dc2d6ca580a5b47e2c53fc742c0ce0db938264c5e"

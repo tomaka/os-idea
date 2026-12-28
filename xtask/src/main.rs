@@ -1,17 +1,24 @@
 extern crate alloc;
 
+use core::time::Duration;
 use std::{
+    fs, io,
     path::{Path, PathBuf},
     process,
 };
 
+mod bootstrap_nodes;
 mod build;
 mod build_init;
 mod build_init_gpu_helper;
 mod build_kernel;
 mod build_wasm_programs;
 mod cargo;
+mod deploy;
 mod disk_image;
+mod init_secret_keys;
+mod qcow2;
+mod scaleway;
 
 #[derive(clap::Parser)]
 #[command(about = "Build tooling for the project")]
@@ -22,16 +29,21 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Builds the disk image at `target/image-<target>.img`.
+    /// Builds the disk image at `target/image-<target>.img`, or at `target/image-<target>.qcow2`
+    /// (without `-qcow2` in `<target>`) for the targets ending with `-qcow2`.
     Build {
-        /// Architecture of the machine that the disk image boots on.
+        /// Architecture and firmware of the machine that the disk image boots on.
         #[arg(long, value_enum)]
         target: Target,
+        /// Path to a file created by `generate-init-secret-key`, which must contain only one key.
+        /// This is the secret key of `init`. If not provided, a random key is generated, and the disk image is different every time it is built.
+        #[arg(long)]
+        init_secret_key_path: Option<PathBuf>,
     },
-    /// Builds the disk image, then boots it with QEMU.
+    /// Builds the disk image, then boots it with QEMU. Only for the targets that boot with UEFI.
     Run {
-        /// Architecture of the machine that the disk image boots on. Defaults to the
-        /// architecture of the machine running this program, if it is supported.
+        /// Architecture and firmware of the machine that the disk image boots on. Defaults to
+        /// UEFI with the architecture of the machine running this program, if it is supported.
         #[arg(long, value_enum)]
         target: Option<Target>,
         /// Path to the UEFI firmware to use. Auto-detected if not provided.
@@ -44,31 +56,161 @@ enum Command {
         /// GPU of the virtual machine.
         #[arg(long, value_enum, default_value_t = Gpu::None)]
         gpu: Gpu,
+        /// Path to a file created by `generate-init-secret-key`, which must contain only one key.
+        /// This is the secret key of `init`. If not provided, a random key is generated.
+        #[arg(long)]
+        init_secret_key_path: Option<PathBuf>,
+    },
+    /// Runs the nodes listed in `bootstrap-nodes.toml` on Scaleway. Builds one disk image and creates
+    /// one Instance per node. The nodes that already exist are replaced one after the other if their
+    /// image has changed, and the ones that are no longer in the list are removed. Shows the changes
+    /// and asks for confirmation first.
+    BootnodesDeployScaleway {
+        /// Path to a TOML file containing the `access_key` and `secret_key` of a Scaleway API key,
+        /// and the `project_id` of the Scaleway project to use.
+        #[arg(long)]
+        scaleway_credentials_path: PathBuf,
+        /// Path to a file created by `generate-init-secret-key`, containing the secret key of the
+        /// `init` of each node, in any order. The keys that don't correspond to any node are
+        /// ignored.
+        #[arg(long)]
+        init_secret_keys_path: PathBuf,
+        /// Type of the Instances. If it is different from the previous deployment, all the nodes are
+        /// replaced.
+        #[arg(long, default_value = "DEV1-S")]
+        scaleway_instance_type: String,
+        /// Writes the list of changes to the given file, and exits without making them. The file is
+        /// empty if there is nothing to change.
+        #[arg(long)]
+        save_changes_path: Option<PathBuf>,
+        /// Path to a file created with `--save-changes-path`. Rather than asking for confirmation,
+        /// makes the changes if they are exactly the ones in this file, and fails otherwise.
+        #[arg(long, conflicts_with = "save_changes_path")]
+        approved_changes_path: Option<PathBuf>,
+    },
+    /// Removes everything that `bootnodes-deploy-scaleway` has created on Scaleway. Asks for
+    /// confirmation first.
+    BootnodesDestroyScaleway {
+        /// See the same option of `bootnodes-deploy-scaleway`.
+        #[arg(long)]
+        scaleway_credentials_path: PathBuf,
+    },
+    /// Generates a secret key for `init`, adds it at the end of a file, and prints the corresponding
+    /// public key.
+    GenerateInitSecretKey {
+        /// Path of the file. Created if it doesn't exist. Contains one key per line, as 64 lowercase
+        /// hexadecimal digits. Lines starting with `#` are ignored.
+        path: PathBuf,
     },
 }
 
-/// Architecture that the operating system is built for. See the `--target` option of
-/// [`Command::Build`] and [`Command::Run`].
+/// Architecture and firmware that the operating system is built for. See the `--target` option
+/// of [`Command::Build`] and [`Command::Run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Target {
     /// x86-64 machines booting with UEFI.
-    #[value(name = "x86-64")]
-    X86_64,
+    #[value(name = "x86_64-uefi")]
+    X86_64Uefi,
+    /// Same as `x86_64-uefi`, but the disk image is in the qcow2 format.
+    #[value(name = "x86_64-uefi-qcow2")]
+    X86_64UefiQcow2,
     /// AArch64 machines booting with UEFI.
-    #[value(name = "aarch64")]
-    Aarch64,
+    #[value(name = "aarch64-uefi")]
+    Aarch64Uefi,
+    /// Same as `aarch64-uefi`, but the disk image is in the qcow2 format.
+    #[value(name = "aarch64-uefi-qcow2")]
+    Aarch64UefiQcow2,
+    /// Raspberry Pi 5 Model B, booting from an SD card or a USB drive.
+    #[value(name = "raspberrypi5")]
+    RaspberryPi5,
 }
 
 impl Target {
-    /// Returns the name of the target as passed to `--target`, which is also used to name the
-    /// directories and files that contain the build outputs of this target.
+    /// Returns the name used for the directories and files that contain the build outputs of this
+    /// target. The targets that only differ in the format of the disk image have the same name, so
+    /// that they share everything that is built except for the disk image.
     #[inline]
     pub fn name(self) -> &'static str {
         match self {
-            Target::X86_64 => "x86-64",
-            Target::Aarch64 => "aarch64",
+            Target::X86_64Uefi | Target::X86_64UefiQcow2 => "x86_64-uefi",
+            Target::Aarch64Uefi | Target::Aarch64UefiQcow2 => "aarch64-uefi",
+            Target::RaspberryPi5 => "raspberrypi5",
         }
     }
+
+    /// Returns the architecture of the processor of the machines.
+    #[inline]
+    pub fn architecture(self) -> Architecture {
+        match self {
+            Target::X86_64Uefi | Target::X86_64UefiQcow2 => Architecture::X86_64,
+            Target::Aarch64Uefi | Target::Aarch64UefiQcow2 | Target::RaspberryPi5 => {
+                Architecture::Aarch64
+            }
+        }
+    }
+
+    /// Returns how the machines load the kernel.
+    #[inline]
+    pub fn boot_method(self) -> BootMethod {
+        match self {
+            Target::X86_64Uefi
+            | Target::X86_64UefiQcow2
+            | Target::Aarch64Uefi
+            | Target::Aarch64UefiQcow2 => BootMethod::Uefi,
+            Target::RaspberryPi5 => BootMethod::RaspberryPi,
+        }
+    }
+
+    /// Returns the format of the disk image.
+    #[inline]
+    pub fn image_format(self) -> ImageFormat {
+        match self {
+            Target::X86_64Uefi | Target::Aarch64Uefi | Target::RaspberryPi5 => ImageFormat::Raw,
+            Target::X86_64UefiQcow2 | Target::Aarch64UefiQcow2 => ImageFormat::Qcow2,
+        }
+    }
+
+    /// Returns the file names of the device trees that describe the hardware of the machines, as
+    /// named by the Linux kernel. The firmware of the machine chooses between them. Empty if it is
+    /// the firmware that provides the description of the hardware.
+    pub fn device_trees_unordered(self) -> &'static [&'static str] {
+        match self {
+            Target::X86_64Uefi
+            | Target::X86_64UefiQcow2
+            | Target::Aarch64Uefi
+            | Target::Aarch64UefiQcow2 => &[],
+            // The second one is for the boards that have the D0 revision of the processor.
+            Target::RaspberryPi5 => &["bcm2712-rpi-5-b.dtb", "bcm2712-d-rpi-5-b.dtb"],
+        }
+    }
+}
+
+/// Architecture of a processor. See [`Target::architecture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Architecture {
+    /// 64-bit x86.
+    X86_64,
+    /// 64-bit ARM.
+    Aarch64,
+}
+
+/// How a machine loads the kernel. See [`Target::boot_method`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootMethod {
+    /// The kernel is an EFI executable loaded by a UEFI firmware.
+    Uefi,
+    /// The kernel is loaded by the firmware of the Raspberry Pis, which is configured by the
+    /// `config.txt` file.
+    RaspberryPi,
+}
+
+/// Format of a disk image. See [`Target::image_format`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// Exact content of the disk.
+    Raw,
+    /// Format of the virtual disks of QEMU, which many cloud providers can import.
+    Qcow2,
 }
 
 /// See the `--gpu` option of [`Command::Run`].
@@ -93,16 +235,16 @@ fn main() {
         .to_path_buf();
 
     let target = match cli.command {
-        Command::Build { target }
+        Command::Build { target, .. }
         | Command::Run {
             target: Some(target),
             ..
         } => target,
         Command::Run { target: None, .. } => {
             if cfg!(target_arch = "x86_64") {
-                Target::X86_64
+                Target::X86_64Uefi
             } else if cfg!(target_arch = "aarch64") {
-                Target::Aarch64
+                Target::Aarch64Uefi
             } else {
                 eprintln!(
                     "The architecture of this machine ({}) isn't supported as a target. Please \
@@ -112,60 +254,243 @@ fn main() {
                 process::exit(1);
             }
         }
+        Command::BootnodesDeployScaleway { .. } => Target::X86_64UefiQcow2,
+        Command::BootnodesDestroyScaleway {
+            ref scaleway_credentials_path,
+        } => {
+            let client = open_scaleway(scaleway_credentials_path);
+            // The type of the Instances is irrelevant, as none is created.
+            run_deployment(&client, "", &[], Confirmation::Ask);
+            if let Err(err) = client.object_storage(scaleway::ObjectStorageRequest::DeleteBucket) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
+            return;
+        }
+        Command::GenerateInitSecretKey { ref path } => {
+            let secret_key = rand::random::<[u8; 32]>();
+            let public_key =
+                x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret_key));
+            let public_key = init_secret_keys::format_key(public_key.as_bytes());
+
+            let mut options = fs::OpenOptions::new();
+            options.read(true).append(true).create(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let result = options.open(path).and_then(|mut file| {
+                // The last line of the existing content might not be terminated.
+                let separator = match io::read_to_string(&file)? {
+                    content if content.is_empty() || content.ends_with('\n') => "",
+                    _ => "\n",
+                };
+                let lines = format!(
+                    "{separator}# Public key: {public_key}\n{}\n",
+                    init_secret_keys::format_key(&secret_key)
+                );
+                io::Write::write_all(&mut file, lines.as_bytes())
+            });
+            if let Err(err) = result {
+                eprintln!("Failed to write `{}`: {err}", path.display());
+                process::exit(1);
+            }
+            println!("{public_key}");
+            return;
+        }
     };
 
-    let image_path = project_root
+    if matches!(cli.command, Command::Run { .. }) && target.boot_method() != BootMethod::Uefi {
+        eprintln!(
+            "QEMU can't run the disk image of `{name}`. Please use `build --target {name}` instead, \
+             then write `target/image-{name}.img` to an SD card.",
+            name = target.name()
+        );
+        process::exit(1);
+    }
+
+    let raw_image_path = project_root
         .join("target")
         .join(format!("image-{}.img", target.name()));
+    let image_path = match target.image_format() {
+        ImageFormat::Raw => raw_image_path.clone(),
+        ImageFormat::Qcow2 => raw_image_path.with_extension("qcow2"),
+    };
+
+    // Everything that comes from the user is checked before building anything, in order to report
+    // errors early.
+    let scaleway = match &cli.command {
+        Command::BootnodesDeployScaleway {
+            scaleway_credentials_path,
+            scaleway_instance_type,
+            ..
+        } => {
+            let nodes_path = project_root
+                .join("bootstrap-nodes")
+                .join("bootstrap-nodes.toml");
+            let nodes = fs::read_to_string(&nodes_path)
+                .map_err(|err| err.to_string())
+                .and_then(|source| bootstrap_nodes::parse_by_document_order(&source))
+                .unwrap_or_else(|err| {
+                    eprintln!("Invalid `{}`: {err}", nodes_path.display());
+                    process::exit(1);
+                });
+            if nodes.is_empty() {
+                eprintln!(
+                    "There is no node in `bootstrap-nodes.toml`. Please use \
+                     `bootnodes-destroy-scaleway` in order to remove all the nodes."
+                );
+                process::exit(1);
+            }
+            let client = open_scaleway(scaleway_credentials_path);
+            if let Err(err) = client.check_instance_type(scaleway_instance_type) {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
+            Some((nodes, client))
+        }
+        _ => None,
+    };
+
+    // For each image to build, the secret key of `init` and the path where to write the image.
+    let images = match &cli.command {
+        Command::Build {
+            init_secret_key_path,
+            ..
+        }
+        | Command::Run {
+            init_secret_key_path,
+            ..
+        } => {
+            let init_secret_key = match init_secret_key_path {
+                Some(path) => {
+                    let [key] = *read_init_secret_keys(path) else {
+                        eprintln!("`{}` must contain exactly one key.", path.display());
+                        process::exit(1);
+                    };
+                    key
+                }
+                None => rand::random::<[u8; 32]>(),
+            };
+            vec![(init_secret_key, image_path.clone())]
+        }
+        Command::BootnodesDeployScaleway {
+            init_secret_keys_path,
+            ..
+        } => {
+            let Some((bootstrap_nodes, _)) = &scaleway else {
+                unreachable!()
+            };
+            let secret_keys = read_init_secret_keys(init_secret_keys_path);
+            let deploy_dir = project_root.join("target").join("deploy");
+            fs::create_dir_all(&deploy_dir)
+                .unwrap_or_else(|err| panic!("failed to create {}: {err}", deploy_dir.display()));
+            bootstrap_nodes
+                .iter()
+                .map(|node| {
+                    let Some(secret_key) = secret_keys.iter().find(|secret_key| {
+                        let secret_key = x25519_dalek::StaticSecret::from(**secret_key);
+                        x25519_dalek::PublicKey::from(&secret_key).to_bytes() == node.public_key
+                    }) else {
+                        eprintln!(
+                            "None of the secret keys corresponds to the public key of the node {}.",
+                            node.ip
+                        );
+                        process::exit(1);
+                    };
+                    (*secret_key, deploy_dir.join(format!("{}.qcow2", node.ip)))
+                })
+                .collect::<Vec<_>>()
+        }
+        Command::BootnodesDestroyScaleway { .. } | Command::GenerateInitSecretKey { .. } => {
+            unreachable!()
+        }
+    };
 
     let multi = indicatif::MultiProgress::new();
 
-    let build::BuildOutput {
-        kernel,
-        kernel_modules,
-        init,
-        init2,
-        gpu_helper,
-        gpu_libraries,
-        firmware: gpu_firmware,
-        wasm_programs,
-    } = build::build(&multi, &project_root, target);
+    for (init_secret_key, image_path) in &images {
+        let build::BuildOutput {
+            kernel,
+            kernel_modules,
+            device_trees,
+            init,
+            init2,
+            gpu_helper,
+            gpu_libraries,
+            firmware: gpu_firmware,
+            wasm_programs,
+        } = build::build(&multi, &project_root, target, *init_secret_key);
 
-    disk_image::build_disk_image(
-        &multi,
-        target,
-        kernel,
-        kernel_modules,
-        init,
-        init2,
-        gpu_helper,
-        gpu_libraries,
-        gpu_firmware,
-        wasm_programs.into_iter(),
-        project_root
-            .join("target")
-            .join("base-image")
-            .join(target.name()),
-        &image_path,
-    )
-    .unwrap();
+        disk_image::build_disk_image(
+            &multi,
+            target,
+            kernel,
+            kernel_modules,
+            device_trees,
+            init,
+            init2,
+            gpu_helper,
+            gpu_libraries,
+            gpu_firmware,
+            wasm_programs.into_iter(),
+            project_root
+                .join("target")
+                .join("base-image")
+                .join(target.name()),
+            &raw_image_path,
+        )
+        .unwrap();
+
+        match target.image_format() {
+            ImageFormat::Raw => {}
+            ImageFormat::Qcow2 => {
+                qcow2::convert_to_qcow2(&multi, &raw_image_path, image_path).unwrap();
+            }
+        }
+    }
 
     match cli.command {
         Command::Build { .. } => {}
+        Command::BootnodesDeployScaleway {
+            scaleway_instance_type,
+            save_changes_path,
+            approved_changes_path,
+            ..
+        } => {
+            let Some((bootstrap_nodes, client)) = scaleway else {
+                unreachable!()
+            };
+            let nodes = bootstrap_nodes
+                .iter()
+                .zip(images)
+                .map(|(node, (_, image_path))| deploy::Node {
+                    ip: node.ip,
+                    image_path,
+                })
+                .collect::<Vec<_>>();
+            let confirmation = match (save_changes_path, approved_changes_path) {
+                (Some(path), _) => Confirmation::Save(path),
+                (None, Some(path)) => Confirmation::Approved(path),
+                (None, None) => Confirmation::Ask,
+            };
+            run_deployment(&client, &scaleway_instance_type, &nodes, confirmation);
+        }
+        Command::BootnodesDestroyScaleway { .. } | Command::GenerateInitSecretKey { .. } => {
+            unreachable!()
+        }
         Command::Run {
             firmware,
             qemu,
             gpu,
             ..
         } => {
-            let qemu = qemu.unwrap_or_else(|| match target {
-                Target::X86_64 => PathBuf::from("qemu-system-x86_64"),
-                Target::Aarch64 => PathBuf::from("qemu-system-aarch64"),
+            let qemu = qemu.unwrap_or_else(|| match target.architecture() {
+                Architecture::X86_64 => PathBuf::from("qemu-system-x86_64"),
+                Architecture::Aarch64 => PathBuf::from("qemu-system-aarch64"),
             });
             let firmware = match firmware {
                 Some(firmware) => firmware,
                 None => {
-                    let Some(firmware) = find_firmware(&qemu, target) else {
+                    let Some(firmware) = find_firmware(&qemu, target.architecture()) else {
                         eprintln!(
                             "Could not find a UEFI firmware for QEMU. Please pass one with `--firmware`."
                         );
@@ -185,7 +510,14 @@ fn main() {
                     firmware.display()
                 ))
                 .arg("-drive")
-                .arg(format!("format=raw,file={}", image_path.display()))
+                .arg(format!(
+                    "format={},file={}",
+                    match target.image_format() {
+                        ImageFormat::Raw => "raw",
+                        ImageFormat::Qcow2 => "qcow2",
+                    },
+                    image_path.display()
+                ))
                 // Network card connected to a virtual network that is emulated by QEMU, which
                 // contains a DHCP server and gives access to the network of the host through
                 // address translation.
@@ -194,9 +526,9 @@ fn main() {
             // `virt` is a machine that doesn't correspond to any real hardware, which is the
             // usual choice for AArch64 virtual machines. Its default CPU is 32-bit only, so a
             // CPU must be chosen explicitly.
-            let machine = match target {
-                Target::X86_64 => "q35",
-                Target::Aarch64 => {
+            let machine = match target.architecture() {
+                Architecture::X86_64 => "q35",
+                Architecture::Aarch64 => {
                     command.args(["-cpu", "max"]);
                     "virt"
                 }
@@ -276,11 +608,127 @@ fn main() {
     }
 }
 
-/// Tries to find a UEFI firmware file for the given target usable by QEMU.
+/// Reads the credentials of Scaleway, and checks that Scaleway accepts them. If something is
+/// invalid, prints an error and exits the current process.
+fn open_scaleway(credentials_path: &Path) -> scaleway::Client {
+    let credentials = fs::read_to_string(credentials_path)
+        .map_err(|err| err.to_string())
+        .and_then(|source| scaleway::parse_credentials(&source))
+        .unwrap_or_else(|err| {
+            eprintln!("Invalid `{}`: {err}", credentials_path.display());
+            process::exit(1);
+        });
+
+    scaleway::Client::new(scaleway::Config {
+        credentials,
+        api_url: String::from("https://api.scaleway.com"),
+        object_storage_url: String::from("https://s3.fr-par.scw.cloud"),
+        region: String::from("fr-par"),
+        zone: String::from("fr-par-1"),
+        poll_interval: Duration::from_secs(3),
+    })
+    .and_then(|client| {
+        client.list_with_tag_unordered(scaleway::Product::Instance, "servers", "")?;
+        Ok(client)
+    })
+    .unwrap_or_else(|err| {
+        eprintln!("Failed to access Scaleway: {err}");
+        process::exit(1);
+    })
+}
+
+/// How to decide whether to make the changes found by [`run_deployment`].
+enum Confirmation {
+    /// Ask the user.
+    Ask,
+    /// Write the changes to the given file, and don't make them.
+    Save(PathBuf),
+    /// Make the changes if they are the ones in the given file.
+    Approved(PathBuf),
+}
+
+/// Makes Scaleway run exactly the given nodes, if this is confirmed. If the changes aren't confirmed
+/// or if an error happens, prints a message and exits the current process.
+fn run_deployment(
+    client: &scaleway::Client,
+    instance_type: &str,
+    nodes: &[deploy::Node],
+    confirmation: Confirmation,
+) {
+    let plan = match deploy::plan(client, instance_type, nodes) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            process::exit(1);
+        }
+    };
+    let changes = plan.to_string();
+    if plan.is_empty() {
+        println!("Everything is already up to date.");
+    } else {
+        println!("The following changes are necessary:\n{changes}");
+    }
+
+    match confirmation {
+        Confirmation::Save(path) => {
+            if let Err(err) = fs::write(&path, changes) {
+                eprintln!("Failed to write `{}`: {err}", path.display());
+                process::exit(1);
+            }
+            return;
+        }
+        Confirmation::Approved(path) => match fs::read_to_string(&path) {
+            Ok(approved) if approved == changes => {}
+            Ok(approved) => {
+                eprintln!(
+                    "These aren't the changes that have been approved. Nothing has been changed. \
+                     The approved changes are:\n{approved}"
+                );
+                process::exit(1);
+            }
+            Err(err) => {
+                eprintln!("Failed to read `{}`: {err}", path.display());
+                process::exit(1);
+            }
+        },
+        Confirmation::Ask if plan.is_empty() => {}
+        Confirmation::Ask => {
+            println!("Type `yes` to continue:");
+            let mut answer = String::new();
+            if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+                eprintln!("Nothing has been changed.");
+                process::exit(1);
+            }
+        }
+    }
+    if plan.is_empty() {
+        return;
+    }
+
+    if let Err(err) = deploy::apply(client, plan) {
+        eprintln!("Error: {err}\nRunning the same command again resumes the deployment.");
+        process::exit(1);
+    }
+    println!("Done.");
+}
+
+/// Reads a file containing secret keys of `init`. If it can't be read or if its content is invalid,
+/// prints an error and exits the current process.
+fn read_init_secret_keys(path: &Path) -> Vec<[u8; 32]> {
+    fs::read_to_string(path)
+        .map_err(|err| err.to_string())
+        .and_then(|source| init_secret_keys::parse_by_document_order(&source))
+        .unwrap_or_else(|err| {
+            eprintln!("Invalid `{}`: {err}", path.display());
+            process::exit(1);
+        })
+}
+
+/// Tries to find a UEFI firmware file for the given architecture usable by QEMU.
 ///
 /// Looks first in the `share/qemu` directory next to the QEMU binary (which is where Homebrew
 /// installs it), then in common Linux distribution locations.
-fn find_firmware(qemu: &Path, target: Target) -> Option<PathBuf> {
+fn find_firmware(qemu: &Path, architecture: Architecture) -> Option<PathBuf> {
     let qemu_path = if qemu.components().count() > 1 {
         Some(qemu.to_path_buf())
     } else {
@@ -296,22 +744,22 @@ fn find_firmware(qemu: &Path, target: Target) -> Option<PathBuf> {
         .and_then(|path| path.canonicalize().ok())
         .and_then(|path| path.ancestors().nth(2).map(Path::to_path_buf))
     {
-        candidates.push(prefix.join("share").join("qemu").join(match target {
-            Target::X86_64 => "edk2-x86_64-code.fd",
-            Target::Aarch64 => "edk2-aarch64-code.fd",
+        candidates.push(prefix.join("share").join("qemu").join(match architecture {
+            Architecture::X86_64 => "edk2-x86_64-code.fd",
+            Architecture::Aarch64 => "edk2-aarch64-code.fd",
         }));
     }
     // On AArch64, the files used with `-drive if=pflash` must be exactly 64 MiB, which is the
     // case of all the files below but not of for example `/usr/share/qemu-efi-aarch64/QEMU_EFI.fd`.
-    let system_candidates: &[&str] = match target {
-        Target::X86_64 => &[
+    let system_candidates: &[&str] = match architecture {
+        Architecture::X86_64 => &[
             "/usr/share/qemu/edk2-x86_64-code.fd",
             "/usr/share/OVMF/OVMF_CODE.fd",
             "/usr/share/OVMF/OVMF_CODE_4M.fd",
             "/usr/share/edk2/x64/OVMF_CODE.fd",
             "/usr/share/edk2/ovmf/OVMF_CODE.fd",
         ],
-        Target::Aarch64 => &[
+        Architecture::Aarch64 => &[
             "/usr/share/qemu/edk2-aarch64-code.fd",
             "/usr/share/AAVMF/AAVMF_CODE.fd",
             "/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw",

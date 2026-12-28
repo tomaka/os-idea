@@ -1,4 +1,4 @@
-use crate::Target;
+use crate::{Architecture, BootMethod, Target};
 use core::{fmt, iter};
 use std::{
     fs, io,
@@ -11,13 +11,17 @@ use std::{
 /// This is done in two steps:
 ///
 /// - First, the base image is created. It contains everything that doesn't originate from the
-///   source code of this repository: the kernel at `EFI/BOOT/BOOTX64.EFI` or
-///   `EFI/BOOT/BOOTAA64.EFI` depending on the target, the kernel modules of the GPU drivers in
-///   `modules`, the content of `gpu_libraries_dir` in `gpu/lib`, and the content of
-///   `gpu_firmware_dir` in `firmware`.
+///   source code of this repository: the kernel, the device trees at the root, the kernel modules
+///   of the GPU drivers in `modules`, the content of `gpu_libraries_dir` in `gpu/lib`, and the
+///   content of `gpu_firmware_dir` in `firmware`.
 /// - Then, the base image is copied to `disk_image_path`, and the programs compiled from this
 ///   repository are added to the copy: the `initramfs.cpio.gz` containing `init`,
 ///   `init2.wasm`, `gpu/init-gpu-helper`, and the Wasm programs at the root.
+///
+/// With UEFI, the kernel is at `EFI/BOOT/BOOTX64.EFI` or `EFI/BOOT/BOOTAA64.EFI` depending on the
+/// architecture. On the Raspberry Pis, it is at `kernel8.img`, the image also contains the
+/// `config.txt` that configures the firmware, and `gpu_firmware_dir` is ignored as the kernel doesn't
+/// contain the corresponding drivers.
 ///
 /// The base image is kept in `base_image_dir`, and the first step is skipped if none of the files
 /// that the base image contains has changed since it was created. Files are considered as
@@ -37,6 +41,7 @@ pub fn build_disk_image(
     target: Target,
     kernel_file_path: impl AsRef<Path>,
     kernel_modules_dir: impl AsRef<Path>,
+    device_trees: Vec<PathBuf>,
     init_program_path: impl AsRef<Path>,
     init2_program: Vec<u8>,
     gpu_helper_path: impl AsRef<Path>,
@@ -62,13 +67,24 @@ pub fn build_disk_image(
         String::from("firmware"),
     ];
     let mut files = vec![(
-        // Path where UEFI firmwares look for a bootloader on removable media.
-        String::from(match target {
-            Target::X86_64 => "EFI/BOOT/BOOTX64.EFI",
-            Target::Aarch64 => "EFI/BOOT/BOOTAA64.EFI",
+        String::from(match (target.boot_method(), target.architecture()) {
+            // Path where UEFI firmwares look for a bootloader on removable media.
+            (BootMethod::Uefi, Architecture::X86_64) => "EFI/BOOT/BOOTX64.EFI",
+            (BootMethod::Uefi, Architecture::Aarch64) => "EFI/BOOT/BOOTAA64.EFI",
+            // Name of 64-bit kernels that all the models look for.
+            (BootMethod::RaspberryPi, _) => "kernel8.img",
         }),
         FileContent::HostFile(kernel_file_path.as_ref().to_path_buf()),
     )];
+    for host_path in device_trees {
+        let Some(name) = host_path.file_name().and_then(|name| name.to_str()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid device tree path: {}", host_path.display()),
+            ));
+        };
+        files.push((String::from(name), FileContent::HostFile(host_path)));
+    }
 
     let kernel_modules_dir = kernel_modules_dir.as_ref();
     let modules_dep = fs::read_to_string(kernel_modules_dir.join("modules.dep"))?;
@@ -100,16 +116,16 @@ pub fn build_disk_image(
 
     // List the directories recursively. Each entry of the stack is a directory on the host and
     // the corresponding directory on the partition.
-    let mut stack = vec![
-        (
-            gpu_libraries_dir.as_ref().to_path_buf(),
-            String::from("gpu/lib"),
-        ),
-        (
+    let mut stack = vec![(
+        gpu_libraries_dir.as_ref().to_path_buf(),
+        String::from("gpu/lib"),
+    )];
+    if target.boot_method() == BootMethod::Uefi {
+        stack.push((
             gpu_firmware_dir.as_ref().to_path_buf(),
             String::from("firmware"),
-        ),
-    ];
+        ));
+    }
     while let Some((host_dir, partition_dir)) = stack.pop() {
         for entry in fs::read_dir(&host_dir)? {
             let entry = entry?;
@@ -157,6 +173,19 @@ pub fn build_disk_image(
             FileContent::HostFile(gpu_helper_path.as_ref().to_path_buf()),
         ),
     ];
+    if target.boot_method() == BootMethod::RaspberryPi {
+        // `arm_64bit` is necessary for the models that start in 32-bit mode by default.
+        // `followkernel` loads the initramfs right after the kernel in memory. `upstream_kernel`
+        // makes the firmware look for the device trees under the names that the Linux kernel gives
+        // them, rather than the names used by the Raspberry Pi fork of the kernel.
+        programs.push((
+            String::from("config.txt"),
+            FileContent::Memory(
+                b"arm_64bit=1\ninitramfs initramfs.cpio.gz followkernel\nupstream_kernel=1\n"
+                    .to_vec(),
+            ),
+        ));
+    }
     for (hash, program_path) in wasm_programs {
         let mut file_name = String::with_capacity(hash.len() * 2 + 5);
         for byte in hash {
@@ -262,9 +291,14 @@ pub fn build_disk_image(
             .overwrite_lba0(&mut file)
             .unwrap(); // TODO: don't panic; convert error
 
+        // The GUIDs of the disk and of the partition are arbitrary, but always the same, as the disk
+        // image would otherwise be different every time it is built.
         let mut disk = gpt::GptConfig::new()
             .writable(true)
-            .create_from_device(file, None)
+            .create_from_device(
+                file,
+                Some(uuid::uuid!("1b95c325-1316-4da9-87e7-ee3c4bdca0c3")),
+            )
             .unwrap(); // TODO: don't panic; convert error
 
         let (start_sector, sectors_length) = disk
@@ -276,14 +310,21 @@ pub fn build_disk_image(
         // TODO: not sure whether necessary
         let sectors_length = ((sectors_length * 512) / 4096) * 4096 / 512;
 
-        disk.add_partition(
-            "boot",
-            sectors_length * 512,
-            gpt::partition_types::EFI,
-            0,
-            None,
-        )
-        .unwrap(); // TODO: don't panic; convert error
+        let partition_id = disk
+            .add_partition(
+                "boot",
+                sectors_length * 512,
+                gpt::partition_types::EFI,
+                0,
+                None,
+            )
+            .unwrap(); // TODO: don't panic; convert error
+        let mut partitions = disk.take_partitions();
+        partitions
+            .get_mut(&partition_id)
+            .unwrap_or_else(|| unreachable!())
+            .part_guid = uuid::uuid!("dbe182bb-c470-418f-b0cf-a7906109c73e");
+        disk.update_partitions(partitions).unwrap(); // TODO: don't panic; convert error
         let mut file = disk.write().unwrap(); // TODO: don't panic; convert error
 
         bar.set_message("formatting");
@@ -336,6 +377,34 @@ pub fn build_disk_image(
     Ok(())
 }
 
+/// Gives the same creation, modification, and access times to all the files and directories, as the
+/// disk image would otherwise be different every time it is built.
+#[derive(Debug)]
+struct FixedTimeProvider;
+
+impl fatfs::TimeProvider for FixedTimeProvider {
+    fn get_current_date(&self) -> fatfs::Date {
+        // Earliest date supported by FAT32.
+        fatfs::Date {
+            year: 1980,
+            month: 1,
+            day: 1,
+        }
+    }
+
+    fn get_current_date_time(&self) -> fatfs::DateTime {
+        fatfs::DateTime {
+            date: self.get_current_date(),
+            time: fatfs::Time {
+                hour: 0,
+                min: 0,
+                sec: 0,
+                millis: 0,
+            },
+        }
+    }
+}
+
 /// Content of a file to write with [`write_to_partition`].
 enum FileContent {
     /// The content is the one of the file at the given path on the host.
@@ -373,7 +442,7 @@ fn write_to_partition(
 
     let fs = fatfs::FileSystem::new(
         fscommon::StreamSlice::new(image, start, end)?,
-        fatfs::FsOptions::new(),
+        fatfs::FsOptions::new().time_provider(&FixedTimeProvider),
     )?;
 
     {
