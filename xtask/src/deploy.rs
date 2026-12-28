@@ -102,18 +102,31 @@ pub fn plan(client: &Client, instance_type: &str, nodes: &[Node]) -> Result<Plan
 
     for node in nodes {
         let ip = node.ip;
+        // An address that was reserved through IPAM is absent from the API of the Instances, at least
+        // until it is attached to one. Its identifier is the same in both.
         let ip_response = client.get(Product::Instance, &format!("ips/{ip}"))?;
-        let Some(ip_object) = ip_response
-            .as_ref()
-            .map(|response| &response["ip"])
-            .filter(|ip_object| ip_object["project"] == client.project_id())
-        else {
-            return Err(format!(
-                "the IP address {ip} isn't reserved in this zone of the project"
-            ));
+        let (ip_object, attached_to) = match ip_response.map(|mut response| response["ip"].take()) {
+            Some(mut ip_object) if ip_object["project"] == client.project_id() => {
+                let attached_to = ip_object["server"].take();
+                (ip_object, attached_to)
+            }
+            _ => {
+                let Some(mut ip_object) = client.find_ipam_ip(ip)? else {
+                    return Err(format!(
+                        "the IP address {ip} isn't reserved in this zone of the project"
+                    ));
+                };
+                let attached_to = ip_object["resource"].take();
+                (ip_object, attached_to)
+            }
         };
-        let attached_to = &ip_object["server"];
-        if !attached_to.is_null() && !servers.iter().any(|s| s["id"] == attached_to["id"]) {
+        // The Instances are the reference, as the format of `attached_to` depends on the API.
+        let attached_server = servers.iter().find(|server| {
+            server["public_ips"]
+                .as_array()
+                .is_some_and(|ips| ips.iter().any(|i| i["address"] == ip.to_string()))
+        });
+        if !attached_to.is_null() && attached_server.is_none() {
             return Err(format!(
                 "the IP address {ip} is attached to {}, which isn't a bootstrap node",
                 attached_to["name"]
@@ -135,7 +148,7 @@ pub fn plan(client: &Client, instance_type: &str, nodes: &[Node]) -> Result<Plan
             [server]
                 if has_tag(server, &image_tag)
                     && server["commercial_type"] == instance_type
-                    && attached_to["id"] == server["id"] =>
+                    && attached_server.is_some_and(|s| s["id"] == server["id"]) =>
             {
                 if !matches!(server["state"].as_str(), Some("running" | "starting")) {
                     changes.push(Change::Start {
@@ -146,7 +159,7 @@ pub fn plan(client: &Client, instance_type: &str, nodes: &[Node]) -> Result<Plan
             }
             _ => changes.push(Change::Create {
                 ip,
-                ip_id: string_field(ip_object, "id")?,
+                ip_id: string_field(&ip_object, "id")?,
                 image_path: node.image_path.clone(),
                 image_tag,
                 instance_type: String::from(instance_type),
