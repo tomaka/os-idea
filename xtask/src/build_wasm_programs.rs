@@ -44,27 +44,34 @@ pub fn build_wasm_programs_unordered(
         .unwrap_or_else(|err| panic!("failed to create {}: {err}", output_dir.display()));
 
     // TODO: list the members of the workspace instead of hardcoding them?
-    let programs = ["http3-test", "p2p-bin", "test", "udp-test", "vulkan-test"]
-        .into_iter()
-        .map(|program_name| {
-            let wasi_path = workspace_dir
-                .join("target")
-                .join("wasm32-wasip1")
-                .join("release")
-                .join(format!("{program_name}.wasm"));
-            let wasi_wasm = fs::read(&wasi_path)
-                .unwrap_or_else(|err| panic!("failed to read {}: {err}", wasi_path.display()));
-            bar.set_message(format!("converting {program_name} from WASI"));
-            let wasm =
-                wasi_to_redshirt::rewrite(&wasi_wasm, &[program_name], &[]).unwrap_or_else(|err| {
-                    panic!("failed to convert {} from WASI: {err}", wasi_path.display())
-                });
-            let path = output_dir.join(format!("{program_name}.wasm"));
-            fs::write(&path, &wasm)
-                .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
-            (*blake3::hash(&wasm).as_bytes(), path)
-        })
-        .collect::<Vec<_>>();
+    let programs = [
+        "doom",
+        "http3-test",
+        "p2p-bin",
+        "test",
+        "udp-test",
+        "vulkan-test",
+    ]
+    .into_iter()
+    .map(|program_name| {
+        let wasi_path = workspace_dir
+            .join("target")
+            .join("wasm32-wasip1")
+            .join("release")
+            .join(format!("{program_name}.wasm"));
+        let wasi_wasm = fs::read(&wasi_path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", wasi_path.display()));
+        bar.set_message(format!("converting {program_name} from WASI"));
+        let wasm =
+            wasi_to_redshirt::rewrite(&wasi_wasm, &[program_name], &[]).unwrap_or_else(|err| {
+                panic!("failed to convert {} from WASI: {err}", wasi_path.display())
+            });
+        let path = output_dir.join(format!("{program_name}.wasm"));
+        fs::write(&path, &wasm)
+            .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
+        (*blake3::hash(&wasm).as_bytes(), path)
+    })
+    .collect::<Vec<_>>();
 
     bar.finish_with_message("done");
     programs

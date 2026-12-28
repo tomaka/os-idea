@@ -48,8 +48,9 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/vulkan.c
 ///
 /// `p2p_private_key` is the Ed25519 private key of the peer-to-peer server, and `p2p_udp_port` the
 /// UDP port that it listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
-/// contacts, and can contain the server itself. Building the same code twice with the same
-/// parameters gives the same outputs.
+/// contacts, and can contain the server itself. `include_doom` indicates whether to include and
+/// start the `doom` program, which is useless on a server. Building the same code twice with the
+/// same parameters gives the same outputs.
 ///
 /// # Panic
 ///
@@ -62,6 +63,7 @@ pub fn build(
     p2p_private_key: [u8; 32],
     p2p_udp_port: NonZero<u16>,
     bootstrap_nodes: &[bootstrap_nodes::BootstrapNode],
+    include_doom: bool,
 ) -> BuildOutput {
     let overall = multi.add(indicatif::ProgressBar::new(4));
     overall.set_style(
@@ -84,6 +86,9 @@ pub fn build(
     } = build_init_gpu_helper::build_init_gpu_helper(multi, project_root, target).unwrap();
     overall.inc(1);
     let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
+    if !include_doom {
+        wasm_programs.retain(|(_, path)| path.file_stem() != Some(OsStr::new("doom")));
+    }
     overall.inc(1);
 
     let p2p_server_config_wasm =
@@ -113,11 +118,17 @@ pub fn build(
 
     // Document that describes the programs to start. It is generated, as the hashes of the programs
     // are only known after they have been built.
-    // `http3-test` and `p2p-bin` also use the interfaces that WASI functions are converted to.
+    // `doom`, `http3-test`, and `p2p-bin` also use the interfaces that WASI functions are converted
+    // to.
     let mut startup_programs = String::new();
     // For each program, its name, the interfaces that are handled by the system, and the interfaces
     // that are handled by another program alongside with the name of that program.
     for (name, system_interfaces, program_interfaces) in [
+        (
+            "doom",
+            &[realtime_clock::HASH, test::HASH, timer::HASH, vulkan::HASH][..],
+            &[][..],
+        ),
         (
             "http3-test",
             &[
@@ -139,6 +150,9 @@ pub fn build(
         ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
         ("vulkan-test", &[test::HASH, vulkan::HASH][..], &[][..]),
     ] {
+        if name == "doom" && !include_doom {
+            continue;
+        }
         let Some((hash, _)) = wasm_programs
             .iter()
             .find(|(_, path)| path.file_stem() == Some(OsStr::new(name)))

@@ -1,0 +1,13 @@
+[package]
+name = "doom"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+interface-bindings = { path = "../../interface-bindings" }
+program-mailbox = { path = "../../program-mailbox" }
+
+[build-dependencies]
+naga = { version = "31.0.1", default-features = false, features = ["spv-out", "wgsl-in"] }

@@ -85,3 +85,8 @@ runs:
       if: steps.kernel.outputs.cache-hit != 'true'
       shell: bash
       run: git lfs pull --include 'xtask/linux-*.tar.gz'
+
+    # Contrary to the kernel source code, this is necessary for all builds.
+    - name: Download the game data of Doom
+      shell: bash
+      run: git lfs pull --include 'wasm-programs/doom/freedoom1.wad'
