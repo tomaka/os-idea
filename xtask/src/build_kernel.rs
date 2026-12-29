@@ -381,7 +381,11 @@ async fn actually_build_kernel(
                 format!(
                     r"initrd=\initramfs.cpio.gz console={console} sysctl.debug.exception-trace=0"
                 ),
+                // `DRM_EFIDRM` shows images through the framebuffer that the UEFI firmware provides,
+                // when no other driver supports the graphics card. `FB_EFI` is the older equivalent,
+                // which would otherwise take control of the framebuffer first.
                 "--enable DRM --enable VIRTIO_MENU --enable VIRTIO_PCI --enable DRM_VIRTIO_GPU \
+                 --enable DRM_EFIDRM --disable FB_EFI \
                  --module DRM_AMDGPU --module DRM_I915 --module DRM_XE --module DRM_NOUVEAU",
             )
         }

@@ -29,15 +29,20 @@
 //! loader-driver interface documented in `LoaderDriverInterface.md` in the Vulkan-Loader
 //! repository.
 //!
+//! The helper has no access to the monitors. When a program displays something, the helper writes the
+//! images to buffers that `init` has allocated, and asks `init` to show them.
+//!
 //! File descriptor 3 must be a `SOCK_STREAM` socket connected to `init`. The messages sent over
 //! this socket are described in `protocol.cddl`. The helper exits when `init` closes the socket.
 
 extern crate alloc;
 
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
+use core::mem::MaybeUninit;
 use std::{
     ffi::OsString,
-    io::{Read as _, Write as _},
+    io::{IoSliceMut, Write as _},
+    os::{fd::OwnedFd, unix::net::UnixStream},
     sync::mpsc,
 };
 
@@ -85,8 +90,7 @@ fn main() {
 
     // SAFETY: file descriptor 3 is, by contract with `init`, a socket that nothing else in this
     // process uses.
-    let mut socket =
-        unsafe { <std::os::unix::net::UnixStream as std::os::fd::FromRawFd>::from_raw_fd(3) };
+    let socket = unsafe { <UnixStream as std::os::fd::FromRawFd>::from_raw_fd(3) };
 
     // For each GPU, try each driver in order.
     let physical_devices = gpus
@@ -99,9 +103,9 @@ fn main() {
         })
         .collect::<Vec<_>>();
 
-    // The responses are sent by a separate thread, as most of them come from the main thread but
+    // The messages are sent by a separate thread, as most of them come from the main thread but
     // some of them come from the threads that wait for the GPU.
-    let (responses_tx, responses_rx) = mpsc::channel::<vulkan::Response>();
+    let (events_tx, events_rx) = mpsc::channel::<vulkan::Event>();
     let mut writer = match socket.try_clone() {
         Ok(writer) => writer,
         Err(err) => {
@@ -110,14 +114,37 @@ fn main() {
         }
     };
     std::thread::spawn(move || {
-        while let Ok(response) = responses_rx.recv() {
+        while let Ok(event) = events_rx.recv() {
             let mut message = Vec::from([0; 8]);
-            protocol::protocol::Response {
-                tag: (),
-                id: response.id,
-                message: &response.message,
+            match event {
+                vulkan::Event::Response(response) => protocol::protocol::Response {
+                    tag: (),
+                    id: response.id,
+                    message: &response.message,
+                }
+                .encode_into(|bytes| message.extend_from_slice(bytes)),
+                vulkan::Event::CreateWindow {
+                    window,
+                    display,
+                    buffer_count,
+                } => protocol::protocol::CreateWindow {
+                    tag: (),
+                    window,
+                    display,
+                    buffer_count: u64::from(buffer_count),
+                }
+                .encode_into(|bytes| message.extend_from_slice(bytes)),
+                vulkan::Event::Present { window, buffer } => protocol::protocol::Present {
+                    tag: (),
+                    window,
+                    buffer,
+                }
+                .encode_into(|bytes| message.extend_from_slice(bytes)),
+                vulkan::Event::DestroyWindow { window } => {
+                    protocol::protocol::DestroyWindow { tag: (), window }
+                        .encode_into(|bytes| message.extend_from_slice(bytes));
+                }
             }
-            .encode_into(|bytes| message.extend_from_slice(bytes));
             // `usize` is never larger than 64 bits on supported platforms.
             let length = u64::try_from(message.len() - 8).unwrap_or_else(|_| unreachable!());
             message[..8].copy_from_slice(&length.to_le_bytes());
@@ -128,29 +155,31 @@ fn main() {
         }
     });
 
-    let mut vulkan = vulkan::Vulkan::new(physical_devices, generation, responses_tx);
     let mut buffer = Vec::new();
+    // File descriptors received from `init` and that don't belong to a message yet.
+    let mut fds = VecDeque::new();
+
+    // The first message contains the list of displays.
+    receive_message(&socket, &mut buffer, &mut fds);
+    let Ok(protocol::protocol::Displays { tag: (), displays }) =
+        protocol::protocol::Displays::decode(&buffer)
+    else {
+        eprintln!("Invalid message from init");
+        std::process::exit(1);
+    };
+    let displays = displays
+        .into_iter()
+        .map(|display| vulkan::Display {
+            name: String::from(display.name),
+            physical_dimensions: (display.physical_width, display.physical_height),
+            resolution: (display.width, display.height),
+            refresh_rate: display.refresh_rate,
+        })
+        .collect::<Vec<_>>();
+
+    let mut vulkan = vulkan::Vulkan::new(physical_devices, displays, generation, events_tx);
     loop {
-        let mut length = [0; 8];
-        match socket.read_exact(&mut length) {
-            Ok(()) => {}
-            // `init` has closed the socket, as the program has terminated. The kernel cleans up
-            // everything.
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => std::process::exit(0),
-            Err(err) => {
-                eprintln!("Failed to receive message from init: {err}");
-                std::process::exit(1);
-            }
-        }
-        // `init` never sends messages that don't fit in memory, as it holds them in memory itself.
-        buffer.resize(
-            usize::try_from(u64::from_le_bytes(length)).unwrap_or_else(|_| unreachable!()),
-            0,
-        );
-        if let Err(err) = socket.read_exact(&mut buffer) {
-            eprintln!("Failed to receive message from init: {err}");
-            std::process::exit(1);
-        }
+        receive_message(&socket, &mut buffer, &mut fds);
 
         // TODO: kill the program if its message is invalid?
         if let Ok(protocol::protocol::Request {
@@ -168,9 +197,90 @@ fn main() {
             if let Err(vulkan::InvalidMessage) = vulkan.notification(message) {
                 eprintln!("Invalid vulkan notification");
             }
+        } else if let Ok(protocol::protocol::BufferReleased {
+            tag: (),
+            window,
+            buffer,
+        }) = protocol::protocol::BufferReleased::decode(&buffer)
+        {
+            vulkan.buffer_released(window, buffer);
+        } else if let Ok(protocol::protocol::WindowCreated {
+            tag: (),
+            window,
+            pitch,
+        }) = protocol::protocol::WindowCreated::decode(&buffer)
+        {
+            // The file descriptors are received at the same time as the start of the message, and no
+            // other message has file descriptors. As the next message hasn't been read yet, all of
+            // them belong to this message.
+            vulkan.window_created(window, pitch, fds.drain(..).collect::<Vec<_>>());
+        } else if let Ok(protocol::protocol::WindowCreationFailed { tag: (), window }) =
+            protocol::protocol::WindowCreationFailed::decode(&buffer)
+        {
+            vulkan.window_creation_failed(window);
         } else {
             eprintln!("Invalid message from init");
             std::process::exit(1);
+        }
+    }
+}
+
+/// Waits for the next message from `init`, and writes it to `message`, whose previous content is
+/// overwritten. The file descriptors that are received are added to the back of `fds`.
+///
+/// Exits the process if the socket is closed or if an error happens.
+fn receive_message(socket: &UnixStream, message: &mut Vec<u8>, fds: &mut VecDeque<OwnedFd>) {
+    // The message is preceded with its length.
+    let mut length_received = false;
+    message.clear();
+    message.resize(8, 0);
+    let mut received = 0;
+    loop {
+        if received == message.len() {
+            if length_received {
+                return;
+            }
+            length_received = true;
+            // `init` never sends messages that don't fit in memory, as it holds them in memory
+            // itself.
+            let message_length = message
+                .first_chunk::<8>()
+                .and_then(|bytes| usize::try_from(u64::from_le_bytes(*bytes)).ok())
+                .unwrap_or_else(|| unreachable!());
+            message.resize(message_length, 0);
+            received = 0;
+            continue;
+        }
+
+        // `init` never sends more than 8 file descriptors at once.
+        let mut control = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
+        let mut control = rustix::net::RecvAncillaryBuffer::new(&mut control);
+        match rustix::net::recvmsg(
+            socket,
+            &mut [IoSliceMut::new(&mut message[received..])],
+            &mut control,
+            rustix::net::RecvFlags::CMSG_CLOEXEC,
+        ) {
+            // `init` has closed the socket, as the program has terminated. The kernel cleans up
+            // everything.
+            Ok(result) if result.bytes == 0 => std::process::exit(0),
+            Ok(result) => {
+                received += result.bytes;
+                fds.extend(
+                    control
+                        .drain()
+                        .filter_map(|control_message| match control_message {
+                            rustix::net::RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+                            _ => None,
+                        })
+                        .flatten(),
+                );
+            }
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => {
+                eprintln!("Failed to receive message from init: {err}");
+                std::process::exit(1);
+            }
         }
     }
 }

@@ -75,6 +75,7 @@ pub fn build_init_gpu_helper(
         helper_dir.join("src").join("vulkan").join("commands.rs"),
         helper_dir.join("src").join("vulkan").join("convert.rs"),
         helper_dir.join("src").join("vulkan").join("objects.rs"),
+        helper_dir.join("src").join("vulkan").join("swapchain.rs"),
         project_root.join("interfaces").join("vulkan.cddl"),
         project_root
             .join("xtask")

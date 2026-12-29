@@ -55,7 +55,7 @@ enum Command {
         #[arg(long)]
         qemu: Option<PathBuf>,
         /// GPU of the virtual machine.
-        #[arg(long, value_enum, default_value_t = Gpu::None)]
+        #[arg(long, value_enum, default_value_t = Gpu::Framebuffer)]
         gpu: Gpu,
         /// Path to a file created by `generate-p2p-private-key`, which must contain only one key.
         /// This is the private key of the peer-to-peer server. If not provided, a random key is
@@ -218,10 +218,18 @@ pub enum ImageFormat {
 /// See the `--gpu` option of [`Command::Run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Gpu {
-    /// No GPU. The Vulkan driver falls back to lavapipe, which renders on the CPU.
+    /// No GPU and no monitor. The Vulkan driver falls back to lavapipe, which renders on the CPU.
     None,
+    /// No GPU, but a monitor, which is a window opened by QEMU. Images are shown through the
+    /// framebuffer that the UEFI firmware provides. The Vulkan driver falls back to lavapipe, which
+    /// renders on the CPU.
+    Framebuffer,
+    /// virtio-gpu without Vulkan. The monitor is a window opened by QEMU. The Vulkan driver falls
+    /// back to lavapipe, which renders on the CPU.
+    Virtio,
     /// virtio-gpu with Venus, which forwards Vulkan to the GPU of the host. Requires a QEMU
     /// built with virglrenderer with Venus support, and a host with a working Vulkan driver.
+    /// The monitor is a window opened by QEMU.
     /// On macOS, the QEMU of Homebrew doesn't support this, and a patched QEMU must be passed
     /// with `--qemu`.
     Venus,
@@ -550,9 +558,44 @@ fn main() {
                     "virt"
                 }
             };
+            // By default, QEMU emulates the CPU, which is slow. On macOS, the virtual machine can
+            // instead run directly on the CPU of the host if it has the same architecture. QEMU
+            // tries the accelerators in order, and emulates the CPU if hardware virtualization isn't
+            // available.
+            // TODO: use KVM on Linux
+            if cfg!(target_os = "macos")
+                && match target.architecture() {
+                    Architecture::X86_64 => cfg!(target_arch = "x86_64"),
+                    Architecture::Aarch64 => cfg!(target_arch = "aarch64"),
+                }
+            {
+                command.args(["-accel", "hvf", "-accel", "tcg"]);
+            }
             match gpu {
                 Gpu::None => {
                     command.args(["-machine", machine, "-nographic"]);
+                }
+                Gpu::Framebuffer => {
+                    // The console stays on the serial port. QEMU chooses how to open a window.
+                    command.args(["-machine", machine, "-serial", "mon:stdio"]);
+                    match target.architecture() {
+                        Architecture::X86_64 => command.args(["-vga", "std"]),
+                        // The firmware for AArch64 doesn't support the emulated VGA cards.
+                        Architecture::Aarch64 => command.args(["-device", "ramfb"]),
+                    };
+                }
+                Gpu::Virtio => {
+                    // The console stays on the serial port. QEMU chooses how to open a window.
+                    command.args([
+                        "-machine",
+                        machine,
+                        "-device",
+                        "virtio-gpu-pci",
+                        "-vga",
+                        "none",
+                        "-serial",
+                        "mon:stdio",
+                    ]);
                 }
                 Gpu::Venus => {
                     // QEMU only has this device when built with both OpenGL and virglrenderer.
@@ -594,6 +637,10 @@ fn main() {
                     // Venus needs blob resources, and a display with OpenGL support. On macOS,
                     // OpenGL is provided by ANGLE, which only supports OpenGL ES. The console
                     // stays on the serial port.
+                    // On the other platforms, QEMU must be told how to open a window, as the
+                    // default choice has no OpenGL support. SDL is preferred, as QEMU 8.2 with GTK
+                    // crashes with `EGL_BAD_ACCESS` on some machines. The QEMU of Homebrew for Linux
+                    // only supports GTK.
                     // TODO: verify these options against the QEMU version in use
                     command.args([
                         "-device",
@@ -602,9 +649,19 @@ fn main() {
                         "none",
                         "-display",
                         if cfg!(target_os = "macos") {
-                            "egl-headless,gl=es"
+                            "cocoa,gl=es"
+                        } else if process::Command::new(&qemu)
+                            .args(["-display", "help"])
+                            .output()
+                            .is_ok_and(|output| {
+                                String::from_utf8_lossy(&output.stdout)
+                                    .lines()
+                                    .any(|line| line.trim() == "sdl")
+                            })
+                        {
+                            "sdl,gl=on"
                         } else {
-                            "egl-headless"
+                            "gtk,gl=on"
                         },
                         "-serial",
                         "mon:stdio",

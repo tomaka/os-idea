@@ -30,6 +30,8 @@ impl Drop for Instance {
 pub struct Device {
     /// The Vulkan device.
     pub device: ash::Device,
+    /// Physical device that the device was created from.
+    pub physical_device: vk::PhysicalDevice,
     /// Properties of the memory of the physical device.
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// Memory types that the program is allowed to use, where bit `n` corresponds to the type of
@@ -38,7 +40,7 @@ pub struct Device {
     /// `nonCoherentAtomSize` limit of the physical device. Never equal to 0.
     pub non_coherent_atom_size: u64,
     /// Instance that the device was created from.
-    pub _instance: Arc<Instance>,
+    pub instance: Arc<Instance>,
 }
 
 impl Device {
@@ -53,6 +55,90 @@ impl Device {
             .and_then(|index| self.memory_properties.memory_types_as_slice().get(index))
             .unwrap_or_else(|| panic!("invalid memory type"))
             .property_flags
+    }
+
+    /// Allocates memory that satisfies the given requirements, without mapping it.
+    ///
+    /// The memory type contains the first element of `flags_by_preference` that is possible.
+    pub fn allocate_memory(
+        self: &Arc<Self>,
+        requirements: vk::MemoryRequirements,
+        flags_by_preference: &[vk::MemoryPropertyFlags],
+    ) -> Result<(vk::DeviceMemory, Arc<Object>), vk::Result> {
+        let memory_type_index = flags_by_preference
+            .iter()
+            .find_map(|flags| {
+                (0..self.memory_properties.memory_type_count).find(|index| {
+                    requirements.memory_type_bits & self.usable_memory_types & (1 << index) != 0
+                        && self.memory_type_flags(*index).contains(*flags)
+                })
+            })
+            .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+        // SAFETY: the memory type exists, and the requirements of an object are never empty.
+        let memory = unsafe {
+            self.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(memory_type_index),
+                None,
+            )
+        }?;
+        Ok((
+            memory,
+            Arc::new(Object {
+                kind: ObjectKind::Memory {
+                    memory,
+                    size: requirements.size,
+                    memory_type_index,
+                    mapping: None,
+                },
+                dependencies: Vec::new(),
+                device: self.clone(),
+            }),
+        ))
+    }
+
+    /// Allocates a command buffer that can be submitted to the given queue family.
+    ///
+    /// The queue family must be one that the device was created with.
+    pub fn allocate_command_buffer(
+        self: &Arc<Self>,
+        queue_family_index: u32,
+    ) -> Result<(Object, vk::CommandBuffer), vk::Result> {
+        // SAFETY: the queue family exists.
+        let pool = unsafe {
+            self.device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(queue_family_index),
+                None,
+            )
+        }?;
+        // The pool is stored in an object immediately, so that it is destroyed if an error
+        // happens below.
+        let mut object = Object {
+            kind: ObjectKind::CommandBuffer {
+                pool,
+                command_buffer: vk::CommandBuffer::null(),
+            },
+            dependencies: Vec::new(),
+            device: self.clone(),
+        };
+        // SAFETY: the pool belongs to the device.
+        let command_buffers = unsafe {
+            self.device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+        }?;
+        let [allocated] = command_buffers[..] else {
+            unreachable!()
+        };
+        object.kind = ObjectKind::CommandBuffer {
+            pool,
+            command_buffer: allocated,
+        };
+        Ok((object, allocated))
     }
 }
 
@@ -257,9 +343,15 @@ impl Objects {
     }
 
     /// Adds an object to the list, and returns its identifier.
+    #[inline]
     pub fn insert(&mut self, object: Object) -> u64 {
+        self.insert_shared(Arc::new(object))
+    }
+
+    /// Same as [`Objects::insert`], but for an object that is also used by something else.
+    pub fn insert_shared(&mut self, object: Arc<Object>) -> u64 {
         let id = self.allocate_id();
-        self.objects.insert(id, Arc::new(object));
+        self.objects.insert(id, object);
         id
     }
 
@@ -273,7 +365,7 @@ impl Objects {
     /// order.
     pub fn remove_all_unordered(
         &mut self,
-        mut filter: impl FnMut(&Object) -> bool,
+        mut filter: impl FnMut(&Arc<Object>) -> bool,
     ) -> Vec<Arc<Object>> {
         self.objects
             .extract_if(|_, object| filter(object))

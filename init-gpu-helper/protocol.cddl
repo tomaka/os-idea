@@ -6,9 +6,16 @@
 ; endian number.
 
 message =
+    displays /
     request /
     notification /
-    response
+    response /
+    create-window /
+    window-created /
+    window-creation-failed /
+    present /
+    buffer-released /
+    destroy-window
 
 ; Sent by `init` when the program sends a request on the `vulkan` interface.
 request = [
@@ -29,4 +36,75 @@ response = [
     tag: 2,
     id: uint .size 4,
     message: bytes,
+]
+
+; Sent once by `init`, before any other message. List of the displays that the program can use, the
+; first one being the preferred one.
+displays = [
+    tag: 3,
+    displays: [ * display ],
+]
+
+display = [
+    name: tstr,
+    ; In millimeters. Zero if unknown.
+    physical-width: uint .size 4,
+    physical-height: uint .size 4,
+    ; In pixels. Never zero.
+    width: uint .size 4,
+    height: uint .size 4,
+    ; In thousandths of a hertz.
+    refresh-rate: uint .size 4,
+]
+
+; Sent by the helper. Asks for a window that covers an entire display. The window is above all the
+; existing ones, but is only visible once an image has been presented.
+create-window = [
+    tag: 4,
+    ; Identifier of the window, chosen by the helper. Must be different from the ones of the other
+    ; windows of the same helper.
+    window: uint .size 4,
+    ; Index in the list of displays.
+    display: uint .size 4,
+    ; Number of images that the window can hold.
+    buffer-count: 2..8,
+]
+
+; Sent by `init`. Answers a `create-window`.
+;
+; Accompanied with one file descriptor per buffer, passed with `SCM_RIGHTS`. Each one is a DMA-BUF
+; that contains an image of the size of the display, in the `DRM_FORMAT_XRGB8888` format.
+window-created = [
+    tag: 5,
+    window: uint .size 4,
+    ; Number of bytes between the start of two consecutive rows. Always a multiple of 4.
+    pitch: uint .size 4,
+]
+
+; Sent by `init`. Answers a `create-window`. The window doesn't exist.
+window-creation-failed = [
+    tag: 6,
+    window: uint .size 4,
+]
+
+; Sent by the helper. Shows the content of a buffer after the ones that have already been presented.
+; The helper must not write to the buffer until it is released.
+present = [
+    tag: 7,
+    window: uint .size 4,
+    ; Index of the buffer. The buffer must not have been presented since it was last released.
+    buffer: uint .size 4,
+]
+
+; Sent by `init` once a buffer that was presented is no longer on the screen.
+buffer-released = [
+    tag: 8,
+    window: uint .size 4,
+    buffer: uint .size 4,
+]
+
+; Sent by the helper. No other message about this window must be sent afterwards.
+destroy-window = [
+    tag: 9,
+    window: uint .size 4,
 ]

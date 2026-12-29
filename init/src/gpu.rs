@@ -42,8 +42,7 @@ pub fn gpus_by_preference() -> Vec<Gpu> {
                 return None;
             }
 
-            // For example `/sys/devices/pci0000:00/0000:03:00.0`, or
-            // `/sys/devices/pci0000:00/0000:00:02.0/virtio0` for virtio-gpu.
+            // For example `/sys/devices/pci0000:00/0000:03:00.0`.
             let device = std::fs::canonicalize(entry.path().join("device")).ok()?;
             let kernel_driver = std::fs::read_link(device.join("driver")).ok()?;
             let kernel_driver = kernel_driver.file_name()?.to_str()?;
@@ -64,8 +63,11 @@ pub fn gpus_by_preference() -> Vec<Gpu> {
                         false,
                         pci_address,
                     ),
-                    // Venus. Only works if the host exposes the Venus capability set.
-                    "virtio_gpu" => (&["libvulkan_virtio.so"], false, None),
+                    // virtio-gpu, whose device is the PCI device that contains the virtio device. No
+                    // other virtio device has a render node.
+                    // Venus only works if the host exposes the Venus capability set. Otherwise, the
+                    // virtual GPU can only display images, which are thus rendered on the CPU.
+                    "virtio-pci" => (&["libvulkan_virtio.so", "libvulkan_lvp.so"], false, None),
                     _ => {
                         println!(
                             "No Vulkan driver for {} (kernel driver {kernel_driver})",

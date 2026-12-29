@@ -9,6 +9,7 @@ resolver = "3"
 [dependencies]
 allocator-api2 = { version = "0.4.0", default-features = false }
 atomicbox = { version = "0.4.0" }
+drm = "0.15.0"
 executor = { path = "../executor" }
 fnv = { version = "1.0.7", default-features = false }
 hashbrown = { version = "0.17.1", default-features = false }
@@ -16,5 +17,6 @@ imbl = { version = "7.0.2", default-features = false }
 interface-bindings = { path = "../interface-bindings" }
 #io-uring = { version = "0.7.16" }      # TODO:
 program-mailbox = { path = "../program-mailbox" }
+rustix = { version = "1.1.7", default-features = false, features = ["net", "std"] }
 syscalls = { version = "0.8.1", default-features = false }
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets"] }

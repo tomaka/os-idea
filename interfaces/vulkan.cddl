@@ -14,6 +14,10 @@
 ;   then stays alive for as long as necessary. There is consequently no message to wait for a queue
 ;   or a device to be idle.
 ; - Render passes and framebuffers aren't available, as they are superseded by dynamic rendering.
+; - The equivalents of `VK_KHR_display`, `VK_KHR_surface`, and `VK_KHR_swapchain` are always
+;   available. Each display has a single plane, and images always cover the entire plane. As a
+;   consequence, a swapchain is created directly from a display mode, and there is no message about
+;   planes and surfaces.
 ; - Events, sparse resources, pipeline caches, and the formats that were added after Vulkan 1.0
 ;   aren't available.
 ;
@@ -35,8 +39,6 @@
 ;
 ; Every message, every response, and every command starts with a tag that identifies its type. This
 ; tag is the xxHash64, with a seed of 0, of its name in this document.
-
-; TODO: add a way to show images on the screen
 
 message =
     [ enumerate-physical-devices-request, enumerate-physical-devices-response ] /
@@ -73,7 +75,12 @@ message =
     [ signal-semaphore-request, signal-semaphore-response ] /
     [ wait-semaphores-request, wait-semaphores-response ] /
     [ create-command-buffer-request, create-command-buffer-response ] /
-    [ queue-submit-request, queue-submit-response ]
+    [ queue-submit-request, queue-submit-response ] /
+    [ enumerate-displays-request, enumerate-displays-response ] /
+    [ get-swapchain-capabilities-request, get-swapchain-capabilities-response ] /
+    [ create-swapchain-request, create-swapchain-response ] /
+    [ acquire-next-image-request, acquire-next-image-response ] /
+    [ queue-present-request, queue-present-response ]
 
 ; Response to a request that has failed.
 error = [
@@ -358,6 +365,7 @@ query-pool = uint
 fence = uint
 semaphore = uint
 command-buffer = uint
+swapchain = uint
 
 
 ; # Memory
@@ -491,8 +499,8 @@ image-tiling = 0..1
 ; Value of `VkImageUsageFlags`.
 image-usage-flags = 0..127
 
-; Value of `VkImageLayout`.
-image-layout = 0..8
+; Value of `VkImageLayout`. Must either be between 0 and 8, or be `VK_IMAGE_LAYOUT_PRESENT_SRC_KHR`.
+image-layout = uint .size 4
 
 ; Value of `VkFormat`.
 format = 1..184
@@ -1704,3 +1712,136 @@ copy-query-pool-results-command = [
 
 ; Value of `VkQueryResultFlags`.
 query-result-flags = 0..15
+
+
+; # Displays and swapchains
+
+; Asks for the list of displays. The first one is the preferred one.
+enumerate-displays-request = [
+    tag: 0x6752582cdedf38cc,
+    physical-device: physical-device,
+]
+
+enumerate-displays-response = displays / error
+
+displays = [
+    tag: 0xcf16d610d34ce639,
+    ; Never changes while the program is running. Is empty if no monitor is connected.
+    displays: [ * display-properties ],
+]
+
+; A display isn't necessarily an entire monitor. For example, it can also be a window.
+display-properties = [
+    display-name: tstr,
+    ; In millimeters. Zero if unknown.
+    physical-dimensions: extent2d,
+    ; In pixels.
+    physical-resolution: extent2d,
+    ; The first one is the preferred one.
+    modes: [ + display-mode-properties ],
+]
+
+display-mode-properties = [
+    display-mode: display-mode,
+    ; In pixels.
+    visible-region: extent2d,
+    ; In thousandths of a hertz.
+    refresh-rate: uint .size 4,
+]
+
+; Mode of a display. Has the same meaning for all the physical devices, and can't be destroyed.
+display-mode = uint .size 4
+
+extent2d = [
+    width: uint .size 4,
+    height: uint .size 4,
+]
+
+; Similar to `vkGetPhysicalDeviceSurfaceCapabilitiesKHR` and `vkGetPhysicalDeviceSurfaceFormatsKHR`.
+get-swapchain-capabilities-request = [
+    tag: 0x2c07b3f5ca3a98bf,
+    physical-device: physical-device,
+    display-mode: display-mode,
+]
+
+get-swapchain-capabilities-response = swapchain-capabilities / error
+
+swapchain-capabilities = [
+    tag: 0x7853692c991b8e14,
+    min-image-count: uint .size 4,
+    max-image-count: uint .size 4,
+    supported-usage-flags: image-usage-flags,
+    ; The color space is always `VK_COLOR_SPACE_SRGB_NONLINEAR_KHR`.
+    formats: [ * format ],
+    ; Queue families that `queue-present-request` can use.
+    queue-family-indices: [ * uint .size 4 ],
+]
+
+; Creates a list of images that can be shown on a display.
+;
+; The images have the size of the visible region of the display mode, one mip level, and one array
+; layer. The present mode is `VK_PRESENT_MODE_FIFO_KHR`, and the alpha component is ignored.
+;
+; If multiple swapchains use the same monitor, including the ones of other programs, only the most
+; recent one that has an image to show is visible. While a swapchain isn't visible, the images that
+; have been presented wait for it to become visible again, and don't become available.
+create-swapchain-request = [
+    tag: 0x61ed4f8b1c83ef6e,
+    device: device,
+    display-mode: display-mode,
+    ; The swapchain can have more images than requested.
+    min-image-count: uint .size 4,
+    image-format: format,
+    image-usage: image-usage-flags,
+    ; See `create-buffer-request`.
+    concurrent-queue-families: [ * uint .size 4 ],
+    ; Swapchain to replace, if any. No image can be acquired from it anymore, and the requests that
+    ; are waiting for one of its images are answered with a `VK_ERROR_OUT_OF_DATE_KHR` error. It
+    ; must still be destroyed.
+    old-swapchain: swapchain / nil,
+]
+
+create-swapchain-response = swapchain-created / error
+
+swapchain-created = [
+    tag: 0x87a83625fa821c67,
+    swapchain: swapchain,
+    ; Already bound to memory. Destroyed at the same time as the swapchain.
+    images: [ + image ],
+]
+
+; Answered once an image is available. In the meantime, the other messages continue to be processed.
+;
+; There is no timeout. If several requests are waiting for the same swapchain, they are answered in
+; the order in which they were sent.
+acquire-next-image-request = [
+    tag: 0xf62f39b6c1f4fa9d,
+    swapchain: swapchain,
+    ; Must be a binary semaphore. Signaled once the image can be written.
+    semaphore: semaphore / nil,
+    ; Signaled once the image can be written.
+    fence: fence / nil,
+]
+
+acquire-next-image-response = next-image-acquired / error
+
+next-image-acquired = [
+    tag: 0x185e5a2ff4bdd791,
+    ; Index in the list of `swapchain-created`.
+    image-index: uint .size 4,
+]
+
+queue-present-request = [
+    tag: 0x3f9513a020790b90,
+    device: device,
+    queue-family-index: uint .size 4,
+    queue-index: uint .size 4,
+    ; Must be binary semaphores.
+    wait-semaphores: [ * semaphore ],
+    swapchain: swapchain,
+    ; The image must have been acquired, and be in the `VK_IMAGE_LAYOUT_PRESENT_SRC_KHR` layout.
+    image-index: uint .size 4,
+]
+
+; Answered once the image is queued, without waiting for it to be shown.
+queue-present-response = success / error
