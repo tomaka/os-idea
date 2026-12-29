@@ -81,7 +81,8 @@ impl ExecutorBuilder {
     }
 
     /// Registers the given interface as being implemented natively by the host, for all the
-    /// instances of the executor.
+    /// instances of the executor that don't have another handler for this interface. See
+    /// [`InstanceBuilder::register_interface_handler`].
     ///
     /// `handler_public_key` is the public key of the handler of the interface, reported to
     /// instances as the sender of the responses passed to [`Executor::respond_native`]. A
@@ -306,7 +307,9 @@ struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Alloca
     /// Public key of the instance.
     public_key: [u8; 32],
     /// Mailbox of the instance or external program handling each interface used by the module,
-    /// indexed by interface. Doesn't contain the interfaces implemented natively.
+    /// indexed by interface. Doesn't contain the interfaces that are handled by their native
+    /// implementation. All the other interfaces used by the module are in this list, which is
+    /// checked by [`InstanceBuilder::build`].
     interface_handlers: hashbrown::HashMap<
         [u8; 32],
         Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
@@ -443,7 +446,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     };
                     match import {
                         ModuleImport::Request { interface }
-                            if self.native_interfaces.contains_key(&interface) =>
+                            if !instance.interface_handlers.contains_key(&interface) =>
                         {
                             let [low_level_vm::Value::I32(id)] = *extra_args else {
                                 unreachable!()
@@ -461,7 +464,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                             return outcome;
                         }
                         ModuleImport::Notification { interface }
-                            if self.native_interfaces.contains_key(&interface) =>
+                            if !instance.interface_handlers.contains_key(&interface) =>
                         {
                             let outcome = RunOutcome::NativeNotification {
                                 interface,
@@ -476,8 +479,6 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         }
                         ModuleImport::Request { interface }
                         | ModuleImport::Notification { interface } => {
-                            // `InstanceBuilder::build` makes sure that all the interfaces used
-                            // by the module are either implemented natively or have a handler.
                             let mailbox = Arc::clone(
                                 instance
                                     .interface_handlers
@@ -1707,11 +1708,14 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// Registers the program whose public key is `handler_public_key` as the handler of the
     /// messages that the instance sends on `interface`.
     ///
-    /// Each interface must be registered at most once, must not be implemented natively by the
-    /// executor, and the handler must have already been instantiated in the executor or be
-    /// registered with [`Executor::register_external_program`]. This is checked by
-    /// [`InstanceBuilder::build`]. Registering an interface that the module doesn't use is
-    /// allowed.
+    /// If the interface is also implemented natively by the executor, the instance doesn't use the
+    /// native implementation. The handler can itself use it, for example in order to share it
+    /// between multiple instances.
+    ///
+    /// Each interface must be registered at most once, and the handler must have already been
+    /// instantiated in the executor or be registered with
+    /// [`Executor::register_external_program`]. This is checked by [`InstanceBuilder::build`].
+    /// Registering an interface that the module doesn't use is allowed.
     #[inline]
     pub fn register_interface_handler(
         &mut self,
@@ -1727,9 +1731,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// [`Executor::run`].
     ///
     /// Returns an error if an interface has been registered multiple times with
-    /// [`InstanceBuilder::register_interface_handler`], or if it has been registered while
-    /// being implemented natively by the executor (see
-    /// [`ExecutorBuilder::register_native_interface`]), or if an interface used by the module
+    /// [`InstanceBuilder::register_interface_handler`], or if an interface used by the module
     /// is neither implemented natively nor registered, or if the handler of an interface is
     /// neither an instance nor an external program, or if an instance or external program with
     /// the same public key already exists or is the public key of the handler of an
@@ -1757,9 +1759,6 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             fnv::FnvBuildHasher::default(),
         );
         for (interface, handler_public_key) in self.interface_handlers {
-            if executor.native_interfaces.contains_key(&interface) {
-                return Err(InstanceBuilderError::NativeInterfaceHandler { interface });
-            }
             let Some(mailbox) = mailboxes.get(&handler_public_key) else {
                 return Err(InstanceBuilderError::UnknownInterfaceHandler {
                     interface,
@@ -1842,12 +1841,6 @@ pub enum InstanceBuilderError {
         /// The offending interface.
         interface: [u8; 32],
     },
-    /// The interface has been registered with [`InstanceBuilder::register_interface_handler`],
-    /// but is implemented natively by the executor.
-    NativeInterfaceHandler {
-        /// The offending interface.
-        interface: [u8; 32],
-    },
     /// The module uses an interface that is neither implemented natively by the executor nor
     /// registered with [`InstanceBuilder::register_interface_handler`].
     MissingInterfaceHandler {
@@ -1876,10 +1869,6 @@ impl fmt::Display for InstanceBuilderError {
             InstanceBuilderError::DuplicateInterfaceHandler { interface } => {
                 ("interface handler registered multiple times", interface)
             }
-            InstanceBuilderError::NativeInterfaceHandler { interface } => (
-                "interface handler registered for a native interface",
-                interface,
-            ),
             InstanceBuilderError::MissingInterfaceHandler { interface } => {
                 ("no handler for interface", interface)
             }

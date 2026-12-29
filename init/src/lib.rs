@@ -563,10 +563,7 @@ pub fn run() -> ! {
                             // `MissingInterfaceHandler` happens if the interface is bound to
                             // `init`, but `init` doesn't implement it.
                             Err(executor_interface::StartProgramError::Instantiate(
-                                executor::InstanceBuilderError::NativeInterfaceHandler {
-                                    interface,
-                                }
-                                | executor::InstanceBuilderError::UnknownInterfaceHandler {
+                                executor::InstanceBuilderError::UnknownInterfaceHandler {
                                     interface,
                                     ..
                                 }

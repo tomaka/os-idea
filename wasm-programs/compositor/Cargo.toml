@@ -1,0 +1,12 @@
+[package]
+name = "compositor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+interface-bindings = { path = "../../interface-bindings" }
+kernel-bindings = { path = "../../kernel-bindings" }
+
+[build-dependencies]
+naga = { version = "31.0.1", default-features = false, features = ["spv-out", "wgsl-in"] }
