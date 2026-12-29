@@ -387,6 +387,12 @@ impl KnownFilesystem {
                     self.is_read_only = true;
                     self.mount(true)
                 }
+                // The kernel refuses to modify an NTFS filesystem that wasn't properly unmounted, or
+                // that belongs to a hibernated Windows, but is able to read it.
+                Err(Errno::INVAL) if self.filesystem.info.format == "ntfs" => {
+                    self.is_read_only = true;
+                    self.mount(true)
+                }
                 outcome => {
                     self.is_read_only = false;
                     outcome
@@ -413,13 +419,7 @@ impl KnownFilesystem {
         let context =
             rustix::mount::fsopen(self.filesystem.info.linux_name, FsOpenFlags::FSOPEN_CLOEXEC)?;
         rustix::mount::fsconfig_set_string(&context, "source", self.device.as_str())?;
-        match self.filesystem.info.format {
-            "fat" | "iso9660" => rustix::mount::fsconfig_set_flag(&context, "utf8")?,
-            // By default, it is the filesystem itself that indicates what to do if it is corrupted,
-            // and this can be to stop the entire system.
-            "ext" => rustix::mount::fsconfig_set_string(&context, "errors", "remount-ro")?,
-            _ => {}
-        }
+        self.set_options(&context)?;
         if read_only {
             rustix::mount::fsconfig_set_flag(&context, "ro")?;
         }
@@ -435,6 +435,22 @@ impl KnownFilesystem {
         rustix::mount::fsmount(&context, FsMountFlags::FSMOUNT_CLOEXEC, attributes)
     }
 
+    /// Sets the options of the filesystem that are specific to its format.
+    fn set_options(&self, context: &OwnedFd) -> Result<(), Errno> {
+        match self.filesystem.info.format {
+            "fat" | "iso9660" => rustix::mount::fsconfig_set_flag(context, "utf8"),
+            "ntfs" => {
+                rustix::mount::fsconfig_set_string(context, "iocharset", "utf8")?;
+                // Otherwise, it would be possible to create files that Windows can't open.
+                rustix::mount::fsconfig_set_flag(context, "windows_names")
+            }
+            // By default, it is the filesystem itself that indicates what to do if it is corrupted,
+            // and this can be to stop the entire system.
+            "ext" => rustix::mount::fsconfig_set_string(context, "errors", "remount-ro"),
+            _ => Ok(()),
+        }
+    }
+
     /// Changes an option of the filesystem, which must be mounted.
     fn reconfigure(&self, option: &str) -> Result<(), Errno> {
         let Some(root) = &self.root else {
@@ -445,6 +461,8 @@ impl KnownFilesystem {
             "",
             FsPickFlags::FSPICK_EMPTY_PATH | FsPickFlags::FSPICK_CLOEXEC,
         )?;
+        // Some formats reset the options that aren't provided again.
+        self.set_options(&context)?;
         rustix::mount::fsconfig_set_flag(&context, option)?;
         rustix::mount::fsconfig_reconfigure(&context)
     }
