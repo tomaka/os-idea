@@ -96,6 +96,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blob-hash"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -770,7 +777,7 @@ dependencies = [
 name = "p2p-bin"
 version = "0.1.0"
 dependencies = [
- "blake3",
+ "blob-hash",
  "interface-bindings",
  "kernel-bindings",
  "p2p-lib",
@@ -781,6 +788,7 @@ name = "p2p-lib"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "blob-hash",
  "chacha20",
  "ed25519-dalek",
  "p2p-lib-quic",

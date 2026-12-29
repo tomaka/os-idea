@@ -33,7 +33,9 @@
 //! which is the BLAKE3 hash of respectively their public key and their hash. A node that provides
 //! a blob regularly informs the nodes that are the closest to the blob. In order to download a
 //! blob, a node asks the nodes that are the closest to the blob for the list of its providers,
-//! then downloads the blob directly from one of them.
+//! then downloads the blob directly from one of them. The hash of a blob is the root of a Merkle
+//! tree, see [`blob_hash`]. Each piece of a blob is thus verified as soon as it is received, and a
+//! download that is interrupted continues from another provider without starting over.
 //!
 //! In addition to the connections that are necessary for these operations, each node maintains a
 //! certain number of outgoing connections with random nodes. These nodes are found by regularly
@@ -44,7 +46,7 @@
 //! There is no NAT traversal. A node that is behind a NAT can download blobs, but other nodes
 //! generally can't download blobs from it.
 //!
-//! The blobs that are provided and downloaded are entirely in memory.
+//! The blobs that are provided are entirely in memory. The ones that are downloaded aren't.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -58,6 +60,7 @@ use alloc::{
 use core::{
     fmt,
     net::{IpAddr, SocketAddr},
+    ops::Range,
     time::Duration,
 };
 
@@ -144,7 +147,7 @@ impl fmt::Debug for NodeId {
     }
 }
 
-/// BLAKE3 hash of a blob.
+/// Hash of a blob, as calculated by [`blob_hash::Tree`].
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlobHash(pub [u8; 32]);
 
@@ -208,23 +211,38 @@ pub enum Output {
 /// Event that happened on a [`Node`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum Event {
-    /// A download has succeeded. The [`DownloadId`] is no longer valid.
-    BlobDownloaded {
+    /// Part of a blob has been downloaded. The parts of a blob are always returned in order.
+    ///
+    /// The download has succeeded once the end of the blob has been returned, in other words once
+    /// `offset + data.len() == blob_len`. The [`DownloadId`] is then no longer valid.
+    BlobData {
         /// Value that was returned by [`Node::download_blob`].
         id: DownloadId,
-        /// Content of the blob, whose hash is guaranteed to be the requested one.
-        blob: Vec<u8>,
+        /// Total length of the blob in bytes.
+        blob_len: u64,
+        /// Offset of `data` within the blob, in bytes.
+        offset: u64,
+        /// Part of the content of the blob, which is guaranteed to match the requested hash. Can
+        /// only be empty at the end of the blob.
+        data: Vec<u8>,
     },
 }
 
 impl fmt::Debug for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // The content of the blob is potentially huge.
-            Event::BlobDownloaded { id, blob } => f
-                .debug_struct("BlobDownloaded")
+            // The data is potentially huge.
+            Event::BlobData {
+                id,
+                blob_len,
+                offset,
+                data,
+            } => f
+                .debug_struct("BlobData")
                 .field("id", id)
-                .field("blob_len", &blob.len())
+                .field("blob_len", blob_len)
+                .field("offset", offset)
+                .field("data_len", &data.len())
                 .finish_non_exhaustive(),
         }
     }
@@ -333,11 +351,19 @@ enum IncomingRequest {
     Receiving(Vec<u8>),
     /// The response is being sent.
     Responding {
-        /// What remains to be sent before the blob.
+        /// What remains to be sent before `blob`.
         head: Vec<u8>,
-        /// Blob to send, and number of bytes that have already been sent.
-        blob: Option<(BlobHash, usize)>,
+        blob: Option<OutgoingBlob>,
     },
+}
+
+/// See [`IncomingRequest::Responding`].
+struct OutgoingBlob {
+    hash: BlobHash,
+    /// What remains to be sent of the current piece, as a range of bytes of the blob.
+    piece: Range<usize>,
+    /// Generates the next pieces.
+    encoder: blob_hash::Encoder,
 }
 
 /// See [`Node::requests`].
@@ -349,10 +375,11 @@ struct Request {
     purpose: Purpose,
     /// Where the request has been sent, if it has.
     stream: Option<(p2p_lib_quic::ConnectionId, p2p_lib_quic::StreamId)>,
-    /// Response received so far. For blobs, doesn't include the header.
+    /// Response received so far. Always empty if the purpose is [`Purpose::Transfer`].
     received: Vec<u8>,
-    /// Length of the blob, once its header has been received.
-    blob_len: Option<usize>,
+    /// Decodes the blob. `None` if the purpose isn't [`Purpose::Transfer`], or if nothing has been
+    /// received yet.
+    decoder: Option<blob_hash::Decoder>,
     /// Time when the request fails if nothing happens.
     timer: Option<Duration>,
 }
@@ -377,6 +404,9 @@ enum RequestOutcome {
     Failure,
     /// The node has sent something that it shouldn't have.
     Misbehavior,
+    /// The request is a transfer that is no longer useful, because the user hasn't asked for more
+    /// data for a while.
+    Paused,
 }
 
 /// See [`Node::candidates`].
@@ -415,6 +445,7 @@ enum LookupPurpose {
 /// See [`Node::provided`].
 struct Provided {
     blob: Arc<[u8]>,
+    tree: Arc<blob_hash::Tree>,
     /// Date and signature of the latest entry. See [`message::Provider`].
     date_millis: u64,
     signature: [u8; 64],
@@ -433,12 +464,13 @@ struct Provided {
 /// See [`Node::downloads`].
 struct Download {
     hash: BlobHash,
-    max_len: usize,
+    /// What the user is interested in. The start is increased whenever data is returned. If the range
+    /// is empty, the download is paused.
+    window: Range<u64>,
     /// Nodes that claim to provide the blob.
     providers: BTreeMap<NodeId, DownloadProvider>,
-    /// Requests of [`Node::requests`] for the content of the blob, with the provider and the time
-    /// when the request was created.
-    transfers: BTreeMap<u64, (NodeId, Duration)>,
+    /// Transfers in progress. The keys are the identifiers of the requests of [`Node::requests`].
+    transfers: BTreeMap<u64, Transfer>,
     /// `true` if the providers are being looked up.
     looking_up: bool,
     /// Time of the next lookup, if there is none in progress.
@@ -446,6 +478,15 @@ struct Download {
     /// Time to wait after the next lookup.
     lookup_delay: Duration,
     timer: Option<Duration>,
+}
+
+/// See [`Download::transfers`].
+struct Transfer {
+    provider: NodeId,
+    /// When the transfer has started, or when the download was last resumed after a pause.
+    start: Duration,
+    /// Number of bytes of the blob received since `start`.
+    received: u64,
 }
 
 /// See [`Download::providers`].
@@ -599,11 +640,13 @@ impl Node {
     ///
     /// Has no effect if the blob is already being provided.
     pub fn provide_blob(&mut self, blob: Arc<[u8]>) -> BlobHash {
-        let hash = BlobHash(*blake3::hash(&blob).as_bytes());
+        let tree = Arc::new(blob_hash::Tree::new(&blob));
+        let hash = BlobHash(*tree.hash());
         if !self.provided.contains_key(&hash) {
             let (date_millis, signature) = self.sign_provider_record(&hash);
             let mut provided = Provided {
                 blob,
+                tree,
                 date_millis,
                 signature,
                 holders: BTreeMap::new(),
@@ -666,20 +709,20 @@ impl Node {
 
     /// Starts downloading the blob with the given hash.
     ///
-    /// The download never fails. It continues until [`Event::BlobDownloaded`] is generated, or
-    /// until [`Node::cancel_download`] is called. If no node provides the blob at the moment, the
-    /// node regularly tries again.
+    /// The content of the blob is returned through [`Event::BlobData`]. The download never fails. It
+    /// continues until the end of the blob has been returned, or until [`Node::cancel_download`] is
+    /// called. If no node provides the blob at the moment, the node regularly tries again.
     ///
-    /// `max_len` is the maximum length of the blob in bytes. Providers whose blob is longer are
-    /// ignored, which prevents them from exhausting the memory of the local node. Note that up to
-    /// three times this amount of memory might be used, as the blob is sometimes downloaded from
-    /// multiple providers at once.
-    pub fn download_blob(&mut self, hash: BlobHash, max_len: usize) -> DownloadId {
+    /// `window` is the range of bytes of the blob to download, and can extend beyond the end of the
+    /// blob. The download is paused once everything within the window has been returned, until
+    /// [`Node::set_download_window`] is called. The node can return slightly more data than what is
+    /// in the window. This makes it possible to download blobs that are too large to fit in memory.
+    pub fn download_blob(&mut self, hash: BlobHash, window: Range<u64>) -> DownloadId {
         let id = DownloadId(self.next_id);
         self.next_id += 1;
         let mut download = Download {
             hash,
-            max_len,
+            window,
             providers: BTreeMap::new(),
             transfers: BTreeMap::new(),
             looking_up: false,
@@ -697,24 +740,49 @@ impl Node {
         id
     }
 
-    /// Cancels a download. No [`Event::BlobDownloaded`] will be returned for this download.
+    /// Changes the range of bytes of the blob to download. See [`Node::download_blob`].
+    ///
+    /// The data before the start of the window is no longer returned, except for what is already
+    /// waiting to be returned by [`Node::poll`]. Moving the start of the window backwards has no
+    /// effect.
+    ///
+    /// Has no effect if the download has finished or has been cancelled.
+    pub fn set_download_window(&mut self, id: DownloadId, window: Range<u64>) {
+        let Some(download) = self.downloads.get_mut(&id) else {
+            return;
+        };
+        let was_paused = download.window.is_empty();
+        download.window = download.window.start.max(window.start)..window.end;
+        if was_paused && !download.window.is_empty() {
+            // The time spent waiting for the user must not be blamed on the providers.
+            for transfer in download.transfers.values_mut() {
+                transfer.start = self.now;
+                transfer.received = 0;
+            }
+            set_timer(
+                &mut self.timers,
+                &mut download.timer,
+                Timer::Download(id),
+                Some(self.now),
+            );
+        }
+    }
+
+    /// Cancels a download. No [`Event::BlobData`] will be returned anymore for this download.
     ///
     /// # Panic
     ///
     /// Panics if the download has already been cancelled, or if [`Node::poll`] has already
-    /// returned the [`Event::BlobDownloaded`] of this download.
+    /// returned the end of the blob.
     pub fn cancel_download(&mut self, id: DownloadId) {
-        if self.remove_download(id) {
-            return;
-        }
-        let Some(index) = self
-            .events
-            .iter()
-            .position(|Event::BlobDownloaded { id: finished, .. }| *finished == id)
-        else {
-            panic!("the download has already finished or been cancelled")
-        };
-        self.events.remove(index);
+        let in_progress = self.remove_download(id);
+        let num_events = self.events.len();
+        self.events
+            .retain(|Event::BlobData { id: event_id, .. }| *event_id != id);
+        assert!(
+            in_progress || self.events.len() != num_events,
+            "the download has already finished or been cancelled"
+        );
     }
 
     /// Processes a UDP datagram that has been received.
@@ -791,7 +859,22 @@ impl Node {
                             unreachable!()
                         };
                         request.timer = None;
-                        self.finish_request(id, RequestOutcome::Failure);
+                        let is_paused = request.stream.is_some()
+                            && matches!(
+                                request.purpose,
+                                Purpose::Transfer(download_id) if self
+                                    .downloads
+                                    .get(&download_id)
+                                    .is_some_and(|download| download.window.is_empty())
+                            );
+                        self.finish_request(
+                            id,
+                            if is_paused {
+                                RequestOutcome::Paused
+                            } else {
+                                RequestOutcome::Failure
+                            },
+                        );
                     }
 
                     Timer::Slots => {
@@ -834,6 +917,11 @@ impl Node {
                             unreachable!()
                         };
                         download.timer = None;
+                        // If the download was paused, data might be waiting to be read.
+                        let transfers = download.transfers.keys().copied().collect::<Vec<_>>();
+                        for request_id in transfers {
+                            self.read_response(request_id);
+                        }
                         self.advance_download(id);
                     }
                 }
@@ -1101,94 +1189,7 @@ impl Node {
                 };
                 connection.last_used = self.now;
                 if let Some(request_id) = connection.requests.get(&stream).copied() {
-                    // Read as much as possible of the response.
-                    let Some(request) = self.requests.get_mut(&request_id) else {
-                        unreachable!()
-                    };
-                    let Some((connection_id, stream)) = request.stream else {
-                        unreachable!()
-                    };
-                    let Some(p2p_lib_quic::ConnectionMut::Established(mut connection)) =
-                        self.quic.connection_mut(connection_id)
-                    else {
-                        return;
-                    };
-                    let Some(mut stream) = connection.receive_stream(stream) else {
-                        return;
-                    };
-
-                    let max_blob_len = if let Purpose::Transfer(download_id) = request.purpose {
-                        let Some(download) = self.downloads.get(&download_id) else {
-                            unreachable!()
-                        };
-                        Some(download.max_len)
-                    } else {
-                        None
-                    };
-
-                    let mut buffer = [0; 4096];
-                    let outcome = loop {
-                        let len = match stream.read(&mut buffer) {
-                            p2p_lib_quic::ReadOutcome::Data(len) => len,
-                            p2p_lib_quic::ReadOutcome::Blocked => {
-                                set_timer(
-                                    &mut self.timers,
-                                    &mut request.timer,
-                                    Timer::Request(request_id),
-                                    Some(self.now.saturating_add(REQUEST_TIMEOUT)),
-                                );
-                                return;
-                            }
-                            p2p_lib_quic::ReadOutcome::Reset { .. } => {
-                                break RequestOutcome::Failure;
-                            }
-                            p2p_lib_quic::ReadOutcome::Finished => {
-                                break if max_blob_len.is_none() {
-                                    RequestOutcome::Response(core::mem::take(&mut request.received))
-                                } else if let Some(blob_len) = request.blob_len {
-                                    if request.received.len() == blob_len {
-                                        RequestOutcome::Response(core::mem::take(
-                                            &mut request.received,
-                                        ))
-                                    } else {
-                                        RequestOutcome::Misbehavior
-                                    }
-                                } else if request.received == [0] {
-                                    // The remote doesn't have the blob.
-                                    RequestOutcome::Failure
-                                } else {
-                                    RequestOutcome::Misbehavior
-                                };
-                            }
-                        };
-                        request.received.extend_from_slice(&buffer[..len]);
-
-                        if let Some(max_blob_len) = max_blob_len
-                            && request.blob_len.is_none()
-                            && let Some((header, _)) = request
-                                .received
-                                .split_first_chunk::<{ message::BLOB_HEADER_LEN }>()
-                        {
-                            let [tag, blob_len @ ..] = *header;
-                            match usize::try_from(u64::from_be_bytes(blob_len)) {
-                                Ok(blob_len) if tag == 1 && blob_len <= max_blob_len => {
-                                    request.blob_len = Some(blob_len);
-                                }
-                                _ => break RequestOutcome::Misbehavior,
-                            }
-                            request.received.drain(..message::BLOB_HEADER_LEN);
-                        }
-
-                        let max_len = match (max_blob_len, request.blob_len) {
-                            (None, _) => message::MAX_RESPONSE_LEN,
-                            (Some(_), None) => message::BLOB_HEADER_LEN,
-                            (Some(_), Some(blob_len)) => blob_len,
-                        };
-                        if request.received.len() > max_len {
-                            break RequestOutcome::Misbehavior;
-                        }
-                    };
-                    self.finish_request(request_id, outcome);
+                    self.read_response(request_id);
                 } else if connection.incoming.contains_key(&stream) {
                     self.read_incoming_request(connection_id, stream);
                 }
@@ -1215,6 +1216,131 @@ impl Node {
 
             p2p_lib_quic::Event::AddressValidationToken { .. } => {}
         }
+    }
+
+    /// Reads as much as possible of the response to a request, and finishes the request if the
+    /// response is complete. Has no effect if the request doesn't exist or hasn't been sent.
+    fn read_response(&mut self, request_id: u64) {
+        let Some(request) = self.requests.get_mut(&request_id) else {
+            return;
+        };
+        let Some((connection_id, stream)) = request.stream else {
+            return;
+        };
+        let Some(p2p_lib_quic::ConnectionMut::Established(mut connection)) =
+            self.quic.connection_mut(connection_id)
+        else {
+            return;
+        };
+        let Some(mut stream) = connection.receive_stream(stream) else {
+            return;
+        };
+
+        let mut buffer = [0; 4096];
+        let outcome = loop {
+            // While a download is paused, nothing is read, which eventually prevents the remote from
+            // sending more. The request ends with `RequestOutcome::Paused` if this lasts.
+            let is_paused = matches!(
+                request.purpose,
+                Purpose::Transfer(id)
+                    if self.downloads.get(&id).is_some_and(|download| download.window.is_empty())
+            );
+            let read_outcome = if is_paused {
+                p2p_lib_quic::ReadOutcome::Blocked
+            } else {
+                stream.read(&mut buffer)
+            };
+            let mut data = match read_outcome {
+                p2p_lib_quic::ReadOutcome::Data(len) => &buffer[..len],
+                p2p_lib_quic::ReadOutcome::Blocked => {
+                    set_timer(
+                        &mut self.timers,
+                        &mut request.timer,
+                        Timer::Request(request_id),
+                        Some(self.now.saturating_add(REQUEST_TIMEOUT)),
+                    );
+                    return;
+                }
+                p2p_lib_quic::ReadOutcome::Reset { .. } => break RequestOutcome::Failure,
+                // Transfers end as soon as the end of the blob is received.
+                p2p_lib_quic::ReadOutcome::Finished
+                    if matches!(request.purpose, Purpose::Transfer(_)) =>
+                {
+                    break RequestOutcome::Misbehavior;
+                }
+                p2p_lib_quic::ReadOutcome::Finished => {
+                    break RequestOutcome::Response(core::mem::take(&mut request.received));
+                }
+            };
+
+            let message::Request::GetBlob { hash, start } = request.message else {
+                request.received.extend_from_slice(data);
+                if request.received.len() > message::MAX_RESPONSE_LEN {
+                    break RequestOutcome::Misbehavior;
+                }
+                continue;
+            };
+            let Purpose::Transfer(download_id) = request.purpose else {
+                unreachable!()
+            };
+            if request.decoder.is_none() {
+                match data.split_off_first() {
+                    // The remote doesn't have the blob.
+                    Some(0) => break RequestOutcome::Failure,
+                    Some(1) => {}
+                    _ => break RequestOutcome::Misbehavior,
+                }
+            }
+            let decoder = request
+                .decoder
+                .get_or_insert_with(|| blob_hash::Decoder::new(hash.0, start));
+
+            let mut finished = false;
+            let result = loop {
+                let mut piece = match decoder.decode(&mut data) {
+                    Ok(Some(piece)) => piece,
+                    Ok(None) => break Ok(()),
+                    Err(err) => break Err(err),
+                };
+                let Some(download) = self.downloads.get_mut(&download_id) else {
+                    unreachable!()
+                };
+                let Some(transfer) = download.transfers.get_mut(&request_id) else {
+                    unreachable!()
+                };
+                let piece_len = u64::try_from(piece.data.len()).unwrap_or_else(|_| unreachable!());
+                transfer.received += piece_len;
+                let piece_end = piece.offset + piece_len;
+                finished = piece_end == piece.blob_len;
+                // Another transfer might already have received this piece, and the user might not be
+                // interested in it. The end of the blob is always returned, as it indicates that the
+                // download has succeeded.
+                if piece_end > download.window.start || finished {
+                    let offset = download.window.start.clamp(piece.offset, piece_end);
+                    piece.data.drain(
+                        ..usize::try_from(offset - piece.offset).unwrap_or_else(|_| unreachable!()),
+                    );
+                    download.window.start = download.window.start.max(piece_end);
+                    self.events.push_back(Event::BlobData {
+                        id: download_id,
+                        blob_len: piece.blob_len,
+                        offset,
+                        data: piece.data,
+                    });
+                }
+                if finished {
+                    break Ok(());
+                }
+            };
+            if finished {
+                self.remove_download(download_id);
+                return;
+            }
+            if result.is_err() {
+                break RequestOutcome::Misbehavior;
+            }
+        };
+        self.finish_request(request_id, outcome);
     }
 
     /// Returns the current TAI time, in milliseconds.
@@ -1421,7 +1547,7 @@ impl Node {
             };
             request.stream = None;
             request.received.clear();
-            request.blob_len = None;
+            request.decoder = None;
         }
         for request_id in connection.requests.into_values() {
             if has_other {
@@ -1470,7 +1596,7 @@ impl Node {
             purpose,
             stream: None,
             received: Vec::new(),
-            blob_len: None,
+            decoder: None,
             timer: None,
         };
         set_timer(
@@ -1650,18 +1776,17 @@ impl Node {
                     unreachable!()
                 };
                 match outcome {
-                    RequestOutcome::Response(blob)
-                        if *blake3::hash(&blob).as_bytes() == download.hash.0 =>
-                    {
-                        self.remove_download(download_id);
-                        self.events.push_back(Event::BlobDownloaded {
-                            id: download_id,
-                            blob,
-                        });
-                        return;
-                    }
-                    RequestOutcome::Response(_) | RequestOutcome::Misbehavior => {
+                    // Successful transfers don't go through this function.
+                    RequestOutcome::Response(_) => unreachable!(),
+                    RequestOutcome::Misbehavior => {
                         provider.state = DownloadProviderState::Banned;
+                    }
+                    RequestOutcome::Paused => {
+                        provider.state = DownloadProviderState::Ready;
+                        // This address is known to work.
+                        if let Some(source) = source {
+                            provider.addresses.push_front(source);
+                        }
                     }
                     RequestOutcome::Failure if request.stream.is_some() => {
                         provider.state = DownloadProviderState::Failed;
@@ -1804,17 +1929,14 @@ impl Node {
                 Vec::from([1])
             }
 
-            message::Request::GetBlob { hash } => {
+            message::Request::GetBlob { hash, start } => {
                 if let Some(provided) = self.provided.get(&hash) {
-                    blob = Some((hash, 0));
-                    let mut header = Vec::with_capacity(message::BLOB_HEADER_LEN);
-                    header.push(1);
-                    header.extend_from_slice(
-                        &u64::try_from(provided.blob.len())
-                            .unwrap_or_else(|_| unreachable!())
-                            .to_be_bytes(),
-                    );
-                    header
+                    blob = Some(OutgoingBlob {
+                        hash,
+                        piece: 0..0,
+                        encoder: blob_hash::Encoder::new(provided.tree.clone(), start),
+                    });
+                    Vec::from([1])
                 } else {
                     Vec::from([0])
                 }
@@ -1853,22 +1975,30 @@ impl Node {
         connection.last_used = self.now;
 
         if let Some(mut stream) = quic_connection.send_stream(stream_id) {
-            let written = stream.write(head);
-            head.drain(..written);
-            if !head.is_empty() {
-                return;
-            }
-            if let Some((hash, offset)) = blob {
-                let Some(provided) = self.provided.get(hash) else {
+            loop {
+                let written = stream.write(head);
+                head.drain(..written);
+                if !head.is_empty() {
+                    return;
+                }
+                let Some(blob) = blob else {
+                    break;
+                };
+                let Some(provided) = self.provided.get(&blob.hash) else {
                     // No longer provided.
                     stream.reset(0);
                     connection.incoming.remove(&stream_id);
                     return;
                 };
-                *offset += stream.write(&provided.blob[*offset..]);
-                if *offset < provided.blob.len() {
+                blob.piece.start += stream.write(&provided.blob[blob.piece.clone()]);
+                if !blob.piece.is_empty() {
                     return;
                 }
+                let Some(next) = blob.encoder.next() else {
+                    break;
+                };
+                *head = next.proof;
+                blob.piece = next.piece;
             }
             stream.finish();
         }
@@ -2103,12 +2233,34 @@ impl Node {
         };
         let hash = download.hash;
 
-        if let Some(provided) = self.provided.get(&hash)
-            && provided.blob.len() <= download.max_len
-        {
-            let blob = provided.blob.to_vec();
-            self.remove_download(id);
-            self.events.push_back(Event::BlobDownloaded { id, blob });
+        if download.window.is_empty() {
+            // The download continues when the user changes the window.
+            set_timer(
+                &mut self.timers,
+                &mut download.timer,
+                Timer::Download(id),
+                None,
+            );
+            return;
+        }
+
+        if let Some(provided) = self.provided.get(&hash) {
+            let blob_len = u64::try_from(provided.blob.len()).unwrap_or_else(|_| unreachable!());
+            let [start, end] =
+                [download.window.start, download.window.end].map(|offset| offset.min(blob_len));
+            // The blob is in memory, and thus its length fits in a `usize`.
+            let [data_start, data_end] = [start, end]
+                .map(|offset| usize::try_from(offset).unwrap_or_else(|_| unreachable!()));
+            self.events.push_back(Event::BlobData {
+                id,
+                blob_len,
+                offset: start,
+                data: provided.blob[data_start..data_end].to_vec(),
+            });
+            download.window.start = download.window.start.max(end);
+            if end == blob_len {
+                self.remove_download(id);
+            }
             return;
         }
 
@@ -2166,7 +2318,7 @@ impl Node {
             let num_slow = download
                 .transfers
                 .values()
-                .filter(|(_, start)| start.saturating_add(PATIENCE) <= self.now)
+                .filter(|transfer| transfer.start.saturating_add(PATIENCE) <= self.now)
                 .count();
             if num_slow >= 3 {
                 // Replace the slowest transfer, in order to prevent malicious providers from
@@ -2174,22 +2326,19 @@ impl Node {
                 let Some(slowest) = download
                     .transfers
                     .iter()
-                    .min_by_key(|(request_id, (_, start))| {
-                        let received = self
-                            .requests
-                            .get(*request_id)
-                            .map_or(0, |request| request.received.len());
-                        u128::try_from(received).unwrap_or_else(|_| unreachable!()) * 1000
-                            / self.now.saturating_sub(*start).as_millis().max(1)
+                    .min_by_key(|(_, transfer)| {
+                        u128::from(transfer.received) * 1000
+                            / self.now.saturating_sub(transfer.start).as_millis().max(1)
                     })
                     .map(|(request_id, _)| *request_id)
                 else {
                     unreachable!()
                 };
-                let Some((slow_node, _)) = download.transfers.remove(&slowest) else {
+                let Some(slow_transfer) = download.transfers.remove(&slowest) else {
                     unreachable!()
                 };
-                let Some(slow_provider) = download.providers.get_mut(&slow_node) else {
+                let Some(slow_provider) = download.providers.get_mut(&slow_transfer.provider)
+                else {
                     unreachable!()
                 };
                 slow_provider.state = DownloadProviderState::Failed;
@@ -2206,16 +2355,24 @@ impl Node {
             } else {
                 provider.addresses.pop_front()
             };
+            let start = download.window.start;
             let request_id = self.send_request(
                 node,
                 address,
-                message::Request::GetBlob { hash },
+                message::Request::GetBlob { hash, start },
                 Purpose::Transfer(id),
             );
             let Some(download) = self.downloads.get_mut(&id) else {
                 unreachable!()
             };
-            download.transfers.insert(request_id, (node, self.now));
+            download.transfers.insert(
+                request_id,
+                Transfer {
+                    provider: node,
+                    start: self.now,
+                    received: 0,
+                },
+            );
         }
 
         let Some(download) = self.downloads.get_mut(&id) else {
@@ -2224,7 +2381,7 @@ impl Node {
         let wake_up = download
             .transfers
             .values()
-            .map(|(_, start)| start.saturating_add(PATIENCE))
+            .map(|transfer| transfer.start.saturating_add(PATIENCE))
             .chain((!download.looking_up).then_some(download.next_lookup))
             .filter(|time| *time > self.now)
             .min();

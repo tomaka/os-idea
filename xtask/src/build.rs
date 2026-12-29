@@ -29,7 +29,8 @@ pub struct BuildOutput {
     pub gpu_libraries: PathBuf,
     /// Path to the directory containing the firmware of the GPUs.
     pub firmware: PathBuf,
-    /// List of Wasm programs to include at the root.
+    /// List of Wasm programs to include at the root, with their hashes as calculated by
+    /// [`blob_hash::Tree`].
     pub wasm_programs: Vec<([u8; 32], PathBuf)>,
 }
 
@@ -116,7 +117,7 @@ pub fn build(
         )
     });
     wasm_programs.push((
-        *blake3::hash(&p2p_server_starter_wasm).as_bytes(),
+        *blob_hash::Tree::new(&p2p_server_starter_wasm).hash(),
         p2p_server_starter_path,
     ));
 

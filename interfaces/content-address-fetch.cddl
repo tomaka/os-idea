@@ -12,13 +12,14 @@ message =
 ; source provides the payload, which might never happen.
 fetch-request = [
     tag: 0x04d6bdff70871b7d,
-    ; BLAKE3 hash of the payload.
+    ; Hash of the payload. This is the root of a Merkle tree of BLAKE3 hashes, whose exact definition
+    ; is in the documentation of the `blob-hash` library.
     hash: bytes .size 32,
 ]
 
 fetch-response = [
     tag: 0x51f66e02159d1a4a,
-    ; The handler of this interface has verified that the BLAKE3 hash of the payload is the one that
-    ; was requested.
+    ; The handler of this interface has verified that the hash of the payload is the one that was
+    ; requested.
     payload: bytes,
 ]

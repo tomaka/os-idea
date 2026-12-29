@@ -25,7 +25,7 @@
 //!
 //! Each program has the following fields:
 //!
-//! - `hash`: BLAKE3 hash of the Wasm binary.
+//! - `hash`: Hash of the Wasm binary, as calculated by the `blob-hash` library.
 //! - `interfaces`: Table containing, for each interface that the program uses, the program that
 //!   handles it. The keys are the hashes of the interfaces. Can be omitted if the program doesn't
 //!   use any interface.
@@ -71,7 +71,7 @@ pub struct Document {
 pub struct Program {
     /// Location of the name of the program.
     pub name_span: Range<usize>,
-    /// BLAKE3 hash of the Wasm binary of the program.
+    /// Hash of the Wasm binary of the program, as calculated by the `blob-hash` library.
     pub hash: [u8; 32],
     /// Location of the value of [`Program::hash`].
     pub hash_span: Range<usize>,
