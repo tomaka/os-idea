@@ -28,7 +28,8 @@ pub struct ExecutorInterface {
     native_public_key: [u8; 32],
     /// Programs that have been started or registered by a user that is still alive, indexed by
     /// public key. All the external programs that are registered in the executor are in this list.
-    // TODO: programs that have been started aren't removed when they terminate, but only when their owner does
+    // TODO: programs that have been started aren't removed when they terminate, but only when their
+    // owner does
     programs: hashbrown::HashMap<[u8; 32], Program, fnv::FnvBuildHasher>,
 }
 
@@ -91,9 +92,9 @@ impl ExecutorInterface {
         }
     }
 
-    /// Must be called when a user of the interface is destroyed. Unregisters all the external
-    /// programs of this user and forgets about its requests. The programs that it has started
-    /// continue running.
+    /// Must be called when a user of the interface is destroyed. Terminates all the programs that
+    /// this user has started, unregisters all its external programs, and forgets about its
+    /// requests.
     pub fn user_terminated(
         &mut self,
         executor: &executor::Executor<Mmap, Mmap, Mmap>,
@@ -103,8 +104,10 @@ impl ExecutorInterface {
             if program.owner != *user {
                 return true;
             }
-            if let ProgramKind::External { .. } = program.kind {
-                executor.unregister_external_program(public_key);
+            match program.kind {
+                // Does nothing if the program has already terminated.
+                ProgramKind::Local => executor.terminate_instance(public_key),
+                ProgramKind::External { .. } => executor.unregister_external_program(public_key),
             }
             false
         });
@@ -515,7 +518,11 @@ mod tests {
         // Native interfaces used by the programs that have been started since the last time that
         // the executor has run.
         let mut expected_connections = Vec::new();
-        // Number of programs started since the last time that the executor has run.
+        // Programs started since the last time that the executor has run, that haven't been
+        // terminated in the meantime, and that send a request on a native interface.
+        let mut expected_requests = Vec::<[u8; 32]>::new();
+        // Number of programs started since the last time that the executor has run, including the
+        // ones terminated in the meantime.
         let mut num_started = 0;
         // Number of times each outcome has happened.
         let mut num_outcomes = [0usize; 12];
@@ -529,9 +536,14 @@ mod tests {
             let random = rng.to_le_bytes();
             let user = [0x10 + random[5] % 3; 32];
 
-            // From time to time, terminate a user. Its local programs continue running.
+            // From time to time, terminate a user.
             if random[6] < 4 {
                 interface_state.user_terminated(&executor, &user);
+                expected_requests.retain(|key| {
+                    programs
+                        .iter()
+                        .any(|(program, owner, _, _)| program == key && *owner != user)
+                });
                 programs.retain(|(_, owner, _, _)| *owner != user);
                 num_outcomes[0] += 1;
                 continue;
@@ -540,6 +552,7 @@ mod tests {
             // From time to time, run the executor, which terminates all the local programs.
             if random[6] < 12 {
                 let mut connections = Vec::new();
+                let mut requests = Vec::new();
                 let mut num_ran = 0;
                 loop {
                     match executor.run() {
@@ -548,6 +561,7 @@ mod tests {
                         executor::RunOutcome::NativeUserConnected { interface, user } => {
                             connections.push((interface, user));
                         }
+                        executor::RunOutcome::NativeRequest { sender, .. } => requests.push(sender),
                         executor::RunOutcome::NativeUserTerminated { .. }
                         | executor::RunOutcome::ExternalMessageReady { .. } => {}
                         _ => panic!(),
@@ -555,6 +569,10 @@ mod tests {
                 }
                 // Only the programs that have been successfully started exist in the executor.
                 assert_eq!(num_ran, core::mem::take(&mut num_started));
+                // The programs whose user has terminated don't run.
+                requests.sort_unstable();
+                expected_requests.sort_unstable();
+                assert_eq!(requests, core::mem::take(&mut expected_requests));
                 // The same external program can be registered multiple times in a row.
                 connections.sort_unstable();
                 expected_connections.sort_unstable();
@@ -699,7 +717,7 @@ mod tests {
                 continue;
             }
 
-            // Module with one imported function per interface, and an empty `main` function.
+            // Module with one imported function per interface, and a `main` function.
             let mut wasm = b"\0asm\x01\0\0\0".to_vec();
             // Types: `(i32, i32, i32) -> ()` and `() -> ()`.
             wasm.extend([1, 10, 2, 0x60, 3, 0x7f, 0x7f, 0x7f, 0, 0x60, 0, 0]);
@@ -722,7 +740,15 @@ mod tests {
             wasm.extend([7, 8, 1, 4]);
             wasm.extend(b"main");
             wasm.extend([0, num_imports]);
-            wasm.extend([10, 4, 1, 2, 0, 0x0b]);
+            // If possible, `main` sends a request on an interface handled natively.
+            let sends_request = used.first().is_some_and(|interface| {
+                interfaces.get(&[*interface; 32]) == Some(&NATIVE_PUBLIC_KEY)
+            });
+            if sends_request {
+                wasm.extend([10, 12, 1, 10, 0, 0x41, 0, 0x41, 0, 0x41, 0, 0x10, 0, 0x0b]);
+            } else {
+                wasm.extend([10, 4, 1, 2, 0, 0x0b]);
+            }
             let truncated = random[7] < 16;
             if truncated {
                 wasm.pop();
@@ -802,6 +828,9 @@ mod tests {
                     );
                     programs.push((response.program, user, false, true));
                     num_started += 1;
+                    if sends_request {
+                        expected_requests.push(response.program);
+                    }
                     expected_connections.extend(
                         used.iter()
                             .map(|interface| [*interface; 32])

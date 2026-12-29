@@ -157,8 +157,8 @@ enum ReadyStatus {
     MessageDelivered,
     /// The instance is suspended in a call to an imported function of type
     /// [`ModuleImport::WaitForMessage`], [`ModuleImport::WaitForResponse`], or
-    /// [`ModuleImport::WaitForInterfaceMessage`]. Unless the instance is parked, a message that
-    /// matches the filter is ready to be delivered to it, either in [`Instance::undelivered`] or
+    /// [`ModuleImport::WaitForInterfaceMessage`]. Unless the instance is parked or must terminate, a
+    /// message that matches the filter is ready to be delivered to it, either in [`Instance::undelivered`] or
     /// in the queue of its [`Mailbox`].
     WaitingForMessage {
         /// Messages that the instance is waiting for.
@@ -205,8 +205,14 @@ struct Mailbox<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocat
 
 /// See [`Mailbox::owner`].
 enum MailboxOwner<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
-    /// The instance owning the mailbox is either in [`Executor::ready`] or being executed.
-    Running,
+    /// The instance owning the mailbox is either in [`Executor::ready`], or being executed, or
+    /// suspended sending a message that hasn't been received yet, in which case it is in the
+    /// [`DeliverySource::Instance`] of this message.
+    Running {
+        /// `true` if [`Executor::terminate_instance`] has been called. The instance must be
+        /// destroyed instead of being run.
+        terminate: bool,
+    },
     /// The instance owning the mailbox is suspended in a call to an imported function of type
     /// [`ModuleImport::WaitForMessage`], [`ModuleImport::WaitForResponse`], or
     /// [`ModuleImport::WaitForInterfaceMessage`], and hasn't received any message that matches the
@@ -339,6 +345,9 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// itself, sends a message on an interface implemented natively, returns from its `main`
     /// function, or fails. In the last two cases, the instance is destroyed.
     ///
+    /// If [`Executor::terminate_instance`] has been called for this instance, it is destroyed
+    /// without being run.
+    ///
     /// Before that, if an instance that uses an interface implemented natively has been created
     /// or destroyed, or if an external program has received a message or has sent a message on an
     /// interface implemented natively, returns the corresponding outcome instead, without running
@@ -358,6 +367,15 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         else {
             return RunOutcome::Idle;
         };
+
+        let must_terminate = matches!(
+            *instance.mailbox.owner.lock(),
+            MailboxOwner::Running { terminate: true }
+        );
+        if must_terminate {
+            self.destroy(instance);
+            return RunOutcome::Ran;
+        }
 
         let mut outcome = match status {
             ReadyStatus::NotStarted => instance.vm.call("main", &[]),
@@ -604,7 +622,10 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                                 buffer_ptr,
                                 buffer_len,
                             };
-                            if instance.find_message(&filter).is_none() {
+                            // If the instance must terminate, the next call to `run` destroys it.
+                            if !matches!(*owner, MailboxOwner::Running { terminate: true })
+                                && instance.find_message(&filter).is_none()
+                            {
                                 *owner = MailboxOwner::Parked(ReadyInstance { instance, status });
                             } else {
                                 self.ready.push(ReadyInstance { instance, status });
@@ -694,11 +715,11 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
 
         mailbox.queue.push(delivery);
         match &mut *owner {
-            MailboxOwner::Running => {}
+            MailboxOwner::Running { .. } => {}
             MailboxOwner::Parked(_) if !is_waited_for => {}
             MailboxOwner::Parked(_) => {
                 let MailboxOwner::Parked(parked) =
-                    core::mem::replace(&mut *owner, MailboxOwner::Running)
+                    core::mem::replace(&mut *owner, MailboxOwner::Running { terminate: false })
                 else {
                     unreachable!()
                 };
@@ -791,6 +812,35 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 }
             }
             DeliverySource::Host { .. } => {}
+        }
+    }
+
+    /// Makes the instance whose public key is `public_key` terminate, no matter what it is doing.
+    /// This has the same consequences as if its execution had failed.
+    ///
+    /// The instance is destroyed by a later call to [`Executor::run`], and doesn't execute any code
+    /// in the meantime, except if it is currently being run by a different thread. If the instance
+    /// is suspended sending a message to another instance or to an external program, it is only
+    /// destroyed once this message has been received, or once the recipient has terminated.
+    ///
+    /// Does nothing if there is no such instance, or if it is an external program.
+    pub fn terminate_instance(&self, public_key: &[u8; 32]) {
+        let Some(mailbox) = self.mailboxes.lock().get(public_key).map(Arc::clone) else {
+            return;
+        };
+
+        let mut owner = mailbox.owner.lock();
+        match &mut *owner {
+            MailboxOwner::Running { terminate } => *terminate = true,
+            MailboxOwner::Parked(_) => {
+                let MailboxOwner::Parked(parked) =
+                    core::mem::replace(&mut *owner, MailboxOwner::Running { terminate: true })
+                else {
+                    unreachable!()
+                };
+                self.ready.push(parked);
+            }
+            MailboxOwner::External { .. } | MailboxOwner::Destroyed => {}
         }
     }
 
@@ -1789,7 +1839,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         let mailbox = Arc::new(Mailbox {
             public_key: self.public_key,
             queue: crossbeam_queue::SegQueue::new(),
-            owner: spin::Mutex::new(MailboxOwner::Running),
+            owner: spin::Mutex::new(MailboxOwner::Running { terminate: false }),
         });
         mailboxes.insert(self.public_key, Arc::clone(&mailbox));
 

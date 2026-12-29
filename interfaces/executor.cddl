@@ -17,8 +17,8 @@
 ; started with `start-request` and the external programs that it has registered with
 ; `new-program-request`. The programs of the other users are treated as if they didn't exist.
 ;
-; When a user terminates, the external programs that it has registered terminate as well, while the
-; programs that it has started continue running.
+; When a user terminates, all its programs terminate as well, both the ones that it has started and
+; the external programs that it has registered.
 ;
 ; Every message and every response starts with a tag that identifies its type. Tags are unique
 ; across the whole interface.

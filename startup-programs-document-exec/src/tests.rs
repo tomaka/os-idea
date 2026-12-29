@@ -19,12 +19,15 @@ fn fuzz() {
         failure_response: Option<executor::StartResponse>,
         /// Messages waiting to be delivered by `wait_for_message`.
         messages: VecDeque<Vec<u8>>,
+        /// `true` if the program has called `wait_for_message` while no message was going to be
+        /// delivered, and is thus waiting forever.
+        waiting_forever: bool,
     }
 
     // State of the xorshift random number generator.
     let mut rng = 0x2545_f491_4f6c_dd1du64;
-    // Number of documents that have been rejected, whose program has trapped, and whose
-    // program has succeeded.
+    // Number of documents that have been rejected, whose program has failed to start another
+    // program, and whose program has started all the other ones.
     let mut num_outcomes = [0; 3];
 
     for _ in 0..500 {
@@ -190,16 +193,19 @@ fn fuzz() {
             .func_wrap(
                 "interface",
                 "wait_for_message",
-                |mut caller: wasmi::Caller<'_, State>, ptr: u32, len: u32| -> u32 {
+                |mut caller: wasmi::Caller<'_, State>,
+                 ptr: u32,
+                 len: u32|
+                 -> Result<u32, wasmi::Error> {
                     let memory = caller
                         .get_export("memory")
                         .and_then(wasmi::Extern::into_memory)
                         .unwrap_or_else(|| panic!());
-                    let message = caller
-                        .data_mut()
-                        .messages
-                        .pop_front()
-                        .unwrap_or_else(|| panic!());
+                    let Some(message) = caller.data_mut().messages.pop_front() else {
+                        // Stop the execution.
+                        caller.data_mut().waiting_forever = true;
+                        return Err(wasmi::Error::new("waiting forever"));
+                    };
                     let message_len = u32::try_from(message.len()).unwrap_or_else(|_| panic!());
                     assert!(message_len <= len);
                     memory
@@ -209,7 +215,7 @@ fn fuzz() {
                             &message,
                         )
                         .unwrap_or_else(|err| panic!("{err}"));
-                    message_len
+                    Ok(message_len)
                 },
             )
             .unwrap_or_else(|err| panic!("{err}"));
@@ -219,16 +225,18 @@ fn fuzz() {
             .unwrap_or_else(|err| panic!("{err}"))
             .call(&mut store, ());
 
+        // The program never returns nor traps by itself.
+        assert!(result.is_err());
+        assert!(store.data().waiting_forever);
+
         let started = &store.data().started;
         if let Some(failure) = failure {
-            assert!(result.is_err());
             // Nothing is started after a failure.
             assert_eq!(started.len(), failure + 1);
             num_outcomes[1] += 1;
             continue;
         }
 
-        result.unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(started.len(), num_programs);
         for (index, interfaces) in expected.iter().enumerate() {
             let Some(executor::StartRequest {
