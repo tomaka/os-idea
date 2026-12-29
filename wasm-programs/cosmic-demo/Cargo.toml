@@ -1,0 +1,9 @@
+[package]
+name = "cosmic-demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cosmic-redshirt = { path = "../cosmic-redshirt" }
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "a5384bcb2d12bd392304f62f4f6c71934451aec8", default-features = false }

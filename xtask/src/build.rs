@@ -50,8 +50,8 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/vulkan.c
 /// `p2p_private_key` is the Ed25519 private key of the peer-to-peer server, and `p2p_udp_port` the
 /// UDP port that it listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
 /// contacts, and can contain the server itself. `include_graphical` indicates whether to include and
-/// start the `compositor` and `doom` programs, which are useless on a server. Building the same code
-/// twice with the same parameters gives the same outputs.
+/// start the `compositor`, `cosmic-demo`, and `doom` programs, which are useless on a server.
+/// Building the same code twice with the same parameters gives the same outputs.
 ///
 /// # Panic
 ///
@@ -90,6 +90,7 @@ pub fn build(
     if !include_graphical {
         wasm_programs.retain(|(_, path)| {
             path.file_stem() != Some(OsStr::new("compositor"))
+                && path.file_stem() != Some(OsStr::new("cosmic-demo"))
                 && path.file_stem() != Some(OsStr::new("doom"))
         });
     }
@@ -134,6 +135,11 @@ pub fn build(
             &[][..],
         ),
         (
+            "cosmic-demo",
+            &[random::HASH, realtime_clock::HASH, test::HASH, timer::HASH][..],
+            &[(input::HASH, "compositor"), (vulkan::HASH, "compositor")][..],
+        ),
+        (
             "doom",
             &[realtime_clock::HASH, test::HASH, timer::HASH][..],
             &[(input::HASH, "compositor"), (vulkan::HASH, "compositor")][..],
@@ -162,7 +168,7 @@ pub fn build(
         ("test", &[test::HASH][..], &[][..]),
         ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
     ] {
-        if matches!(name, "compositor" | "doom") && !include_graphical {
+        if matches!(name, "compositor" | "cosmic-demo" | "doom") && !include_graphical {
             continue;
         }
         let Some((hash, _)) = wasm_programs
