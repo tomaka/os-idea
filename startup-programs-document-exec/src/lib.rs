@@ -14,6 +14,7 @@ mod tests;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
+    string::String,
     vec::Vec,
 };
 use core::{fmt, ops::Range};
@@ -31,7 +32,8 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/init-sta
 /// the program that handles the `init-startup` interface.
 ///
 /// If the document contains a `programs-fetch-handler`, this program is set as the handler of the
-/// `content-address-fetch` interface of the system right after having been started.
+/// `content-address-fetch` interface of the system, right after this program and the ones of its
+/// `after` field have been started.
 ///
 /// The generated program asks for the public key of the system, as it isn't known ahead of time. It
 /// then starts the programs one by one, each program being started after the ones
@@ -78,6 +80,16 @@ pub fn build_init2(
     // For each program, or `None` for the system, offsets in `memory` where its public key must be
     // written.
     let mut public_key_offsets = BTreeMap::<Option<&str>, Vec<usize>>::new();
+    // Set to `None` once the request that sets the handler is in the list.
+    let mut fetch_handler = document.programs_fetch_handler.as_ref();
+    // Names of the programs that must be started before setting the handler.
+    let mut remaining = fetch_handler
+        .iter()
+        .flat_map(|handler| {
+            core::iter::once(&handler.name).chain(handler.after.iter().map(|(name, _)| name))
+        })
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
     for (name, program) in &programs {
         let mut interfaces = BTreeMap::new();
         for (interface, binding) in &program.interfaces {
@@ -114,10 +126,10 @@ pub fn build_init2(
                 .push(start + offset);
         }
 
-        if document
-            .programs_fetch_handler
-            .as_ref()
-            .is_some_and(|handler| handler.name == *name)
+        // The handler is set once all the necessary programs have been started.
+        remaining.remove(name);
+        if remaining.is_empty()
+            && let Some(handler) = fetch_handler.take()
         {
             let start = memory.len();
             init_startup::SetProgramsFetchHandlerRequest {
@@ -128,7 +140,7 @@ pub fn build_init2(
             requests.push((Request::SetProgramsFetchHandler, start..memory.len()));
             // The public key is the last field.
             public_key_offsets
-                .entry(Some(name))
+                .entry(Some(&handler.name))
                 .or_default()
                 .push(memory.len() - 32);
         }

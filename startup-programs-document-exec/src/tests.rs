@@ -57,10 +57,24 @@ fn fuzz() {
         let mut document = String::new();
         let fetch_handler =
             (picks[4] % 2 == 0 && num_programs != 0).then(|| picks[5] % num_programs);
+        // Programs that must be started before the handler is set, including the handler itself.
+        let mut fetch_programs = BTreeSet::new();
         if let Some(index) = fetch_handler {
+            let after = [picks[2], picks[3], picks[7]]
+                .into_iter()
+                .take(picks[5] / 16 % 4)
+                .map(|pick| pick % num_programs)
+                .collect::<Vec<_>>();
+            fetch_programs.insert(index);
+            fetch_programs.extend(after.iter().copied());
+            let after = after
+                .iter()
+                .map(|index| format!("\"p{:03}\"", 999 - index))
+                .collect::<Vec<_>>();
             document.push_str(&format!(
-                "programs-fetch-handler = \"p{:03}\"\n",
-                999 - index
+                "[programs-fetch-handler]\nname = \"p{:03}\"\nafter = [{}]\n",
+                999 - index,
+                after.join(", ")
             ));
         }
         document.push_str("[programs]\n");
@@ -311,16 +325,24 @@ fn fuzz() {
 
         let started = &store.data().started;
         if let Some((public_key, num_started)) = store.data().fetch_handler {
-            // Set right after having been started.
             let Some(index) = fetch_handler else { panic!() };
-            assert_eq!(
-                started[num_started - 1].hash,
-                *blake3::hash(&index.to_le_bytes()).as_bytes()
-            );
+            // Position in `started` of each of the necessary programs.
+            let positions = fetch_programs
+                .iter()
+                .map(|index| {
+                    let position = started[..num_started]
+                        .iter()
+                        .position(|request| blake3::hash(&index.to_le_bytes()) == request.hash)
+                        .unwrap_or_else(|| panic!("{document}"));
+                    (*index, position)
+                })
+                .collect::<BTreeMap<_, _>>();
             assert_eq!(
                 public_key,
-                *blake3::hash(format!("key {}", num_started - 1).as_bytes()).as_bytes()
+                *blake3::hash(format!("key {}", positions[&index]).as_bytes()).as_bytes()
             );
+            // Set as soon as all the necessary programs have been started.
+            assert_eq!(positions.values().max(), Some(&(num_started - 1)));
             if store.data().fail_fetch_handler {
                 assert_eq!(
                     err.as_trap_code(),
