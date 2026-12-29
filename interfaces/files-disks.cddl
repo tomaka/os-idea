@@ -1,0 +1,533 @@
+; Gives access to the disks of the machine, and to the files that they contain.
+;
+; Any number of programs can use this interface. All of them see the same disks and the same files,
+; including the ones of the system itself.
+;
+; There is no concept of mounting or unmounting. The files of a filesystem can be accessed as soon
+; as the disk is connected, and the user can disconnect a disk at any time.
+;
+; The messages about the same disk are processed one by one, in the order in which they are sent.
+; The messages about different disks are processed in parallel, and a slow disk doesn't delay the
+; other ones.
+;
+; Every message, every response, and every event starts with a tag that identifies its type. This
+; tag is the xxHash64, with a seed of 0, of its name in this document.
+
+message =
+    [ list-disks-request, list-disks-response ] /
+    [ get-filesystem-usage-request, get-filesystem-usage-response ] /
+    [ flush-request, flush-response ] /
+    [ list-directory-request, list-directory-response ] /
+    [ get-metadata-request, get-metadata-response ] /
+    [ read-file-request, read-file-response ] /
+    [ write-file-request, write-file-response ] /
+    [ resize-file-request, resize-file-response ] /
+    [ create-file-request, create-file-response ] /
+    [ create-directory-request, create-directory-response ] /
+    [ remove-request, remove-response ] /
+    [ rename-request, rename-response ] /
+    [ watch-directory-request, watch-directory-response ] /
+    [ next-directory-events-request, next-directory-events-response ] /
+    unwatch-directory-notification
+
+; Response to a request that has succeeded and that doesn't return anything.
+success = [
+    tag: 0x6d28ab33201fe964,
+]
+
+; Response to a request that has failed.
+failure = [
+    tag: 0x7808f6ccf4921d07,
+    reason: failure-reason,
+]
+
+failure-reason =
+    filesystem-not-found /
+    filesystem-not-supported /
+    not-found /
+    already-exists /
+    not-a-file /
+    not-a-directory /
+    directory-not-empty /
+    invalid-name /
+    read-only /
+    no-space-left /
+    file-too-large /
+    disk-error /
+    other-failure
+
+; The filesystem doesn't exist, or its disk has been disconnected. If the disk has been disconnected
+; while a request was being processed, the request might nonetheless have had an effect.
+filesystem-not-found = [
+    tag: 0x24871c986ea19cdd,
+]
+
+; The system doesn't know how to access the files of this filesystem. See the `is-supported` field
+; of `filesystem`.
+filesystem-not-supported = [
+    tag: 0x7a385417188b7001,
+]
+
+; There is nothing at the given path.
+not-found = [
+    tag: 0x8b2061de6b095911,
+]
+
+; There is already something at the given path.
+already-exists = [
+    tag: 0x23ee5ee4036caff0,
+]
+
+; The path designates something else than a file.
+not-a-file = [
+    tag: 0x2abc2f1886a2e9ba,
+]
+
+; The path, or one of its parents, designates something else than a directory.
+not-a-directory = [
+    tag: 0x9cca0df417d21764,
+]
+
+; The directory can't be removed or replaced, as it isn't empty.
+directory-not-empty = [
+    tag: 0xd518d4d5d87b94d2,
+]
+
+; One of the names of the path isn't allowed, or the path is too long. See `path`.
+invalid-name = [
+    tag: 0x95eba16354d67236,
+]
+
+; The filesystem, or this file in particular, can't be modified.
+read-only = [
+    tag: 0xd38b106f8f6194a9,
+]
+
+no-space-left = [
+    tag: 0xfc102e09b0c46877,
+]
+
+; The filesystem doesn't support files of this size.
+file-too-large = [
+    tag: 0x8941aaba464822a2,
+]
+
+; The disk has failed to read or write some data, or the filesystem is corrupted.
+disk-error = [
+    tag: 0xbc21c9e15beab577,
+]
+
+; Any other reason, for example a lack of memory.
+other-failure = [
+    tag: 0x241baeb393870ae3,
+]
+
+
+; # Disks
+
+; Asks for the list of disks, alongside with their partitions and filesystems.
+;
+; In order to be notified of the changes, a program sends a first request where `known-version` is
+; `nil`, then each time a response arrives sends another request that contains the version found in
+; that response. No change can be missed.
+list-disks-request = [
+    tag: 0x4ab85af2cf111303,
+    ; If `nil`, the request is answered immediately. Otherwise, it is answered as soon as the
+    ; version of the list is different from this value, which might already be the case.
+    known-version: uint / nil,
+]
+
+list-disks-response = [
+    tag: 0x77915843aa631135,
+    ; Changes every time that something in the list changes.
+    version: uint,
+    ; In the order in which they have been connected. A disk only appears once its content has been
+    ; examined, which can take several seconds after it has been connected.
+    disks: [ * disk ],
+]
+
+; Hard drive, SSD, USB stick, CD-ROM drive, memory card reader, and so on.
+disk = [
+    ; Uniquely identifies the disk. Never reused, even if the disk is disconnected then connected
+    ; again.
+    id: uint,
+    kind: disk-kind,
+    ; Name of the manufacturer and of the model, suitable for being shown to the user. Can be empty.
+    name: tstr,
+    ; `nil` if the disk is a drive that is currently empty, for example a CD-ROM drive without any
+    ; disc.
+    medium: medium / nil,
+]
+
+disk-kind =
+    hard-drive /
+    solid-state-drive /
+    usb-drive /
+    optical-drive /
+    memory-card /
+    floppy-drive
+
+; Hard drive that isn't connected through USB. Also used if the kind of disk isn't known.
+hard-drive = [
+    tag: 0x64dc8f79a7035093,
+]
+
+; Solid-state drive that isn't connected through USB.
+solid-state-drive = [
+    tag: 0x8b2f8e11fe1c55c6,
+]
+
+; Any disk connected through USB that isn't an optical drive. For example a USB stick, an external
+; hard drive, or a memory card reader.
+usb-drive = [
+    tag: 0x5cc8b3a64ce9c007,
+]
+
+; CD, DVD, or Blu-ray drive, no matter how it is connected.
+optical-drive = [
+    tag: 0x18b4b97d91fc6d6a,
+]
+
+; Memory card, or memory of the same type that is soldered to the machine.
+memory-card = [
+    tag: 0xebf89f64460181f9,
+]
+
+floppy-drive = [
+    tag: 0x0236add8995a29ba,
+]
+
+; What stores the data. Can only be separated from the disk if it is a drive for removable media.
+medium = [
+    ; In bytes.
+    size: uint,
+    ; If `true`, nothing can be modified, for example because of a physical switch.
+    is-read-only: bool,
+    ; Filesystem that starts at the beginning of the medium, outside of any partition. Can
+    ; exist at the same time as partitions, in which case they typically contain the same files.
+    filesystem: filesystem / nil,
+    ; Ordered by number.
+    partitions: [ * partition ],
+]
+
+partition = [
+    ; Number of the partition within the partition table. Not necessarily consecutive.
+    number: uint .size 4,
+    ; Position of the start of the partition, in bytes.
+    offset: uint,
+    ; In bytes.
+    size: uint,
+    ; Name found in the partition table. Empty if there is none. This is different from the label
+    ; of the filesystem.
+    name: tstr,
+    ; `nil` if the content of the partition isn't recognized.
+    filesystem: filesystem / nil,
+]
+
+filesystem = [
+    ; Identifies the filesystem in the other messages. Never reused, even if the disk is
+    ; disconnected then connected again.
+    id: uint,
+    ; One of `btrfs`, `exfat`, `ext` (which includes ext2, ext3, and ext4), `fat`, `iso9660`, `ntfs`,
+    ; `udf`, or `xfs`. Other values might be added in the future.
+    format: tstr,
+    ; Chosen by the user. Can be empty.
+    label: tstr,
+    ; Identifier that is stored in the filesystem itself when it is created. Makes it possible to
+    ; recognize a filesystem that has been disconnected then connected again. The length depends on
+    ; the format. Empty if there is none. Isn't guaranteed to be unique, for example if a disk has
+    ; been copied.
+    uuid: bytes,
+    ; If `false`, all the requests that concern this filesystem fail.
+    is-supported: bool,
+]
+
+get-filesystem-usage-request = [
+    tag: 0x651f7ffa143c391d,
+    ; Identifier of the filesystem.
+    filesystem: uint,
+]
+
+get-filesystem-usage-response = filesystem-usage / failure
+
+filesystem-usage = [
+    tag: 0x1b4586e02a7038fb,
+    ; In bytes.
+    total-size: uint,
+    ; Number of bytes that can still be written. This is only an estimation.
+    available-size: uint,
+    ; If `true`, nothing can be modified. This can be the case even if the medium isn't read-only,
+    ; for example if the filesystem is damaged, or is the one that the system has started from.
+    is-read-only: bool,
+]
+
+; Waits until all the modifications that have already been made to a filesystem are physically
+; written on the disk, and thus can't be lost if the machine loses power or if the disk is
+; disconnected. This otherwise happens automatically after a few seconds without any request.
+flush-request = [
+    tag: 0xb1757865de360a79,
+    filesystem: uint,
+]
+
+flush-response = success / failure
+
+
+; # Files and directories
+
+; Path of a file or directory within its filesystem. Contains the name of each of the parent
+; directories, starting from the root, then the name of the file or directory itself. Empty for the
+; root directory.
+;
+; A name can't be empty, can't be `.` or `..`, and can't contain any `/` or null character. Depending
+; on the format of the filesystem, there are other restrictions, and names that only differ by their
+; casing can designate the same file.
+;
+; Symbolic links are automatically followed, and can't lead outside of the filesystem. The exceptions
+; are the last name of the path in `remove-request` and `rename-request`, where the link itself is
+; concerned, and in `create-file-request` and `create-directory-request`, where a link counts as
+; something that already exists.
+path = [ * tstr ]
+
+; Asks for everything that a directory contains.
+list-directory-request = [
+    tag: 0xcbf7451bab6b1014,
+    filesystem: uint,
+    path: path,
+]
+
+list-directory-response = directory-content / failure
+
+directory-content = [
+    tag: 0x6927583037647271,
+    ; In no particular order. The names that aren't valid UTF-8 can't be represented, and are left
+    ; out.
+    entries: [ * directory-entry ],
+]
+
+directory-entry = [
+    name: tstr,
+    metadata: metadata,
+]
+
+; Asks for information about a file or directory.
+get-metadata-request = [
+    tag: 0xfdd159b6192a21cc,
+    filesystem: uint,
+    path: path,
+]
+
+get-metadata-response = metadata / failure
+
+metadata = [
+    tag: 0x598dc67fde5269c6,
+    kind: entry-kind,
+    ; When the content has been modified for the last time. Uses the same clock as
+    ; `realtime-now-request` of the `realtime-clock` interface. Is 0 if it isn't known. The
+    ; precision depends on the format of the filesystem, and can be as low as two seconds.
+    modified: uint,
+]
+
+entry-kind =
+    file /
+    directory /
+    symbolic-link /
+    special-entry
+
+file = [
+    tag: 0x6d51284275156668,
+    ; In bytes.
+    size: uint,
+]
+
+directory = [
+    tag: 0x3640fa3e17d843a1,
+]
+
+; Only found in `directory-content`, as `get-metadata-request` follows the links.
+symbolic-link = [
+    tag: 0x47668d89c1302557,
+]
+
+; Something that only has a meaning for the operating system that has created it. Can only be renamed
+; and removed.
+special-entry = [
+    tag: 0x2c71f170dd067438,
+]
+
+; Reads a part of a file.
+;
+; Files are never locked. If a file is modified between two requests, the data that is read can be
+; a mix of the old and new contents.
+read-file-request = [
+    tag: 0xaeb456747018be0f,
+    filesystem: uint,
+    path: path,
+    ; In bytes, from the start of the file.
+    offset: uint,
+    ; In bytes. At most 16 MiB.
+    length: 0..16777216,
+]
+
+read-file-response = file-content / failure
+
+file-content = [
+    tag: 0x07cd490e058b54ea,
+    ; Only shorter than what was requested if the end of the file has been reached.
+    data: bytes,
+]
+
+; Writes data to an existing file, and makes the file larger if necessary. If `offset` is past the
+; end of the file, the gap is filled with zeros.
+;
+; In case of failure, a part of the data might have been written. In order to replace the content of
+; a file without any risk of losing the previous content, write the new content to a different file,
+; use `flush-request`, then use `rename-request`.
+write-file-request = [
+    tag: 0xe27af85ec6c6c4a1,
+    filesystem: uint,
+    path: path,
+    ; In bytes, from the start of the file.
+    offset: uint,
+    data: bytes,
+]
+
+write-file-response = success / failure
+
+; Changes the size of an existing file, either by removing its end or by adding zeros.
+resize-file-request = [
+    tag: 0xaee849724dd4df96,
+    filesystem: uint,
+    path: path,
+    ; In bytes.
+    size: uint,
+]
+
+resize-file-response = success / failure
+
+; Creates an empty file. Fails if there is already something at this path.
+create-file-request = [
+    tag: 0xcc229ea1f0ee3daf,
+    filesystem: uint,
+    path: path,
+]
+
+create-file-response = success / failure
+
+; Creates an empty directory. Fails if there is already something at this path. The parent directory
+; must exist.
+create-directory-request = [
+    tag: 0xcf01d9e608edb64b,
+    filesystem: uint,
+    path: path,
+]
+
+create-directory-response = success / failure
+
+; Removes a file, a symbolic link, or an empty directory.
+remove-request = [
+    tag: 0x6b375bdf65f0667d,
+    filesystem: uint,
+    path: path,
+]
+
+remove-response = success / failure
+
+; Changes the name of a file or directory, or moves it to another directory of the same filesystem.
+; Moving a directory inside of itself fails with `invalid-name`.
+rename-request = [
+    tag: 0x06ed60167c664caa,
+    filesystem: uint,
+    old-path: path,
+    new-path: path,
+    ; What to do if there is already something at the new path. If `false`, the request fails. If
+    ; `true`, it is replaced. A file can only replace a file, and a directory can only replace an
+    ; empty directory.
+    replace: bool,
+]
+
+rename-response = success / failure
+
+
+; # Watching directories
+
+; Starts watching the content of a directory. The directories that it contains aren't watched.
+;
+; In order to know the content of a directory at any time, first watch it, then list its content,
+; then update this content according to the events. The first events might then already be reflected
+; in the content.
+watch-directory-request = [
+    tag: 0x548718305e7701f1,
+    filesystem: uint,
+    path: path,
+]
+
+watch-directory-response = directory-watched / failure
+
+directory-watched = [
+    tag: 0xbae16cd185e27b17,
+    ; Identifies the watch in the messages below. Only has a meaning for the sender of the request.
+    ; Never reused.
+    watch: uint,
+]
+
+; Waits until there is at least one event that hasn't been returned yet. If multiple requests are
+; waiting for the same watch, the oldest one is answered first.
+next-directory-events-request = [
+    tag: 0xc00e914c94760b52,
+    watch: uint,
+]
+
+next-directory-events-response = [
+    tag: 0xc06adec639c0c51c,
+    ; From the oldest to the most recent.
+    events: [ + directory-event ],
+]
+
+; The modifications made by the sender of the request itself are also reported. The names that aren't
+; valid UTF-8 are ignored.
+directory-event =
+    entry-added /
+    entry-removed /
+    file-modified /
+    events-lost /
+    watch-ended
+
+; Something has been created in the directory, or moved to it. Replaces the existing entry with the
+; same name, if any.
+;
+; Changing the name of an entry generates `entry-removed` then `entry-added`.
+entry-added = [
+    tag: 0x9669b46706148600,
+    name: tstr,
+]
+
+; Something has been removed from the directory, or moved to a different one.
+entry-removed = [
+    tag: 0x087ae7c3e8c3c480,
+    name: tstr,
+]
+
+; The content of a file of the directory has been modified.
+file-modified = [
+    tag: 0x27cfd0693c03bbf3,
+    name: tstr,
+]
+
+; Some events couldn't be stored, as the program was too slow. The program should list the content of
+; the directory again.
+events-lost = [
+    tag: 0x08356955b25ec463,
+]
+
+; The directory has been removed or renamed, its disk has been disconnected, or the watch doesn't
+; exist. This is always the last event, and is returned again if there are more requests.
+watch-ended = [
+    tag: 0x9ec3398169d9585d,
+]
+
+; Stops watching a directory. The requests that are waiting are answered with `watch-ended`. Does
+; nothing if the watch doesn't exist.
+unwatch-directory-notification = [
+    tag: 0x8feb0bd6b3eacd5b,
+    watch: uint,
+]

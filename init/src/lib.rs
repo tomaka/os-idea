@@ -4,6 +4,7 @@ mod alloc_mmap;
 mod clock;
 mod display;
 mod executor_interface;
+mod files_disks;
 mod gpu;
 mod input;
 mod kernel_modules;
@@ -240,6 +241,12 @@ pub fn run() -> ! {
             .unwrap_or_else(|_| unreachable!());
         executor_builder
             .register_native_interface(
+                files_disks::bindings::files_disks::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
+        executor_builder
+            .register_native_interface(
                 timer_interface::timer::HASH,
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
@@ -330,6 +337,7 @@ pub fn run() -> ! {
 
     let mut udp = udp::Udp::new();
     let mut message_tunneling = message_tunneling::MessageTunneling::new();
+    let mut files_disks = files_disks::FilesDisks::new();
     let mut input_devices = input::devices::Devices::open(monotonic_origin);
     let mut input = input::Input::new(
         displays
@@ -371,9 +379,9 @@ pub fn run() -> ! {
             outcome @ (executor::RunOutcome::Ran | executor::RunOutcome::Idle) => {
                 // If the executor is idle, sleep until the next timer deadline, until a UDP socket
                 // that a request is waiting for has received a datagram, until a GPU helper has
-                // answered a request, until a monitor shows a new image, or until the user uses the
-                // keyboard or the mouse. Otherwise, check for the same events without waiting, as
-                // the executor might never be idle.
+                // answered a request, until a monitor shows a new image, until the user uses the
+                // keyboard or the mouse, or until something has happened on a disk. Otherwise, check
+                // for the same events without waiting, as the executor might never be idle.
                 // Mirror of the `timespec` structure: seconds and nanoseconds.
                 let timeout = if let executor::RunOutcome::Ran = outcome {
                     Some([0, 0])
@@ -392,6 +400,7 @@ pub fn run() -> ! {
                     .collect::<Vec<_>>();
                 let vulkan_fds = vulkan.fds_to_poll_unordered().collect::<Vec<_>>();
                 let input_fds = input_devices.fds_to_poll_unordered().collect::<Vec<_>>();
+                let files_disks_fds = files_disks.fds_to_poll_unordered().collect::<Vec<_>>();
                 let mut poll_fds = udp
                     .sockets_to_poll_unordered()
                     .map(|(_, fd)| PollFd {
@@ -405,6 +414,11 @@ pub fn run() -> ! {
                         revents: 0,
                     }))
                     .chain(input_fds.iter().map(|(_, fd)| PollFd {
+                        fd: *fd,
+                        events: 0x1, // POLLIN
+                        revents: 0,
+                    }))
+                    .chain(files_disks_fds.iter().map(|(_, fd)| PollFd {
                         fd: *fd,
                         events: 0x1, // POLLIN
                         revents: 0,
@@ -436,9 +450,10 @@ pub fn run() -> ! {
                 }
                 // The UDP sockets are at the start of `poll_fds`, in the same order as
                 // `udp_ports`, and are followed with the file descriptors of the `vulkan` interface,
-                // then the ones of the `input` interface.
+                // then the ones of the `input` interface, then the ones of the `files-disks` interface.
                 let (udp_poll_fds, poll_fds) = poll_fds.split_at(udp_ports.len());
-                let (vulkan_poll_fds, input_poll_fds) = poll_fds.split_at(vulkan_fds.len());
+                let (vulkan_poll_fds, poll_fds) = poll_fds.split_at(vulkan_fds.len());
+                let (input_poll_fds, files_disks_poll_fds) = poll_fds.split_at(input_fds.len());
                 for (port, poll_fd) in udp_ports.into_iter().zip(udp_poll_fds) {
                     if poll_fd.revents == 0 {
                         continue;
@@ -472,6 +487,20 @@ pub fn run() -> ! {
                     for response in input.on_device_events(input_devices.on_ready(source)) {
                         executor.respond_native(
                             &input::bindings::input::HASH,
+                            &response.requester,
+                            response.id,
+                            response.message,
+                        );
+                    }
+                }
+                for ((source, _), poll_fd) in files_disks_fds.into_iter().zip(files_disks_poll_fds)
+                {
+                    if poll_fd.revents == 0 {
+                        continue;
+                    }
+                    for response in files_disks.on_ready(source) {
+                        executor.respond_native(
+                            &files_disks::bindings::files_disks::HASH,
                             &response.requester,
                             response.id,
                             response.message,
@@ -896,6 +925,54 @@ pub fn run() -> ! {
             {
                 input.user_terminated(&user);
             }
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
+            } if interface == files_disks::bindings::files_disks::HASH => {
+                match files_disks.request(sender, id, message) {
+                    Ok(responses) => {
+                        for response in responses {
+                            executor.respond_native(
+                                &files_disks::bindings::files_disks::HASH,
+                                &response.requester,
+                                response.id,
+                                response.message,
+                            );
+                        }
+                    }
+                    // TODO: kill the sender?
+                    Err(files_disks::InvalidMessage) => println!("Invalid files-disks request"),
+                }
+            }
+            executor::RunOutcome::NativeNotification {
+                interface,
+                sender,
+                message,
+            } if interface == files_disks::bindings::files_disks::HASH => {
+                match files_disks.notification(&sender, &message) {
+                    Ok(responses) => {
+                        for response in responses {
+                            executor.respond_native(
+                                &files_disks::bindings::files_disks::HASH,
+                                &response.requester,
+                                response.id,
+                                response.message,
+                            );
+                        }
+                    }
+                    // TODO: kill the sender?
+                    Err(files_disks::InvalidMessage) => {
+                        println!("Invalid files-disks notification");
+                    }
+                }
+            }
+            executor::RunOutcome::NativeUserTerminated { interface, user }
+                if interface == files_disks::bindings::files_disks::HASH =>
+            {
+                files_disks.user_terminated(&user);
+            }
             // TODO: the `test` interface is temporary, and should eventually be removed
             executor::RunOutcome::NativeRequest {
                 interface,
@@ -942,8 +1019,8 @@ pub fn run() -> ! {
                 println!("Invalid notification on the random interface");
             }
             // None of the `executor`, `test`, `realtime-clock`, and `random` interfaces needs to
-            // track its users, and the `timer`, `message-tunneling`, `vulkan`, and `input` interfaces
-            // don't need to know when a user connects.
+            // track its users, and the `timer`, `message-tunneling`, `vulkan`, `input`, and
+            // `files-disks` interfaces don't need to know when a user connects.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.
