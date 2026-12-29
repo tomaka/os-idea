@@ -418,9 +418,9 @@ async fn actually_build_kernel(
             "-c".to_owned(),
             // IPv6 is enabled explicitly, as it is a module in the AArch64 `defconfig`, while
             // `init` needs it in order to bring up the loopback interface.
-            // Similarly, `init` doesn't load the modules of the filesystems, and thus the ones that
-            // the `files-disks` interface supports must be built into the kernel. `NTFS3_LZX_XPRESS`
-            // makes it possible to read the files that Windows has compressed.
+            // Similarly, `init` doesn't load the modules of the disk drivers and of the filesystems,
+            // and thus the ones that the `files-disks` interface needs must be built into the kernel.
+            // `NTFS3_LZX_XPRESS` makes it possible to read the files that Windows has compressed.
             format!(
                 r#"
                         mkdir -p /root/build && \
@@ -437,7 +437,7 @@ async fn actually_build_kernel(
                         ./scripts/config --file /root/build/.config --set-str CMDLINE "{command_line}" && \
                         ./scripts/config --file /root/build/.config --enable MODULES --disable MODULE_COMPRESS && \
                         ./scripts/config --file /root/build/.config --enable IPV6 && \
-                        ./scripts/config --file /root/build/.config --enable BTRFS_FS --enable EXFAT_FS --enable ISO9660_FS --enable JOLIET --enable NTFS3_FS --enable NTFS3_LZX_XPRESS --enable UDF_FS --enable XFS_FS && \
+                        ./scripts/config --file /root/build/.config --enable BLK_DEV_NVME --enable BLK_DEV_SR --enable BTRFS_FS --enable EXFAT_FS --enable ISO9660_FS --enable JOLIET --enable NTFS3_FS --enable NTFS3_LZX_XPRESS --enable UDF_FS --enable XFS_FS && \
                         ./scripts/config --file /root/build/.config --enable FW_LOADER_COMPRESS --enable FW_LOADER_COMPRESS_XZ --enable FW_LOADER_COMPRESS_ZSTD && \
                         ./scripts/config --file /root/build/.config {config_options} && \
                         make {make_variables} O=/root/build olddefconfig && \
