@@ -221,7 +221,8 @@ fn native_interfaces_random() {
 /// notification then either return from `main` or trap. Some users kill the handler by sending it
 /// a large notification. Checks that the handler and the host are notified of each user
 /// connecting and terminating, in the right order, and that users sending messages to a handler
-/// that has been destroyed don't get stuck.
+/// that has been destroyed don't get stuck. The interface of the handler is sometimes also
+/// implemented natively, which must not change anything.
 #[test]
 fn interface_users_random() {
     // Waits for messages in a loop and reports them to the host. Traps after reporting a message
@@ -313,7 +314,7 @@ fn interface_users_random() {
 
     let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
 
-    for _ in 0..50 {
+    for iteration in 0..50 {
         let mut builder = ExecutorBuilder::new();
         assert_eq!(
             builder.register_native_interface([2; 32], [0xaa; 32]),
@@ -323,6 +324,12 @@ fn interface_users_random() {
             builder.register_native_interface([3; 32], [0xaa; 32]),
             Ok(())
         );
+        if iteration % 2 == 0 {
+            assert_eq!(
+                builder.register_native_interface([5; 32], [0xbb; 32]),
+                Ok(())
+            );
+        }
         let executor = builder.build();
 
         let Ok(()) = InstanceBuilder::new(

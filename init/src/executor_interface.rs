@@ -75,7 +75,7 @@ pub fn start_program(
         Mmap::read_write(),
     );
     for (interface, handler) in interfaces {
-        // Native interfaces must not be registered. If the interface isn't actually implemented
+        // The native implementation is used by default. If the interface isn't actually implemented
         // natively, building the instance fails because of the missing handler.
         if *handler != native_public_key {
             instance.register_interface_handler(*interface, *handler);
@@ -174,7 +174,7 @@ mod tests {
                     5..8 => [0xee; 32],
                     8..11 if !native => NATIVE_PUBLIC_KEY,
                     8..11 => [0xee; 32],
-                    _ if native => NATIVE_PUBLIC_KEY,
+                    pick if native && pick % 2 == 0 => NATIVE_PUBLIC_KEY,
                     pick => match started.get(usize::from(pick) % started.len().max(1)) {
                         Some(handler) => *handler,
                         None => continue,
@@ -233,8 +233,7 @@ mod tests {
                     1
                 }
                 Err(StartProgramError::Instantiate(
-                    InstanceBuilderError::NativeInterfaceHandler { interface }
-                    | InstanceBuilderError::UnknownInterfaceHandler { interface, .. },
+                    InstanceBuilderError::UnknownInterfaceHandler { interface, .. },
                 )) => {
                     assert!(!truncated && !unbound);
                     assert_eq!(interfaces[&interface], [0xee; 32]);
@@ -253,7 +252,9 @@ mod tests {
                     assert!(!truncated && !unbound && !invalid_handler && !not_native);
                     assert!(!started.contains(&public_key));
                     started.push(public_key);
-                    let native = used.iter().filter(|interface| **interface < 2);
+                    let native = used.iter().filter(|interface| {
+                        interfaces.get(&[**interface; 32]) == Some(&NATIVE_PUBLIC_KEY)
+                    });
                     expected_connections
                         .extend(native.map(|interface| ([*interface; 32], public_key)));
                     if used.is_empty() { 4 } else { 5 }
