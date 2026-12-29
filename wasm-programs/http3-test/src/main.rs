@@ -14,16 +14,13 @@
 //!
 //! The program waits for UDP datagrams and for timers at the same time. It thus sends its
 //! requests with the `emit_*_with_id` functions and receives their responses with
-//! `interface.wait_for_message`, rather than waiting for the response to each request in turn.
-//! The WASI functions that the standard library and the dependencies call, for example in order
-//! to read the clock or to generate random numbers, receive messages as well, and pass the ones
-//! that aren't for them to [`redshirt_wasi_foreign_message`].
+//! [`kernel_bindings::next_message`], rather than waiting for the response to each request in turn.
 
 extern crate alloc;
 
-use alloc::{collections::VecDeque, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::{sync::Mutex, time::Instant};
+use std::time::Instant;
 
 mod quic_crypto;
 
@@ -31,37 +28,6 @@ interface_bindings::interface_bindings!("../../interfaces/random.cddl");
 interface_bindings::interface_bindings!("../../interfaces/test.cddl");
 interface_bindings::interface_bindings!("../../interfaces/timer.cddl");
 interface_bindings::interface_bindings!("../../interfaces/udp.cddl");
-
-/// Messages that the WASI functions have received while waiting for the response to one of
-/// their own requests, from the oldest to the newest. See [`redshirt_wasi_foreign_message`].
-static FOREIGN_MESSAGES: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
-
-#[link(wasm_import_module = "interface")]
-unsafe extern "C" {
-    /// Waits for a message, writes it to the `len` bytes starting at `ptr`, and returns its
-    /// length. If the message is larger than `len`, nothing is written, and the same message is
-    /// returned by the next call. See the documentation of the `program-mailbox` crate for the
-    /// format of messages.
-    fn wait_for_message(ptr: *mut u8, len: usize) -> usize;
-}
-
-/// Called by the WASI functions, as implemented by `wasi-to-redshirt`, for each message that
-/// they receive and that isn't the response they are waiting for. The message is the `len`
-/// bytes starting at `ptr`, and is later returned by [`next_response`].
-///
-/// # Safety
-///
-/// `ptr` must point to `len` bytes that are valid for reads.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn redshirt_wasi_foreign_message(ptr: *const u8, len: usize) {
-    // SAFETY: guaranteed by the caller.
-    let message = unsafe { core::slice::from_raw_parts(ptr, len) };
-    let Ok(mut foreign_messages) = FOREIGN_MESSAGES.lock() else {
-        // The program has a single thread, which never panics while holding the lock.
-        unreachable!()
-    };
-    foreign_messages.push_back(message.to_vec());
-}
 
 fn main() {
     // Identifier of the latest request sent by this program. Each request has its own
@@ -704,43 +670,13 @@ fn main() {
 ///
 /// # Panic
 ///
-/// Panics if a message isn't in the format that the executor is supposed to use, or if a request
-/// has failed.
+/// Panics if a request has failed.
 fn next_response() -> (u32, Vec<u8>) {
     loop {
-        // The lock is released at the end of this statement.
-        let Ok(foreign_message) = FOREIGN_MESSAGES
-            .lock()
-            .map(|mut foreign_messages| foreign_messages.pop_front())
-        else {
-            // The program has a single thread, which never panics while holding the lock.
-            unreachable!()
-        };
-        let message = match foreign_message {
-            Some(message) => message,
-            None => {
-                let mut buffer = vec![0u8; 2048];
-                loop {
-                    // SAFETY: the pointer and length designate a valid buffer.
-                    let len = unsafe { wait_for_message(buffer.as_mut_ptr(), buffer.len()) };
-                    if len <= buffer.len() {
-                        buffer.truncate(len);
-                        break;
-                    }
-                    buffer.resize(len, 0);
-                }
-                buffer
-            }
-        };
-
-        let Ok(delivery) = program_mailbox::decode(&message) else {
-            panic!()
-        };
-        match delivery.kind {
-            program_mailbox::DeliveryKind::Response { id } => {
-                return (id, delivery.message.to_vec());
-            }
-            program_mailbox::DeliveryKind::HandlerTerminated { .. } => panic!(),
+        let message = kernel_bindings::next_message();
+        match message.kind {
+            kernel_bindings::DeliveryKind::Response { id } => return (id, message.content),
+            kernel_bindings::DeliveryKind::HandlerTerminated { .. } => panic!(),
             _ => {}
         }
     }

@@ -353,8 +353,8 @@ name = "doom"
 version = "0.1.0"
 dependencies = [
  "interface-bindings",
+ "kernel-bindings",
  "naga",
- "program-mailbox",
 ]
 
 [[package]]
@@ -577,7 +577,7 @@ dependencies = [
  "bytes",
  "hmac",
  "interface-bindings",
- "program-mailbox",
+ "kernel-bindings",
  "quinn-proto",
  "rustls",
  "rustls-rustcrypto",
@@ -642,6 +642,14 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kernel-bindings"
+version = "0.1.0"
+dependencies = [
+ "program-mailbox",
+ "spin",
 ]
 
 [[package]]
@@ -755,8 +763,8 @@ name = "p2p-bin"
 version = "0.1.0"
 dependencies = [
  "interface-bindings",
+ "kernel-bindings",
  "p2p-lib",
- "program-mailbox",
 ]
 
 [[package]]
@@ -1194,6 +1202,12 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spirv"

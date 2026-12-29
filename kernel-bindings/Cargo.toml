@@ -1,0 +1,9 @@
+[package]
+name = "kernel-bindings"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+program-mailbox = { path = "../program-mailbox" }
+spin = { version = "0.9.8", default-features = false, features = ["spin_mutex"] }
