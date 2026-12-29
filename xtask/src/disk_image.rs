@@ -368,6 +368,8 @@ pub fn build_disk_image(
                 .total_sectors(u32::try_from(sectors_length).unwrap())
                 .volume_label(*b"BOOT       "),
         )?;
+        // TODO: use a more modern file system with a journal, such as ext4; the limiting issue is
+        // creating it here in `xtask`, as there is no equivalent to the `fatfs` library
         fatfs::format_volume(
             &mut fscommon::StreamSlice::new(
                 &mut file,
