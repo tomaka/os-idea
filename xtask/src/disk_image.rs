@@ -6,11 +6,13 @@ use std::{
     time::SystemTime,
 };
 
-/// Identifier of the FAT32 file system of the disk image, which is what plays the role of a UUID.
-/// Arbitrary value, but always the same, as programs use it in order to find the boot partition.
-pub const BOOT_VOLUME_ID: u32 = 0x9d3f_61c7;
+/// Identifier of the FAT16 file system of the `caches` partition of the disk image, which is what
+/// plays the role of a UUID. Arbitrary value, but always the same, as `filesystem-coordinator` uses it
+/// in order to find the partition.
+pub const CACHES_VOLUME_ID: u32 = 0x9d3f_61c7;
 
-/// Builds the disk image, made of a single FAT32 partition named `boot`.
+/// Builds the disk image, made of a FAT32 partition named `boot`, and of an empty FAT16 partition
+/// named `caches` where `filesystem-coordinator` stores its files.
 ///
 /// This is done in two steps:
 ///
@@ -55,6 +57,10 @@ pub fn build_disk_image(
     base_image_dir: impl AsRef<Path>,
     disk_image_path: impl AsRef<Path>,
 ) -> Result<(), io::Error> {
+    // In bytes. Larger than the maximum size of the cache, which doesn't include the directories. Must
+    // be between 17 MiB and 255 MiB, due to the limits of FAT16 with clusters of 4096 bytes.
+    const CACHES_PARTITION_SIZE: u64 = 160 * 1024 * 1024;
+
     let bar = multi.add(indicatif::ProgressBar::new_spinner());
     bar.set_style(
         indicatif::ProgressStyle::with_template("{spinner:.green} {prefix:>14.bold} {wide_msg}")
@@ -207,9 +213,8 @@ pub fn build_disk_image(
     // of clusters of 4096 bytes, and one more cluster per file and per directory is counted for
     // the directories and their entries. One sixteenth is added for the file allocation
     // tables, which are less than that, and 64 MiB for the partition table, for the reserved
-    // areas of the file system, and in order to leave some free space. 128 MiB are also added for
-    // the files that `filesystem-coordinator` stores in `caches`. The image is at least
-    // 1 GiB, which is far more than the minimum size of a FAT32 file system.
+    // areas of the file system, and in order to leave some free space. The boot partition and its
+    // surroundings are at least 1 GiB, which is far more than the minimum size of a FAT32 file system.
     // The size of the programs is rounded up to a multiple of 256 MiB, as the base image would
     // otherwise need to be created again with a different size every time a program changes.
     let mut programs_size = 0;
@@ -249,9 +254,10 @@ pub fn build_disk_image(
         key.update(&metadata.len().to_le_bytes());
         key.update(&modified.as_nanos().to_le_bytes());
     }
-    let image_size = (content_size + content_size / 16 + (64 + 128) * 1024 * 1024)
+    let image_size = (content_size + content_size / 16 + 64 * 1024 * 1024)
         .next_multiple_of(1024 * 1024)
-        .max(1024 * 1024 * 1024);
+        .max(1024 * 1024 * 1024)
+        + CACHES_PARTITION_SIZE;
     key.update(&image_size.to_le_bytes());
     let key = key.finalize().to_hex();
 
@@ -296,7 +302,7 @@ pub fn build_disk_image(
             .overwrite_lba0(&mut file)
             .unwrap(); // TODO: don't panic; convert error
 
-        // The GUIDs of the disk and of the partition are arbitrary, but always the same, as the disk
+        // The GUIDs of the disk and of the partitions are arbitrary, but always the same, as the disk
         // image would otherwise be different every time it is built.
         let mut disk = gpt::GptConfig::new()
             .writable(true)
@@ -313,7 +319,7 @@ pub fn build_disk_image(
             .ok_or_else(|| io::Error::other("No free sectors available"))?;
 
         // TODO: not sure whether necessary
-        let sectors_length = ((sectors_length * 512) / 4096) * 4096 / 512;
+        let sectors_length = ((sectors_length * 512 - CACHES_PARTITION_SIZE) / 4096) * 4096 / 512;
 
         let partition_id = disk
             .add_partition(
@@ -324,11 +330,27 @@ pub fn build_disk_image(
                 None,
             )
             .unwrap(); // TODO: don't panic; convert error
+        // The boot partition is the first one, as the firmware of the Raspberry Pis might only
+        // look at the first one.
+        let caches_partition_id = disk
+            .add_partition(
+                "caches",
+                CACHES_PARTITION_SIZE,
+                gpt::partition_types::BASIC,
+                0,
+                None,
+            )
+            .unwrap(); // TODO: don't panic; convert error
         let mut partitions = disk.take_partitions();
         partitions
             .get_mut(&partition_id)
             .unwrap_or_else(|| unreachable!())
             .part_guid = uuid::uuid!("dbe182bb-c470-418f-b0cf-a7906109c73e");
+        let caches_partition = partitions
+            .get_mut(&caches_partition_id)
+            .unwrap_or_else(|| unreachable!());
+        caches_partition.part_guid = uuid::uuid!("5a0f3c7e-92d4-4b1b-8e66-0c8d2f71ab39");
+        let caches_start = caches_partition.first_lba * 512;
         disk.update_partitions(partitions).unwrap(); // TODO: don't panic; convert error
         let mut file = disk.write().unwrap(); // TODO: don't panic; convert error
 
@@ -344,8 +366,23 @@ pub fn build_disk_image(
                 .bytes_per_cluster(4096)
                 .bytes_per_sector(512)
                 .total_sectors(u32::try_from(sectors_length).unwrap())
-                .volume_id(BOOT_VOLUME_ID)
                 .volume_label(*b"BOOT       "),
+        )?;
+        fatfs::format_volume(
+            &mut fscommon::StreamSlice::new(
+                &mut file,
+                caches_start,
+                caches_start + CACHES_PARTITION_SIZE,
+            )?,
+            fatfs::FormatVolumeOptions::new()
+                .fat_type(fatfs::FatType::Fat16)
+                .bytes_per_cluster(4096)
+                .bytes_per_sector(512)
+                .total_sectors(
+                    u32::try_from(CACHES_PARTITION_SIZE / 512).unwrap_or_else(|_| unreachable!()),
+                )
+                .volume_id(CACHES_VOLUME_ID)
+                .volume_label(*b"CACHES     "),
         )?;
 
         write_to_partition(&bar, &mut file, &directories, &files)?;
@@ -419,8 +456,7 @@ enum FileContent {
     Memory(Vec<u8>),
 }
 
-/// Creates directories and files on the FAT32 partition of the given disk image, which must be
-/// its only partition.
+/// Creates directories and files on the partition named `boot` of the given disk image.
 ///
 /// Paths are relative to the root of the partition and use `/` as separator. The parent
 /// directories of the files and of the directories are created as well. Directories that already
@@ -436,8 +472,12 @@ fn write_to_partition(
             .writable(false)
             .open_from_device(&mut image)
             .map_err(io::Error::other)?;
-        let Some(partition) = disk.partitions().values().next() else {
-            return Err(io::Error::other("no partition in the disk image"));
+        let Some(partition) = disk
+            .partitions()
+            .values()
+            .find(|partition| partition.name == "boot")
+        else {
+            return Err(io::Error::other("no boot partition in the disk image"));
         };
         let start = partition.bytes_start(*disk.logical_block_size())?;
         (
