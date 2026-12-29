@@ -770,6 +770,7 @@ dependencies = [
 name = "p2p-bin"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "interface-bindings",
  "kernel-bindings",
  "p2p-lib",

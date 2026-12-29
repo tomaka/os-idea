@@ -4,7 +4,11 @@
 ; Every message and every response starts with a tag that identifies its type. Tags are unique
 ; across the whole interface.
 
-message = [ start-node-request, start-node-response ]
+message =
+    [ start-node-request, start-node-response ] /
+    [ get-blob-by-hash-request, get-blob-by-hash-response ] /
+    blob-provide-start /
+    blob-provide-stop
 
 ; Starts a node. The node runs until the sender of the request terminates, after which it is shut
 ; down, and its UDP port and private key can be used again.
@@ -50,4 +54,50 @@ udp-port-occupied = [
 ; The handler of this interface already runs a node that has this private key.
 private-key-already-used = [
     tag: 3,
+]
+
+; Downloads the blob that has the given hash from the nodes of the network that provide it.
+;
+; The blob is downloaded through all the nodes that the handler of this interface runs, no matter
+; which programs have started them.
+;
+; There is no timeout, and not finding any provider isn't a failure. The request isn't answered
+; until the blob has been downloaded, which might never happen. In particular, if no node is
+; running, the request waits for one to be started. The download is cancelled if the sender
+; terminates.
+;
+; If the blob is provided through `blob-provide-start`, no matter by which program, it is returned
+; without using the network.
+;
+; The nodes of the network that provide blobs larger than 256 MiB are ignored.
+get-blob-by-hash-request = [
+    tag: 4,
+    ; BLAKE3 hash of the blob.
+    hash: bytes .size 32,
+]
+
+get-blob-by-hash-response = [
+    tag: 5,
+    ; The handler of this interface has verified that the BLAKE3 hash of the blob is the one that
+    ; was requested.
+    blob: bytes,
+]
+
+; Provides a blob to the other nodes of the network, through all the nodes that the handler of this
+; interface runs, including the ones that are started later.
+;
+; Blobs are reference counted. Each `blob-provide-start` adds a reference to the blob, that belongs
+; to the sender. The blob is provided for as long as at least one program has a reference to it.
+; All the references of a program are removed when it terminates.
+blob-provide-start = [
+    tag: 6,
+    blob: bytes,
+]
+
+; Removes one of the references that the sender has previously added with `blob-provide-start`. Does
+; nothing if the sender doesn't have any reference to this blob, even if other programs do.
+blob-provide-stop = [
+    tag: 7,
+    ; BLAKE3 hash of the blob.
+    hash: bytes .size 32,
 ]

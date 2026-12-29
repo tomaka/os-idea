@@ -52,6 +52,7 @@ extern crate alloc;
 
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
     vec::Vec,
 };
 use core::{
@@ -413,7 +414,7 @@ enum LookupPurpose {
 
 /// See [`Node::provided`].
 struct Provided {
-    blob: Vec<u8>,
+    blob: Arc<[u8]>,
     /// Date and signature of the latest entry. See [`message::Provider`].
     date_millis: u64,
     signature: [u8; 64],
@@ -597,7 +598,7 @@ impl Node {
     /// Returns the hash of the blob.
     ///
     /// Has no effect if the blob is already being provided.
-    pub fn provide_blob(&mut self, blob: Vec<u8>) -> BlobHash {
+    pub fn provide_blob(&mut self, blob: Arc<[u8]>) -> BlobHash {
         let hash = BlobHash(*blake3::hash(&blob).as_bytes());
         if !self.provided.contains_key(&hash) {
             let (date_millis, signature) = self.sign_provider_record(&hash);
@@ -2105,7 +2106,7 @@ impl Node {
         if let Some(provided) = self.provided.get(&hash)
             && provided.blob.len() <= download.max_len
         {
-            let blob = provided.blob.clone();
+            let blob = provided.blob.to_vec();
             self.remove_download(id);
             self.events.push_back(Event::BlobDownloaded { id, blob });
             return;
