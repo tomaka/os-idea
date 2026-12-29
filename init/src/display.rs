@@ -271,6 +271,19 @@ impl Displays {
         self.displays.iter().map(|display| &display.info)
     }
 
+    /// For each monitor, in the same order as [`Displays::infos_by_preference`], returns the program
+    /// whose window is visible, or `None` if there isn't any. The number is greater for windows that
+    /// have been created more recently, and is different for each window.
+    pub fn visible_programs_by_preference(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Option<([u8; 32], u64)>> {
+        self.displays.iter().map(|display| {
+            display
+                .visible_window()
+                .map(|window| (window.id.owner, window.key))
+        })
+    }
+
     /// Creates a window above all the others, on the monitor with the given index in
     /// [`Displays::infos_by_preference`].
     ///
@@ -438,6 +451,14 @@ impl Displays {
 }
 
 impl Display {
+    /// Returns the window that must be visible, which is the most recent one that has something to
+    /// show.
+    fn visible_window(&self) -> Option<&Window> {
+        self.windows.iter().rev().find(|window| {
+            !window.destroyed && (window.last_shown.is_some() || !window.queue.is_empty())
+        })
+    }
+
     /// Shows what must be shown on the monitor if it isn't the case yet, and removes the windows that
     /// are destroyed.
     ///
@@ -448,9 +469,7 @@ impl Display {
 
         // A graphics card only accepts one change per refresh of the monitor.
         while self.next_visible.is_none() {
-            let Some(window) = self.windows.iter().rev().find(|window| {
-                !window.destroyed && (window.last_shown.is_some() || !window.queue.is_empty())
-            }) else {
+            let Some(window) = self.visible_window() else {
                 if self.visible.take().is_some()
                     && let Err(err) = card.set_crtc(self.crtc, None, (0, 0), &[], None)
                 {

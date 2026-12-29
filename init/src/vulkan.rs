@@ -133,6 +133,12 @@ impl Vulkan {
         }
     }
 
+    /// Returns the monitors that the programs can use, and their windows.
+    #[inline]
+    pub fn displays(&self) -> &Displays {
+        &self.displays
+    }
+
     /// Must be called when a user of the interface is destroyed. Destroys all the Vulkan objects of
     /// this user, and forgets about its requests.
     pub fn user_terminated(&mut self, user: &[u8; 32]) {

@@ -556,6 +556,9 @@ fn main() {
                 Architecture::X86_64 => "q35",
                 Architecture::Aarch64 => {
                     command.args(["-cpu", "max"]);
+                    // Contrary to `q35`, this machine has no keyboard and no mouse by default.
+                    command.args(["-device", "qemu-xhci"]);
+                    command.args(["-device", "usb-kbd", "-device", "usb-mouse"]);
                     "virt"
                 }
             };
