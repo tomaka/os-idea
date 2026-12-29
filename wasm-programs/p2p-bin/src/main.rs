@@ -609,6 +609,8 @@ fn respond_start_node(requester: &[u8; 32], id: u32, response: p2p_server::Start
 fn start_download(node: &mut p2p_lib::Node, hash: [u8; 32]) -> p2p_lib::DownloadId {
     // The nodes that provide the blob aren't trusted, and could otherwise exhaust the memory of
     // this program. The value is documented in the interface.
+    // TODO: this limit is arbitrary; find a way to download blobs of any size without letting the
+    // providers exhaust the memory
     node.download_blob(p2p_lib::BlobHash(hash), 256 * 1024 * 1024)
 }
 
