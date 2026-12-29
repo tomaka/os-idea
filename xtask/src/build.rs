@@ -34,6 +34,7 @@ pub struct BuildOutput {
 }
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/message-tunneling.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
@@ -187,6 +188,7 @@ pub fn build(
     // placeholder, which `init` replaces and which must thus be the same as in the code of `init`.
     let system_programs = [
         executor::HASH,
+        input::HASH,
         message_tunneling::HASH,
         random::HASH,
         realtime_clock::HASH,
