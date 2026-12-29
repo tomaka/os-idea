@@ -1,0 +1,47 @@
+; Key-value store whose entries can disappear at any time. Makes it possible to avoid calculating or
+; downloading the same thing multiple times.
+;
+; Each program has its own entries, and can't access the ones of the other programs. All the entries
+; of a program disappear when it terminates.
+;
+; Nothing is ever guaranteed to be stored. An entry can disappear at any time and for any reason, for
+; example because there isn't enough space, and might never be stored at all. On the other hand, the
+; value of an entry is never anything else than the last one that has been set.
+;
+; The requests of a program are processed in the order in which they are sent.
+;
+; Every message and every response starts with a tag that identifies its type. This tag is the
+; xxHash64, with a seed of 0, of its name in this document.
+
+message =
+    [ get-request, get-response ] /
+    [ set-request, set-response ]
+
+; Asks for the value of an entry.
+get-request = [
+    tag: 0x8f20767e84f67479,
+    key: bytes,
+]
+
+get-response = [
+    tag: 0x5ddf5b6c48ebdd93,
+    ; `nil` if there is no entry with this key.
+    value: bytes / nil,
+]
+
+; Sets the value of an entry. If there is already an entry with this key, it is replaced, and its
+; previous value is never returned again even if the new one can't be stored.
+set-request = [
+    tag: 0x11e3620c3782c7e5,
+    key: bytes,
+    value: bytes,
+    ; Number of nanoseconds after which the entry is no longer useful. The entry is never returned
+    ; after this duration, but can disappear sooner. If `nil`, the entry never expires by itself, but
+    ; can similarly disappear at any time.
+    expiration: uint / nil,
+]
+
+; The request has been processed. Doesn't indicate whether the entry has actually been stored.
+set-response = [
+    tag: 0xfc29b0fbfbe9efbe,
+]
