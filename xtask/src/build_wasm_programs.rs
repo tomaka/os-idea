@@ -46,6 +46,7 @@ pub fn build_wasm_programs_unordered(
     // TODO: list the members of the workspace instead of hardcoding them?
     let programs = [
         "compositor",
+        "cosmic-demo",
         "doom",
         "http3-test",
         "p2p-bin",

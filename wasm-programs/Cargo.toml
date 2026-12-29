@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "compositor",
+    "cosmic-demo",
+    "cosmic-redshirt",
     "doom",
     "http3-test",
     "p2p-bin",
@@ -10,6 +12,7 @@ members = [
     "test",
     "udp-test"
 ]
+exclude = ["cosmic-config"]
 
 # The executor compiles the programs when the system starts, which takes a time that grows with
 # their size.
@@ -17,3 +20,7 @@ members = [
 codegen-units = 1
 lto = true
 opt-level = "s"
+
+# TODO: remove once the original library compiles for WASI
+[patch."https://github.com/pop-os/libcosmic"]
+cosmic-config = { path = "cosmic-config" }

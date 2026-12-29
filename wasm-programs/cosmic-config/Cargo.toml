@@ -1,0 +1,44 @@
+# Copy of the `cosmic-config` library of https://github.com/pop-os/libcosmic, at the same commit as the
+# one that `cosmic-redshirt` uses. The only differences are that it compiles for WASI, and that this
+# file doesn't depend on the workspace of `libcosmic`.
+
+[package]
+name = "cosmic-config"
+version = "1.0.0"
+edition = "2024"
+
+[features]
+default = ["macro", "subscription"]
+dbus = [
+    "dep:zbus",
+    "cosmic-settings-daemon-zbus",
+    "futures-util",
+    "subscription",
+]
+macro = ["cosmic-config-derive"]
+subscription = ["iced_futures"]
+
+[dependencies]
+cosmic-settings-daemon-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings", optional = true }
+zbus = { version = "6.0", default-features = false, optional = true }
+calloop = { version = "0.14.5", optional = true }
+notify = "8.2.1"
+ron = "0.12"
+serde = "1.0"
+cosmic-config-derive = { git = "https://github.com/pop-os/libcosmic", rev = "a5384bcb2d12bd392304f62f4f6c71934451aec8", optional = true }
+iced = { git = "https://github.com/pop-os/libcosmic", rev = "a5384bcb2d12bd392304f62f4f6c71934451aec8", default-features = false, optional = true }
+iced_futures = { git = "https://github.com/pop-os/libcosmic", rev = "a5384bcb2d12bd392304f62f4f6c71934451aec8", default-features = false, optional = true }
+futures-util = { version = "0.3", optional = true }
+dirs = "7.0"
+tokio = { version = "1.54", optional = true, features = ["time"] }
+smol = { version = "2.0.2", optional = true }
+tracing = "0.1"
+
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+atomicwrites = { git = "https://github.com/jackpot51/rust-atomicwrites" }
+
+[target.'cfg(unix)'.dependencies]
+xdg = "3.0"
+
+[target.'cfg(windows)'.dependencies]
+known-folders = "1.4.2"

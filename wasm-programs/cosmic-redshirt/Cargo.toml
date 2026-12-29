@@ -1,0 +1,12 @@
+[package]
+name = "cosmic-redshirt"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+iced_tiny_skia = { git = "https://github.com/pop-os/libcosmic", rev = "a5384bcb2d12bd392304f62f4f6c71934451aec8", default-features = false }
+interface-bindings = { path = "../../interface-bindings" }
+kernel-bindings = { path = "../../kernel-bindings" }
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "a5384bcb2d12bd392304f62f4f6c71934451aec8", default-features = false }
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
