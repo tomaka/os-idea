@@ -10,11 +10,15 @@
 //! the GPU by using the `vulkan` interface. This module contains the other functions that the C
 //! code needs.
 //!
-//! There is no sound and no input. The game consequently plays the demos found in the game data in
-//! a loop.
+//! The `controls` module gives the keyboard and the mouse to the game. There is no sound.
 
+extern crate alloc;
+
+mod controls;
+mod util;
 mod video;
 
+interface_bindings::interface_bindings!("../../interfaces/input.cddl");
 interface_bindings::interface_bindings!("../../interfaces/test.cddl");
 interface_bindings::interface_bindings!("../../interfaces/timer.cddl");
 interface_bindings::interface_bindings!("../../interfaces/vulkan.cddl");

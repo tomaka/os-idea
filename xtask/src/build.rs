@@ -127,7 +127,13 @@ pub fn build(
     for (name, system_interfaces, program_interfaces) in [
         (
             "doom",
-            &[realtime_clock::HASH, test::HASH, timer::HASH, vulkan::HASH][..],
+            &[
+                input::HASH,
+                realtime_clock::HASH,
+                test::HASH,
+                timer::HASH,
+                vulkan::HASH,
+            ][..],
             &[][..],
         ),
         (
