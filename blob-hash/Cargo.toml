@@ -1,0 +1,11 @@
+[package]
+name = "blob-hash"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+blake3 = { version = "1.8.7", default-features = false }
+
+[dev-dependencies]
+chacha20 = { version = "0.10.2", default-features = false, features = ["rng"] }

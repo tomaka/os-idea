@@ -7,7 +7,10 @@ use super::{
     providers::ProviderStore,
     routing_table::{RoutingTable, distance},
 };
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 use chacha20::rand_core::{Rng as _, SeedableRng as _};
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -46,8 +49,19 @@ fn fuzz_network() {
         wake_up: Option<Duration>,
         /// Indices of the blobs that the node provides.
         provided: BTreeSet<usize>,
-        /// Downloads in progress, with the index of the blob and the maximum length.
-        downloads: BTreeMap<DownloadId, (usize, usize)>,
+        /// Downloads in progress.
+        downloads: BTreeMap<DownloadId, TestDownload>,
+    }
+
+    struct TestDownload {
+        /// Index of the blob.
+        blob: usize,
+        /// Offset within the blob of the next data.
+        position: usize,
+        /// End of the window that has been passed to the node.
+        window_end: u64,
+        /// When to extend the window, if the download is paused.
+        resume: Option<Duration>,
     }
 
     struct Flight {
@@ -91,7 +105,7 @@ fn fuzz_network() {
         .collect::<Vec<_>>();
     let hashes = blobs
         .iter()
-        .map(|blob| BlobHash(*blake3::hash(blob).as_bytes()))
+        .map(|blob| BlobHash(*blob_hash::Tree::new(blob).hash()))
         .collect::<Vec<_>>();
 
     let start = Duration::from_millis(rng.next_u64() % 1_000_000_000);
@@ -182,11 +196,14 @@ fn fuzz_network() {
                         let Some(provided) = running.node.provided.get_mut(&hash) else {
                             panic!()
                         };
+                        // Either send an entirely different blob, or alter only one of the pieces.
                         let mut altered = provided.blob.to_vec();
                         if rng.next_u32() % 2 == 0 {
                             altered.push(1);
-                        } else if let Some(byte) = altered.first_mut() {
-                            *byte ^= 1;
+                            provided.tree = Arc::new(blob_hash::Tree::new(&altered));
+                        } else if !altered.is_empty() {
+                            let index = usize::try_from(rng.next_u32()).unwrap() % altered.len();
+                            altered[index] ^= 1;
                         }
                         provided.blob = altered.into();
                     } else {
@@ -197,15 +214,31 @@ fn fuzz_network() {
                     assert!(machine.malicious || stopped == running.provided.contains(&blob));
                     running.provided.remove(&blob);
                 } else if roll < 75 {
-                    let max_len = if rng.next_u32() % 5 == 0 {
-                        blobs[blob].len() / 2
+                    // Some downloads start in the middle of the blob, and some are regularly
+                    // paused.
+                    let start = if rng.next_u32() % 3 == 0 {
+                        usize::try_from(rng.next_u32()).unwrap() % (blobs[blob].len() + 1)
                     } else {
-                        blobs[blob].len()
+                        0
+                    };
+                    let window_end = if rng.next_u32() % 2 == 0 {
+                        u64::from(rng.next_u32() % 200_000)
+                    } else {
+                        u64::MAX
                     };
                     // A malicious node believes its own corrupted blob to be correct.
                     if !machine.malicious {
-                        let id = running.node.download_blob(hashes[blob], max_len);
-                        assert!(running.downloads.insert(id, (blob, max_len)).is_none());
+                        let id = running
+                            .node
+                            .download_blob(hashes[blob], u64::try_from(start).unwrap()..window_end);
+                        let download = TestDownload {
+                            blob,
+                            position: start,
+                            window_end,
+                            // The window might be empty from the start.
+                            resume: Some(now),
+                        };
+                        assert!(running.downloads.insert(id, download).is_none());
                     }
                 } else if roll < 85 {
                     if let Some((id, _)) = running.downloads.pop_first() {
@@ -256,7 +289,23 @@ fn fuzz_network() {
             dirty.insert(index);
         }
 
-        for (index, machine) in machines.iter().enumerate() {
+        for (index, machine) in machines.iter_mut().enumerate() {
+            if let Some(running) = &mut machine.running {
+                for (id, download) in &mut running.downloads {
+                    if download.resume.is_none_or(|resume| resume > now) {
+                        continue;
+                    }
+                    download.resume = None;
+                    let position = u64::try_from(download.position).unwrap();
+                    if position >= download.window_end {
+                        download.window_end = position + 1 + u64::from(rng.next_u32() % 200_000);
+                        running
+                            .node
+                            .set_download_window(*id, position..download.window_end);
+                        dirty.insert(index);
+                    }
+                }
+            }
             if let Some(running) = &machine.running
                 && running.wake_up.is_some_and(|wake_up| wake_up <= now)
             {
@@ -320,13 +369,32 @@ fn fuzz_network() {
                             },
                         );
                     }
-                    Output::Event(Event::BlobDownloaded { id, blob }) => {
-                        let Some((expected, max_len)) = running.downloads.remove(&id) else {
+                    Output::Event(Event::BlobData {
+                        id,
+                        blob_len,
+                        offset,
+                        data,
+                    }) => {
+                        let Some(download) = running.downloads.get_mut(&id) else {
                             panic!()
                         };
-                        assert_eq!(blob, blobs[expected]);
-                        assert!(blob.len() <= max_len);
-                        num_downloaded += 1;
+                        let blob = &blobs[download.blob];
+                        assert_eq!(blob_len, u64::try_from(blob.len()).unwrap());
+                        assert_eq!(offset, u64::try_from(download.position).unwrap());
+                        // The node can go slightly further than the window.
+                        assert!(offset <= download.window_end.saturating_add(2 * 65536));
+                        assert!(blob[download.position..].starts_with(&data));
+                        download.position += data.len();
+                        if download.position == blob.len() {
+                            running.downloads.remove(&id);
+                            num_downloaded += 1;
+                        } else if u64::try_from(download.position).unwrap() >= download.window_end {
+                            download.resume = Some(
+                                now + Duration::from_millis(
+                                    [0, 1, 20_000][usize::try_from(rng.next_u32() % 3).unwrap()],
+                                ),
+                            );
+                        }
                     }
                     Output::Idle { wake_up } => {
                         assert!(wake_up.is_none_or(|wake_up| wake_up > now));
@@ -375,8 +443,16 @@ fn fuzz_network() {
                     }
                     // The blobs that are still provided must still be possible to download.
                     if !machine.malicious {
-                        let id = running.node.download_blob(*hash, blobs[blob].len());
-                        running.downloads.insert(id, (blob, blobs[blob].len()));
+                        let id = running.node.download_blob(*hash, 0..u64::MAX);
+                        running.downloads.insert(
+                            id,
+                            TestDownload {
+                                blob,
+                                position: 0,
+                                window_end: u64::MAX,
+                                resume: None,
+                            },
+                        );
                         running.wake_up = Some(now);
                     }
                 }
@@ -407,9 +483,9 @@ fn fuzz_network() {
                 if limited_incoming {
                     continue;
                 }
-                for (blob, max_len) in running.downloads.values() {
-                    if available.contains(blob) && blobs[*blob].len() <= *max_len {
-                        problems.push(format!("{index} is still downloading {blob}"));
+                for download in running.downloads.values() {
+                    if available.contains(&download.blob) {
+                        problems.push(format!("{index} is still downloading {}", download.blob));
                     }
                 }
                 let connections = running.node.connections_unordered().collect::<Vec<_>>();
@@ -462,7 +538,13 @@ fn fuzz_network() {
                 machines
                     .iter()
                     .filter_map(|machine| machine.running.as_ref())
-                    .filter_map(|running| running.wake_up),
+                    .flat_map(|running| {
+                        running
+                            .downloads
+                            .values()
+                            .filter_map(|download| download.resume)
+                            .chain(running.wake_up)
+                    }),
             )
             .min()
         else {
@@ -481,12 +563,14 @@ fn fuzz_network() {
         panic!()
     };
     let hash = running.node.provide_blob(b"local".as_slice().into());
-    let cancelled = running.node.download_blob(hash, 5);
-    let finished = running.node.download_blob(hash, 5);
+    let cancelled = running.node.download_blob(hash, 0..5);
+    let finished = running.node.download_blob(hash, 0..5);
     let mut outputs = VecDeque::new();
-    while !outputs.contains(&Event::BlobDownloaded {
+    while !outputs.contains(&Event::BlobData {
         id: cancelled,
-        blob: b"local".to_vec(),
+        blob_len: 5,
+        offset: 0,
+        data: b"local".to_vec(),
     }) {
         match running.node.poll(now) {
             Output::Event(event) => outputs.push_back(event),
@@ -562,7 +646,7 @@ fn fuzz_rogue_remotes() {
         .collect::<Vec<_>>();
     let hashes = blobs
         .iter()
-        .map(|blob| BlobHash(*blake3::hash(blob).as_bytes()))
+        .map(|blob| BlobHash(*blob_hash::Tree::new(blob).hash()))
         .collect::<Vec<_>>();
 
     let start = Duration::from_secs(1000);
@@ -653,13 +737,13 @@ fn fuzz_rogue_remotes() {
 
             if downloads.len() < 3 {
                 let blob = usize::try_from(rng.next_u32() % 3).unwrap();
-                let max_len = blobs[blob].len() + usize::try_from(rng.next_u32() % 100).unwrap();
-                downloads.insert(nodes[0].0.download_blob(hashes[blob], max_len), blob);
+                let id = nodes[0].0.download_blob(hashes[blob], 0..u64::MAX);
+                downloads.insert(id, (blob, 0));
                 // Also try to download blobs that don't exist.
                 for _ in 0..rng.next_u32() % 5 {
                     let mut hash = [0; 32];
                     rng.fill_bytes(&mut hash);
-                    let id = nodes[0].0.download_blob(BlobHash(hash), 1000);
+                    let id = nodes[0].0.download_blob(BlobHash(hash), 0..1000);
                     if rng.next_u32() % 2 == 0 {
                         nodes[0].0.cancel_download(id);
                     }
@@ -732,7 +816,10 @@ fn fuzz_rogue_remotes() {
                             signature,
                         },
                         3 => Request::RemoveProvider { hash, date_millis },
-                        _ => Request::GetBlob { hash },
+                        _ => Request::GetBlob {
+                            hash,
+                            start: rng.next_u64() % 1_000_000,
+                        },
                     });
                     let index = usize::try_from(rng.next_u32()).unwrap() % request.len();
                     match rng.next_u32() % 10 {
@@ -794,12 +881,19 @@ fn fuzz_rogue_remotes() {
                             (addresses[index], datagram.remote_address, datagram.payload),
                         );
                     }
-                    Output::Event(Event::BlobDownloaded { id, blob }) => {
-                        let Some(expected) = downloads.remove(&id) else {
+                    Output::Event(Event::BlobData {
+                        id, offset, data, ..
+                    }) => {
+                        let Some((blob, position)) = downloads.get_mut(&id) else {
                             panic!()
                         };
-                        assert_eq!(blob, blobs[expected]);
-                        num_downloaded += 1;
+                        assert_eq!(offset, u64::try_from(*position).unwrap());
+                        assert!(blobs[*blob][*position..].starts_with(&data));
+                        *position += data.len();
+                        if *position == blobs[*blob].len() {
+                            downloads.remove(&id);
+                            num_downloaded += 1;
+                        }
                     }
                     Output::Idle { wake_up: time } => {
                         assert!(time.is_none_or(|time| time > now));
@@ -839,7 +933,7 @@ fn fuzz_rogue_remotes() {
                             if streams.contains(&stream) {
                                 continue;
                             }
-                            let mut request = [0; 1];
+                            let mut request = [0; message::MAX_REQUEST_LEN];
                             if let Some(mut receive) = connection.receive_stream(stream) {
                                 receive.read(&mut request);
                                 receive.stop(0);
@@ -847,8 +941,8 @@ fn fuzz_rogue_remotes() {
                             let Some(mut send) = connection.send_stream(stream) else {
                                 continue;
                             };
-                            let roll = match (slow_blobs, request) {
-                                (true, [4]) => 10,
+                            let roll = match (slow_blobs, request[0]) {
+                                (true, 4) => 10,
                                 (true, _) => 0,
                                 (false, _) => rng.next_u32() % 20,
                             };
@@ -894,16 +988,17 @@ fn fuzz_rogue_remotes() {
                                 send.write(&message::encode_nodes(&response));
                                 send.finish();
                             } else if roll < 16 {
-                                // Start of a blob.
-                                let max_len = if slow_blobs {
-                                    1000
-                                } else {
-                                    [2, 1000, u64::MAX]
-                                        [usize::try_from(rng.next_u32() % 3).unwrap()]
-                                };
+                                // Start of a blob. Everything is correct until the content of the
+                                // first piece.
                                 let mut response = vec![1];
-                                response
-                                    .extend_from_slice(&(rng.next_u64() % max_len).to_be_bytes());
+                                if let Some(Request::GetBlob { hash, start }) =
+                                    message::decode_request(&request[..1 + 32 + 8])
+                                    && let Some(blob) = hashes.iter().position(|h| *h == hash)
+                                {
+                                    let tree = Arc::new(blob_hash::Tree::new(&blobs[blob]));
+                                    let mut encoder = blob_hash::Encoder::new(tree, start);
+                                    response.extend_from_slice(&encoder.next().unwrap().proof);
+                                }
                                 send.write(&response);
                                 rogue.slow_blobs.push((connection_id, stream));
                             } else if roll < 18 {
@@ -975,7 +1070,10 @@ fn fuzz_messages() {
                 signature,
             },
             3 => Request::RemoveProvider { hash, date_millis },
-            _ => Request::GetBlob { hash },
+            _ => Request::GetBlob {
+                hash,
+                start: date_millis,
+            },
         };
         let mut encoded = message::encode_request(&request);
         assert!(encoded.len() <= message::MAX_REQUEST_LEN);

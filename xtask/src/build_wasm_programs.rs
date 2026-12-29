@@ -1,8 +1,9 @@
 use crate::cargo;
 use std::{fs, path::Path, path::PathBuf, process};
 
-/// Builds the Wasm programs of the `wasm-programs` workspace, and returns the BLAKE3 hash of
-/// each program alongside the path to its binary, in no particular order.
+/// Builds the Wasm programs of the `wasm-programs` workspace, and returns the hash of each
+/// program, as calculated by [`blob_hash::Tree`], alongside the path to its binary, in no
+/// particular order.
 ///
 /// The programs are built for the `wasm32-wasip1` target, then passed through
 /// [`wasi_to_redshirt::rewrite`] so that they use Redshirt interfaces instead of WASI. The
@@ -69,7 +70,7 @@ pub fn build_wasm_programs_unordered(
         let path = output_dir.join(format!("{program_name}.wasm"));
         fs::write(&path, &wasm)
             .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
-        (*blake3::hash(&wasm).as_bytes(), path)
+        (*blob_hash::Tree::new(&wasm).hash(), path)
     })
     .collect::<Vec<_>>();
 

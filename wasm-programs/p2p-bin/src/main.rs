@@ -8,8 +8,11 @@
 //! has asked for it terminates.
 //!
 //! Blobs are downloaded through all the nodes at the same time, as the nodes don't necessarily know
-//! the same part of the network. The first node that finishes a download wins. Similarly, blobs are
-//! provided through all the nodes.
+//! the same part of the network. Each part of a blob comes from the first node that obtains it.
+//! Similarly, blobs are provided through all the nodes.
+//!
+//! The blobs that are downloaded are never entirely in memory. The nodes stop downloading when the
+//! program that has asked for the blob is too far behind.
 //!
 //! The program waits for requests, for UDP datagrams, and for timers at the same time. It thus
 //! sends its own requests with the `emit_*_with_id` functions and receives their responses with
@@ -18,13 +21,14 @@
 extern crate alloc;
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     vec::Vec,
 };
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZero,
+    ops::Range,
     time::Duration,
 };
 use std::time::Instant;
@@ -66,14 +70,33 @@ struct StartingNode {
     cancelled: bool,
 }
 
-/// Blob that at least one program has asked for, and that hasn't been downloaded yet.
-struct BlobRequest {
-    /// Public keys of the programs that have asked for the blob, and identifiers of their
-    /// requests, which must all be answered. Never empty.
-    requesters: Vec<([u8; 32], u32)>,
-    /// Download of the blob on each of the nodes that are running. The keys are the UDP ports that
-    /// the nodes listen on.
-    downloads: BTreeMap<u64, p2p_lib::DownloadId>,
+/// Blob that a program is downloading.
+struct BlobDownload {
+    /// Public key of the program that has asked for the blob.
+    requester: [u8; 32],
+    hash: [u8; 32],
+    /// Identifier of the `blob-download-start` request, if it hasn't been answered yet.
+    start_request: Option<u32>,
+    /// Identifiers of the `blob-download-next` requests that haven't been answered yet, starting
+    /// with the oldest.
+    next_requests: VecDeque<u32>,
+    source: BlobSource,
+    /// Total length of the blob in bytes, once it is known.
+    blob_len: Option<u64>,
+    /// Number of bytes at the start of the blob that have been obtained from `source`.
+    received: u64,
+    /// Data that has been obtained from `source` but not sent to the requester yet. None of the
+    /// elements is empty.
+    buffer: VecDeque<Vec<u8>>,
+}
+
+/// See [`BlobDownload::source`].
+enum BlobSource {
+    /// The blob is being downloaded from the network. Contains the download on each of the nodes that
+    /// are running, unless it has finished. The keys are the UDP ports that the nodes listen on.
+    Network(BTreeMap<u64, p2p_lib::DownloadId>),
+    /// The blob is or was provided by a program.
+    Provided(Arc<[u8]>),
 }
 
 /// Blob that all the running nodes provide.
@@ -107,9 +130,10 @@ fn main() {
     // The keys are the identifiers of the requests.
     let mut pending_requests = BTreeMap::<u32, PendingRequest>::new();
 
+    // The keys are the identifiers of the downloads.
+    let mut blob_downloads = BTreeMap::<u64, BlobDownload>::new();
+    let mut next_blob_download_id = 0u64;
     // The keys are the hashes of the blobs.
-    let mut blob_requests = BTreeMap::<[u8; 32], BlobRequest>::new();
-    // The keys are the hashes of the blobs. Never contains any of the keys of `blob_requests`.
     let mut provided_blobs = BTreeMap::<[u8; 32], ProvidedBlob>::new();
     // UDP ports of the running nodes that something has happened to since they were last polled.
     let mut nodes_to_poll = BTreeSet::<u64>::new();
@@ -145,20 +169,52 @@ fn main() {
                             });
                         }
                     },
-                    p2p_lib::Output::Event(p2p_lib::Event::BlobDownloaded { id, blob }) => {
-                        let Some((_, mut request)) = blob_requests
-                            .extract_if(.., |_, request| {
-                                request.downloads.get(&local_port) == Some(&id)
+                    p2p_lib::Output::Event(p2p_lib::Event::BlobData {
+                        id: node_download_id,
+                        blob_len,
+                        offset,
+                        mut data,
+                    }) => {
+                        let Some((download_id, download)) =
+                            blob_downloads.iter_mut().find(|(_, download)| {
+                                matches!(
+                                    &download.source,
+                                    BlobSource::Network(node_downloads)
+                                        if node_downloads.get(&local_port)
+                                            == Some(&node_download_id)
+                                )
                             })
-                            .next()
                         else {
-                            // Downloads are cancelled when their request is removed.
+                            // The downloads of the nodes are cancelled when they are removed from
+                            // the list.
                             unreachable!()
                         };
-                        // This download has finished, and thus must not be cancelled.
-                        request.downloads.remove(&local_port);
-                        cancel_downloads(&request.downloads, &mut nodes, &mut nodes_to_poll);
-                        respond_get_blob_by_hash(&request.requesters, &blob);
+                        let download_id = *download_id;
+                        let data_end =
+                            offset + u64::try_from(data.len()).unwrap_or_else(|_| unreachable!());
+                        if data_end == blob_len
+                            && let BlobSource::Network(node_downloads) = &mut download.source
+                        {
+                            // The node has finished, and its download must thus not be cancelled.
+                            node_downloads.remove(&local_port);
+                        }
+                        // Another node might have been faster. No node is ever ahead of what has
+                        // been received, as all of them return the data in order.
+                        let already_received = download.received.min(data_end) - offset;
+                        data.drain(
+                            ..usize::try_from(already_received).unwrap_or_else(|_| unreachable!()),
+                        );
+                        download.blob_len = Some(blob_len);
+                        download.received = download.received.max(data_end);
+                        if !data.is_empty() {
+                            download.buffer.push_back(data);
+                        }
+                        advance_blob_download(
+                            download_id,
+                            &mut blob_downloads,
+                            &mut nodes,
+                            &mut nodes_to_poll,
+                        );
                     }
                     p2p_lib::Output::Idle { wake_up } => break (node, wake_up),
                 }
@@ -193,30 +249,64 @@ fn main() {
             kernel_bindings::DeliveryKind::Request { interface, id }
                 if interface == p2p_server::HASH =>
             {
-                if let Ok(p2p_server::GetBlobByHashRequest { tag: (), hash }) =
-                    p2p_server::GetBlobByHashRequest::decode(&message.content)
+                if let Ok(p2p_server::BlobDownloadStartRequest { tag: (), hash }) =
+                    p2p_server::BlobDownloadStartRequest::decode(&message.content)
                 {
-                    if let Some(provided) = provided_blobs.get(&hash) {
-                        respond_get_blob_by_hash(
-                            &[(message.sender_public_key, id)],
-                            &provided.blob,
-                        );
-                        continue;
-                    }
-                    blob_requests
-                        .entry(hash)
-                        .or_insert_with(|| BlobRequest {
-                            requesters: Vec::new(),
-                            downloads: nodes
+                    let download_id = next_blob_download_id;
+                    next_blob_download_id += 1;
+                    let source = if let Some(provided) = provided_blobs.get(&hash) {
+                        BlobSource::Provided(provided.blob.clone())
+                    } else {
+                        // The window is set by `advance_blob_download`.
+                        BlobSource::Network(
+                            nodes
                                 .iter_mut()
                                 .map(|(local_port, node)| {
-                                    nodes_to_poll.insert(*local_port);
-                                    (*local_port, start_download(&mut node.node, hash))
+                                    let id = node.node.download_blob(p2p_lib::BlobHash(hash), 0..0);
+                                    (*local_port, id)
                                 })
                                 .collect::<BTreeMap<_, _>>(),
-                        })
-                        .requesters
-                        .push((message.sender_public_key, id));
+                        )
+                    };
+                    blob_downloads.insert(
+                        download_id,
+                        BlobDownload {
+                            requester: message.sender_public_key,
+                            hash,
+                            start_request: Some(id),
+                            next_requests: VecDeque::new(),
+                            source,
+                            blob_len: None,
+                            received: 0,
+                            buffer: VecDeque::new(),
+                        },
+                    );
+                    advance_blob_download(
+                        download_id,
+                        &mut blob_downloads,
+                        &mut nodes,
+                        &mut nodes_to_poll,
+                    );
+                    continue;
+                }
+                if let Ok(p2p_server::BlobDownloadNextRequest {
+                    tag: (),
+                    download_id,
+                }) = p2p_server::BlobDownloadNextRequest::decode(&message.content)
+                {
+                    // The identifiers can be guessed, and are only valid for the requester.
+                    if let Some(download) = blob_downloads
+                        .get_mut(&download_id)
+                        .filter(|download| download.requester == message.sender_public_key)
+                    {
+                        download.next_requests.push_back(id);
+                        advance_blob_download(
+                            download_id,
+                            &mut blob_downloads,
+                            &mut nodes,
+                            &mut nodes_to_poll,
+                        );
+                    }
                     continue;
                 }
                 // Invalid requests are ignored and never answered.
@@ -278,7 +368,7 @@ fn main() {
                 if let Ok(p2p_server::BlobProvideStart { tag: (), blob }) =
                     p2p_server::BlobProvideStart::decode(&message.content)
                 {
-                    let hash = *blake3::hash(blob).as_bytes();
+                    let hash = *blob_hash::Tree::new(blob).hash();
                     let provided = provided_blobs.entry(hash).or_insert_with(|| {
                         let blob = Arc::<[u8]>::from(blob);
                         for (local_port, node) in &mut nodes {
@@ -296,9 +386,38 @@ fn main() {
                         .and_modify(|count| *count = count.saturating_add(1))
                         .or_insert(NonZero::<u64>::MIN);
                     // It is no longer necessary to download the blob.
-                    if let Some(request) = blob_requests.remove(&hash) {
-                        cancel_downloads(&request.downloads, &mut nodes, &mut nodes_to_poll);
-                        respond_get_blob_by_hash(&request.requesters, &provided.blob);
+                    let download_ids = blob_downloads
+                        .iter()
+                        .filter(|(_, download)| {
+                            download.hash == hash
+                                && matches!(download.source, BlobSource::Network(_))
+                        })
+                        .map(|(id, _)| *id)
+                        .collect::<Vec<_>>();
+                    for download_id in download_ids {
+                        let Some(download) = blob_downloads.get_mut(&download_id) else {
+                            unreachable!()
+                        };
+                        cancel_blob_download(download, &mut nodes, &mut nodes_to_poll);
+                        download.source = BlobSource::Provided(provided.blob.clone());
+                        advance_blob_download(
+                            download_id,
+                            &mut blob_downloads,
+                            &mut nodes,
+                            &mut nodes_to_poll,
+                        );
+                    }
+                } else if let Ok(p2p_server::BlobDownloadStop {
+                    tag: (),
+                    download_id,
+                }) = p2p_server::BlobDownloadStop::decode(&message.content)
+                {
+                    if blob_downloads
+                        .get(&download_id)
+                        .is_some_and(|download| download.requester == message.sender_public_key)
+                        && let Some(download) = blob_downloads.remove(&download_id)
+                    {
+                        cancel_blob_download(&download, &mut nodes, &mut nodes_to_poll);
                     }
                 } else if let Ok(p2p_server::BlobProvideStop { tag: (), hash }) =
                     p2p_server::BlobProvideStop::decode(&message.content)
@@ -361,20 +480,19 @@ fn main() {
                         tag: (),
                         local_port: *local_port,
                     });
-                    for request in blob_requests.values_mut() {
-                        request.downloads.remove(local_port);
+                    for download in blob_downloads.values_mut() {
+                        if let BlobSource::Network(node_downloads) = &mut download.source {
+                            node_downloads.remove(local_port);
+                        }
                     }
                     false
                 });
-                // Cancel the downloads that only this program has asked for.
-                blob_requests.retain(|_, request| {
-                    request
-                        .requesters
-                        .retain(|(requester, _)| *requester != message.sender_public_key);
-                    if !request.requesters.is_empty() {
+                // Cancel the downloads of this program.
+                blob_downloads.retain(|_, download| {
+                    if download.requester != message.sender_public_key {
                         return true;
                     }
-                    cancel_downloads(&request.downloads, &mut nodes, &mut nodes_to_poll);
+                    cancel_blob_download(download, &mut nodes, &mut nodes_to_poll);
                     false
                 });
                 // Remove all the references of this program.
@@ -498,10 +616,16 @@ fn main() {
                         realtime: Duration::from_nanos(nanoseconds),
                     },
                 );
-                for (hash, request) in &mut blob_requests {
-                    request
-                        .downloads
-                        .insert(node.local_port, start_download(&mut p2p_node, *hash));
+                for download in blob_downloads.values_mut() {
+                    let window = download.window();
+                    if let BlobSource::Network(node_downloads) = &mut download.source
+                        && download.blob_len != Some(download.received)
+                    {
+                        node_downloads.insert(
+                            node.local_port,
+                            p2p_node.download_blob(p2p_lib::BlobHash(download.hash), window),
+                        );
+                    }
                 }
                 for provided in provided_blobs.values() {
                     p2p_node.provide_blob(provided.blob.clone());
@@ -605,32 +729,144 @@ fn respond_start_node(requester: &[u8; 32], id: u32, response: p2p_server::Start
     kernel_bindings::respond(requester, id, &encoded);
 }
 
-/// Starts downloading a blob through the given node.
-fn start_download(node: &mut p2p_lib::Node, hash: [u8; 32]) -> p2p_lib::DownloadId {
-    // The nodes that provide the blob aren't trusted, and could otherwise exhaust the memory of
-    // this program. The value is documented in the interface.
-    // TODO: this limit is arbitrary; find a way to download blobs of any size without letting the
-    // providers exhaust the memory
-    node.download_blob(p2p_lib::BlobHash(hash), 256 * 1024 * 1024)
+impl BlobDownload {
+    /// Returns the range of bytes of the blob that the nodes must download at the moment.
+    fn window(&self) -> Range<u64> {
+        let buffered = self.buffer.iter().map(Vec::len).sum::<usize>();
+        let sent = self.received - u64::try_from(buffered).unwrap_or_else(|_| unreachable!());
+        // Arbitrary amount of data to download in advance. It limits the speed of the downloads if
+        // the latency is high, and is roughly the maximum amount of memory that a download uses.
+        self.received..sent.saturating_add(4 * 1024 * 1024)
+    }
 }
 
-/// Cancels downloads that are in progress. The keys of `downloads` are the UDP ports of the nodes,
-/// which are added to `nodes_to_poll`.
+/// Answers as many requests as possible about a download, then updates what the nodes must download.
+/// The nodes whose state has changed are added to `nodes_to_poll`. The download is removed from the
+/// list if it has finished.
+///
+/// # Panic
+///
+/// Panics if the download isn't in the list, or if one of its nodes isn't running.
+fn advance_blob_download(
+    download_id: u64,
+    downloads: &mut BTreeMap<u64, BlobDownload>,
+    nodes: &mut BTreeMap<u64, RunningNode>,
+    nodes_to_poll: &mut BTreeSet<u64>,
+) {
+    let Some(download) = downloads.get_mut(&download_id) else {
+        panic!("the download doesn't exist")
+    };
+
+    if let BlobSource::Provided(blob) = &download.source {
+        download.blob_len = Some(u64::try_from(blob.len()).unwrap_or_else(|_| unreachable!()));
+    }
+    let Some(blob_len) = download.blob_len else {
+        // Nothing has been downloaded yet.
+        update_download_windows(download, nodes, nodes_to_poll);
+        return;
+    };
+
+    let mut encoded = Vec::new();
+    if let Some(request_id) = download.start_request.take() {
+        p2p_server::BlobDownloadStarted {
+            tag: (),
+            download_id,
+            blob_length: blob_len,
+        }
+        .encode_into(|bytes| encoded.extend_from_slice(bytes));
+        kernel_bindings::respond(&download.requester, request_id, &encoded);
+    }
+
+    let mut finished = false;
+    while let Some(request_id) = download.next_requests.front().copied() {
+        if download.buffer.is_empty()
+            && download.received != blob_len
+            && let BlobSource::Provided(blob) = &download.source
+        {
+            // The blob is in memory, and thus its length fits in a `usize`.
+            let start = usize::try_from(download.received).unwrap_or_else(|_| unreachable!());
+            // The maximum length is arbitrary.
+            let data = &blob[start..blob.len().min(start + 65536)];
+            download.received += u64::try_from(data.len()).unwrap_or_else(|_| unreachable!());
+            download.buffer.push_back(data.to_vec());
+        }
+        let response = if let Some(data) = download.buffer.front() {
+            p2p_server::BlobDownloadNextResponse::BlobDownloadData(p2p_server::BlobDownloadData {
+                tag: (),
+                data,
+            })
+        } else if download.received == blob_len {
+            finished = true;
+            p2p_server::BlobDownloadNextResponse::BlobDownloadFinished(
+                p2p_server::BlobDownloadFinished { tag: () },
+            )
+        } else {
+            break;
+        };
+        encoded.clear();
+        response.encode_into(|bytes| encoded.extend_from_slice(bytes));
+        kernel_bindings::respond(&download.requester, request_id, &encoded);
+        download.next_requests.pop_front();
+        download.buffer.pop_front();
+    }
+
+    if download.received == blob_len {
+        // The nodes that haven't finished are no longer useful.
+        cancel_blob_download(download, nodes, nodes_to_poll);
+        if let BlobSource::Network(node_downloads) = &mut download.source {
+            node_downloads.clear();
+        }
+    } else {
+        update_download_windows(download, nodes, nodes_to_poll);
+    }
+    if finished {
+        downloads.remove(&download_id);
+    }
+}
+
+/// Updates the windows of the downloads of the nodes, and adds these nodes to `nodes_to_poll`.
+///
+/// # Panic
+///
+/// Panics if one of the nodes isn't running.
+fn update_download_windows(
+    download: &BlobDownload,
+    nodes: &mut BTreeMap<u64, RunningNode>,
+    nodes_to_poll: &mut BTreeSet<u64>,
+) {
+    let BlobSource::Network(node_downloads) = &download.source else {
+        return;
+    };
+    let window = download.window();
+    for (local_port, id) in node_downloads {
+        let Some(node) = nodes.get_mut(local_port) else {
+            panic!("the node isn't running")
+        };
+        node.node.set_download_window(*id, window.clone());
+        nodes_to_poll.insert(*local_port);
+    }
+}
+
+/// Cancels the downloads of the nodes, and adds these nodes to `nodes_to_poll`. The source of
+/// `download` must be modified afterwards, or `download` be dropped.
 ///
 /// # Panic
 ///
 /// Panics if one of the nodes isn't running, or if one of the downloads has already finished or
 /// been cancelled.
-fn cancel_downloads(
-    downloads: &BTreeMap<u64, p2p_lib::DownloadId>,
+fn cancel_blob_download(
+    download: &BlobDownload,
     nodes: &mut BTreeMap<u64, RunningNode>,
     nodes_to_poll: &mut BTreeSet<u64>,
 ) {
-    for (local_port, download_id) in downloads {
+    let BlobSource::Network(node_downloads) = &download.source else {
+        return;
+    };
+    for (local_port, id) in node_downloads {
         let Some(node) = nodes.get_mut(local_port) else {
             panic!("the node isn't running")
         };
-        node.node.cancel_download(*download_id);
+        node.node.cancel_download(*id);
         nodes_to_poll.insert(*local_port);
     }
 }
@@ -644,17 +880,5 @@ fn stop_providing(
     for (local_port, node) in nodes {
         node.node.stop_providing_blob(&p2p_lib::BlobHash(*hash));
         nodes_to_poll.insert(*local_port);
-    }
-}
-
-/// Answers requests to download the given blob. `requesters` contains the public keys of the
-/// programs that have sent the requests and the identifiers of these requests, which must not have
-/// been answered yet.
-fn respond_get_blob_by_hash(requesters: &[([u8; 32], u32)], blob: &[u8]) {
-    let mut encoded = Vec::new();
-    p2p_server::GetBlobByHashResponse { tag: (), blob }
-        .encode_into(|bytes| encoded.extend_from_slice(bytes));
-    for (requester, id) in requesters {
-        kernel_bindings::respond(requester, *id, &encoded);
     }
 }

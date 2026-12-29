@@ -6,7 +6,9 @@ message =
 ; Not finding any program with the given hash isn't a failure: the program waits forever for a source
 ; to provide it, and the request isn't answered in the meantime.
 start-request = [
-    bytes .size 32,     ; BLAKE3 hash
+    ; Hash of the program. This is the root of a Merkle tree of BLAKE3 hashes, whose exact definition
+    ; is in the documentation of the `blob-hash` library.
+    bytes .size 32,
     interfaces
 ]
 

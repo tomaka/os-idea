@@ -166,6 +166,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blob-hash"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2764,6 +2772,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "blob-hash",
  "bollard",
  "clap",
  "cpio",

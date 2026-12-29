@@ -3,8 +3,8 @@
 //! Each request is sent on its own bidirectional stream, and the response is sent on the same
 //! stream. The end of a message is the end of the stream. Integers are in big endian.
 //!
-//! The response to a request for a blob isn't covered by this module, except for its header, as
-//! it isn't necessarily available in one piece.
+//! The response to a request for a blob isn't covered by this module, as it isn't necessarily
+//! available in one piece. See [`Request::GetBlob`].
 
 use crate::{BlobHash, NodeAddress, NodeId, routing_table::CLOSEST};
 use alloc::vec::Vec;
@@ -19,9 +19,6 @@ pub const MAX_REQUEST_LEN: usize = 1 + 32 + 8 + 64;
 /// Maximum length in bytes of a response that doesn't contain a blob.
 pub const MAX_RESPONSE_LEN: usize =
     2 + MAX_PROVIDERS * (32 + 8 + 64 + 1 + 16 + 2) + CLOSEST * (32 + 1 + 16 + 2);
-
-/// Length in bytes of the header that precedes the content of a blob.
-pub const BLOB_HEADER_LEN: usize = 1 + 8;
 
 /// Request sent to another node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +40,12 @@ pub enum Request {
     /// Informs that the sender no longer provides a blob. Cancels all the
     /// [`Request::AddProvider`]s up to the given date. The response is a boolean.
     RemoveProvider { hash: BlobHash, date_millis: u64 },
-    /// Asks for the content of a blob.
-    GetBlob { hash: BlobHash },
+    /// Asks for the content of a blob, starting from the piece that contains the byte at the given
+    /// offset.
+    ///
+    /// The response is a single 0 if the receiver doesn't provide the blob. Otherwise, it is a 1
+    /// followed with what [`blob_hash::Encoder`] generates.
+    GetBlob { hash: BlobHash, start: u64 },
 }
 
 /// Response to [`Request::FindNode`] and [`Request::FindProviders`].
@@ -109,9 +110,10 @@ pub fn encode_request(request: &Request) -> Vec<u8> {
             out.extend_from_slice(&hash.0);
             out.extend_from_slice(&date_millis.to_be_bytes());
         }
-        Request::GetBlob { hash } => {
+        Request::GetBlob { hash, start } => {
             out.push(4);
             out.extend_from_slice(&hash.0);
+            out.extend_from_slice(&start.to_be_bytes());
         }
     }
     out
@@ -151,12 +153,16 @@ pub fn decode_request(data: &[u8]) -> Option<Request> {
                 data,
             )
         }
-        4 => (
-            Request::GetBlob {
-                hash: BlobHash(*hash),
-            },
-            data,
-        ),
+        4 => {
+            let (start, data) = data.split_first_chunk::<8>()?;
+            (
+                Request::GetBlob {
+                    hash: BlobHash(*hash),
+                    start: u64::from_be_bytes(*start),
+                },
+                data,
+            )
+        }
         _ => return None,
     };
     rest.is_empty().then_some(request)
