@@ -1,15 +1,46 @@
+; Starts programs on the local machine, and makes it possible for programs that don't run on the
+; local machine, called external programs, to exchange messages with the local programs.
+;
+; The user of this interface registers external programs. From the point of view of the local
+; programs, an external program is then similar to any other program: it can be the handler of the
+; interfaces that they use, and it can use the interfaces that they handle.
+;
+; The user of this interface is responsible for transporting messages between the external
+; programs and the local machine: it queries the messages that local programs have sent to an
+; external program, and sends messages on behalf of an external program.
+;
+; Messages are carried in the format that programs receive messages in: a CBOR sequence of the
+; public key of the sender, the kind of message, the identifier of the request, the interface for
+; requests and notifications, and the message itself. See the `program-mailbox` crate.
+;
+; Each user of this interface only has access to its own programs, which are the ones that it has
+; started with `start-request` and the external programs that it has registered with
+; `new-program-request`. The programs of the other users are treated as if they didn't exist.
+;
+; When a user terminates, the external programs that it has registered terminate as well, while the
+; programs that it has started continue running.
+;
+; Every message and every response starts with a tag that identifies its type. Tags are unique
+; across the whole interface.
+
 message =
-    [ start-request, start-response ]
+    [ start-request, start-response ] /
+    [ new-program-request, new-program-response ] /
+    [ program-terminated-request, program-terminated-response ] /
+    [ next-message-request, next-message-response ] /
+    [ send-message-request, send-message-response ]
 
 ; Starts a program.
 ;
 ; Not finding any program with the given hash isn't a failure: the program waits forever for a source
 ; to provide it, and the request isn't answered in the meantime.
 start-request = [
+    tag: 5,
     ; Hash of the program. This is the root of a Merkle tree of BLAKE3 hashes, whose exact definition
     ; is in the documentation of the `blob-hash` library.
-    bytes .size 32,
-    interfaces
+    hash: bytes .size 32,
+    ; Interfaces that the program has access to.
+    interfaces: interfaces,
 ]
 
 start-response =
@@ -41,14 +72,99 @@ interface-not-bound = [
     interface: bytes .size 32,
 ]
 
-; The handler indicated in `interfaces` for this interface doesn't exist, or can't handle it.
-; TODO: needs further thought as to whether this is actually an error
+; The handler indicated in `interfaces` for this interface isn't one of the handlers allowed by
+; `interfaces`, or has terminated, or can't handle this interface.
 invalid-interface-handler = [
     tag: 4,
     interface: bytes .size 32,
 ]
 
+; Notifies of the existence of a new external program.
+new-program-request = [
+    tag: 6,
+    ; Public key of the external program.
+    program: bytes .size 32,
+    ; Interfaces that the external program uses.
+    interfaces: interfaces,
+]
+
+new-program-response = [
+    tag: 7,
+    ; `true` if the external program is now registered. `false` if its public key is already in use
+    ; on the local machine, or if one of the handlers isn't one of the handlers allowed by
+    ; `interfaces`, or has terminated, or can't handle its interface.
+    success: bool,
+]
+
+; Notifies that an external program previously registered by the sender has terminated. Requests
+; that it hasn't answered fail, and the programs handling the interfaces that it uses are notified.
+; Does nothing if the sender hasn't registered this program. In particular, this can't be used to
+; terminate a program started with `start-request`.
+program-terminated-request = [
+    tag: 8,
+    program: bytes .size 32,
+]
+
+program-terminated-response = [
+    tag: 9,
+]
+
+; Waits for the next message delivered to the given external program. If multiple requests are
+; waiting for a message for the same external program, the oldest one is answered first.
+next-message-request = [
+    tag: 10,
+    program: bytes .size 32,
+]
+
+next-message-response = next-message / program-not-registered
+
+next-message = [
+    tag: 11,
+    message: bytes,
+]
+
+; The sender hasn't registered this external program, or the program has terminated while the
+; request was pending.
+program-not-registered = [
+    tag: 12,
+]
+
+; Delivers a message sent by an external program.
+;
+; Requests and notifications are delivered to the program that handles the interface indicated in
+; the message. Responses, and failures due to the handler having terminated, are delivered to
+; `requester`.
+send-message-request = [
+    tag: 13,
+    ; The sender indicated in the message must be an external program registered by the sender of
+    ; this request.
+    message: bytes,
+    ; Program that has sent the request being answered. Must be present for responses and failures,
+    ; and absent for requests and notifications.
+    ? requester: bytes .size 32,
+]
+
+send-message-response = [
+    tag: 14,
+    ; `true` if the message has been accepted, which doesn't mean that the recipient has received
+    ; it. `false` if the external program isn't allowed to send this message:
+    ;
+    ; - Requests and notifications can only be sent on the interfaces that the external program has
+    ;   been registered as using.
+    ; - Responses, and failures due to the handler having terminated, must correspond to a request
+    ;   previously returned by `next-message-request` and not answered yet.
+    ; - The other kinds of messages can't be sent. They are automatically delivered as a consequence
+    ;   of `new-program-request` and `program-terminated-request`.
+    success: bool,
+]
+
 interfaces = {
-    ; For each interface hash, the public key of the program that handles it
+    ; For each interface hash, the public key of the program that handles it. The only valid handlers
+    ; are:
+    ;
+    ; - The programs whose public key has been returned to the sender in a `program-started`.
+    ; - The external programs that the sender has registered with `new-program-request`.
+    ; - The handler of the `executor` interface itself, for the interfaces that are implemented by the
+    ;   local system.
     * bytes .size 32 => bytes .size 32
 }

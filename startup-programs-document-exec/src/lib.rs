@@ -70,8 +70,12 @@ pub fn build_init2(
         }
 
         let start = memory.len();
-        executor::StartRequest(program.hash, executor::Interfaces(interfaces.clone()))
-            .encode_into(|bytes| memory.extend_from_slice(bytes));
+        executor::StartRequest {
+            tag: (),
+            hash: program.hash,
+            interfaces: executor::Interfaces(interfaces.clone()),
+        }
+        .encode_into(|bytes| memory.extend_from_slice(bytes));
         requests.push(start..memory.len());
 
         for (interface, binding) in &program.interfaces {
@@ -82,8 +86,12 @@ pub fn build_init2(
             let mut interfaces = interfaces.clone();
             interfaces.insert(*interface, [0xff; 32]);
             let mut other = Vec::new();
-            executor::StartRequest(program.hash, executor::Interfaces(interfaces))
-                .encode_into(|bytes| other.extend_from_slice(bytes));
+            executor::StartRequest {
+                tag: (),
+                hash: program.hash,
+                interfaces: executor::Interfaces(interfaces),
+            }
+            .encode_into(|bytes| other.extend_from_slice(bytes));
             let offset = memory[start..]
                 .iter()
                 .zip(&other)

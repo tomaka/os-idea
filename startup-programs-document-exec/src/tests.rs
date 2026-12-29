@@ -231,10 +231,12 @@ fn fuzz() {
         result.unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(started.len(), num_programs);
         for (index, interfaces) in expected.iter().enumerate() {
-            let Some(executor::StartRequest(_, executor::Interfaces(handlers))) =
-                started.iter().find(|executor::StartRequest(hash, _)| {
-                    blake3::hash(&index.to_le_bytes()) == *hash
-                })
+            let Some(executor::StartRequest {
+                interfaces: executor::Interfaces(handlers),
+                ..
+            }) = started
+                .iter()
+                .find(|request| blake3::hash(&index.to_le_bytes()) == request.hash)
             else {
                 panic!()
             };
@@ -243,11 +245,9 @@ fn fuzz() {
                 let public_key = match handler {
                     None => system_programs[interface],
                     Some(handler) => {
-                        let Some(position) =
-                            started.iter().position(|executor::StartRequest(hash, _)| {
-                                blake3::hash(&handler.to_le_bytes()) == *hash
-                            })
-                        else {
+                        let Some(position) = started.iter().position(|request| {
+                            blake3::hash(&handler.to_le_bytes()) == request.hash
+                        }) else {
                             panic!()
                         };
                         *blake3::hash(format!("key {position}").as_bytes()).as_bytes()

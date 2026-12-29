@@ -32,8 +32,7 @@ Shared libraries are legacy. In the era of gigabytes of RAM and terabytes of sto
 Standard interfaces:
 
 - **Artifacts provider**: Registers a function. This function can later be called with an artifact hash and returns the binary. The implementation of this interface is a "server", while users of this interface are the actual providers.
-- **Executor**: Starts and stops other programs.
-- **Message tunneling**: Can be notified of the presence and termination of "external programs" that implement and use specific interfaces. In order to send a message to one of these "external programs", the implementer of the interface answers a request asking for the next message. Messages sent by an "external program" are injected with another request. Messages are encrypted by the implementer of the interface (i.e. ahead of the program doing the sending).
+- **Executor**: Starts and stops other programs. Can also be notified of the presence and termination of "external programs" that implement and use specific interfaces. In order to send a message to one of these "external programs", the implementer of the interface answers a request asking for the next message. Messages sent by an "external program" are injected with another request. Messages are encrypted by the implementer of the interface (i.e. ahead of the program doing the sending). Each user of the interface only has access to the programs that it has itself started or registered, and can only use these programs, or the local system, as handlers of the interfaces of other programs.
 - **TCP/IP**: Open TCP or UDP connections. Used by the core system, but shouldn't be used directly by programs unless when interacting with legacy software.
 - **Link**: Opens and maintains links to other programs identified by their public key.
 - **Cache**: Key-value store, where entries can disappear spontaneously.
@@ -41,12 +40,12 @@ Standard interfaces:
 
 Typical programs:
 
-- The "local executor" is probably the most important program. It implements **executor**, **message tunneling**, and **artifacts-provider**, and makes it possible to start programs on the local machine. Its **executor** interface is typically only allowed access from the equivalent of the local shell or desktop environment program. The equivalent of SSH can be done by allowing access from remote programs.
+- The "local executor" is probably the most important program. It implements **executor** and **artifacts-provider**, and makes it possible to start programs on the local machine. Its **executor** interface is typically only allowed access from the equivalent of the local shell or desktop environment program. The equivalent of SSH can be done by allowing access from remote programs.
 - A cache of artifacts on the file system of the local machine. It uses the **artifacts provider** provider to register itself but also implements the **artifacts provider** interface.   TODO: maybe this registration thing should be a native mechanism, otherwise we have to wait for the registration to happen, which takes an unknown amount of time and is thus a very hacky mechanism
 - A program that loads artifacts from a server on the Internet and uses the **artifacts provider** to register itself.
 - A general-purpose on-disk cache provider.
 - The network stack. Implements the **TCP/IP** interface.
-- The relay. It uses the **TCP/IP** interface to discover other machines (TODO: discovery not designed), and the **message tunneling** interface to notify the local system of other programs that it discovers.
+- The relay. It uses the **TCP/IP** interface to discover other machines (TODO: discovery not designed), and the **executor** interface to notify the local system of other programs that it discovers.
 - The cluster agent. It registers itself towards a central program using the **cluster-orchestrator** interface, and uses **executor** to spawn the programs that have been requested. Its configuration possibly adds CPU and memory limits.
 - The cluster orchestrator. It implements the **cluster-orchestrator** interface and the **executor** interface, and spawns the programs on its cluster agents.
 
