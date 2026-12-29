@@ -766,8 +766,3 @@ extern "C" fn I_UpdateNoBlit() {}
 /// Called by the game at the start of each frame.
 #[unsafe(no_mangle)]
 extern "C" fn I_StartFrame() {}
-
-/// Called by the game in order to receive the inputs of the player.
-// TODO: implement once there is an interface for the keyboard and the mouse
-#[unsafe(no_mangle)]
-extern "C" fn I_StartTic() {}
