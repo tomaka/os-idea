@@ -955,11 +955,6 @@ fn external_program_random() {
                 }),
             ),
             (
-                [0xaa; 32],
-                Vec::new(),
-                Err(RegisterExternalProgramError::DuplicatePublicKey),
-            ),
-            (
                 [0x80; 32],
                 Vec::new(),
                 Err(RegisterExternalProgramError::DuplicatePublicKey),
@@ -973,6 +968,21 @@ fn external_program_random() {
                 [0x90; 32],
                 Vec::new(),
                 Err(RegisterExternalProgramError::DuplicatePublicKey),
+            ),
+            // The host can use the interfaces of the instances, but can't be their handler.
+            ([0xaa; 32], vec![([6; 32], [0x80; 32])], Ok(())),
+            (
+                [0xaa; 32],
+                Vec::new(),
+                Err(RegisterExternalProgramError::DuplicatePublicKey),
+            ),
+            (
+                [0x91; 32],
+                vec![([6; 32], [0xaa; 32])],
+                Err(RegisterExternalProgramError::UnknownInterfaceHandler {
+                    interface: [6; 32],
+                    handler_public_key: [0xaa; 32],
+                }),
             ),
         ] {
             assert_eq!(

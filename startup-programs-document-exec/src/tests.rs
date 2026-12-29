@@ -1,16 +1,23 @@
 #![cfg(test)]
 
-use crate::{BuildInit2Error, build_init2, executor};
-use alloc::{collections::BTreeMap, collections::VecDeque, format, string::String, vec::Vec};
+use crate::{BuildInit2Error, build_init2, executor, init_startup};
+use alloc::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    format,
+    string::String,
+    vec::Vec,
+};
 use program_mailbox::{Delivery, DeliveryKind};
 
 /// Generates random documents, runs the resulting programs with a fake implementation of the
-/// `executor` interface, and checks which programs have been started.
+/// `init-startup` interface, and checks which programs have been started.
 #[test]
 fn fuzz() {
     #[derive(Default)]
     struct State {
-        /// Requests received, in order.
+        /// `true` if the public key of the system has been requested.
+        public_key_requested: bool,
+        /// Programs that have been asked to be started, in order.
         started: Vec<executor::StartRequest>,
         /// Index in `started` of the request that must fail, if any.
         failure: Option<usize>,
@@ -37,9 +44,9 @@ fn fuzz() {
         let random = rng;
         let picks = random.to_le_bytes().map(usize::from);
 
-        let system_programs = (0xc0u8..0xc4)
-            .map(|interface| ([interface; 32], [interface ^ 0xff; 32]))
-            .collect::<BTreeMap<_, _>>();
+        let system_interfaces = (0xc0u8..0xc4)
+            .map(|interface| [interface; 32])
+            .collect::<BTreeSet<_>>();
         // Reach multiple pages of memory from time to time.
         let num_programs = if picks[0] == 0 { 250 } else { picks[0] % 10 };
         let mut document = String::from("[programs]\n");
@@ -89,11 +96,11 @@ fn fuzz() {
             expected.push(interfaces);
         }
 
-        let wasm = match build_init2(&document, &system_programs) {
+        let wasm = match build_init2(&document, &system_interfaces) {
             Ok(wasm) => wasm,
             Err(BuildInit2Error::UnknownSystemProgram { interface, span }) => {
                 assert!(unknown_interface);
-                assert!(!system_programs.contains_key(&interface));
+                assert!(!system_interfaces.contains(&interface));
                 assert_eq!(
                     document[span],
                     *blake3::Hash::from_bytes(interface).to_hex()
@@ -139,7 +146,7 @@ fn fuzz() {
         let mut linker = wasmi::Linker::<State>::new(&engine);
         linker
             .func_wrap(
-                &format!("interface-{}", blake3::Hash::from_bytes(executor::HASH)),
+                &format!("interface-{}", blake3::Hash::from_bytes(init_startup::HASH)),
                 "request",
                 |mut caller: wasmi::Caller<'_, State>, id: u32, ptr: u32, len: u32| {
                     let memory = caller
@@ -154,11 +161,38 @@ fn fuzz() {
                             &mut request,
                         )
                         .unwrap_or_else(|err| panic!("{err}"));
-                    let Ok(request) = executor::StartRequest::decode(&request) else {
-                        panic!()
-                    };
 
                     let state = caller.data_mut();
+                    if init_startup::GetPublicKeyRequest::decode(&request).is_ok() {
+                        assert!(!state.public_key_requested && state.started.is_empty());
+                        state.public_key_requested = true;
+                        let mut response = Vec::new();
+                        init_startup::GetPublicKeyResponse {
+                            tag: (),
+                            public_key: [0xee; 32],
+                        }
+                        .encode_into(|bytes| response.extend_from_slice(bytes));
+                        let mut message = Vec::new();
+                        Delivery {
+                            sender_public_key: &[0xee; 32],
+                            kind: DeliveryKind::Response { id },
+                            message: &response,
+                        }
+                        .encode_into(|bytes| message.extend_from_slice(bytes));
+                        state.messages.push_back(message);
+                        return;
+                    }
+
+                    let Ok(init_startup::ExecutorRequest {
+                        tag: (),
+                        message: request,
+                    }) = init_startup::ExecutorRequest::decode(&request)
+                    else {
+                        panic!()
+                    };
+                    let Ok(request) = executor::StartRequest::decode(request) else {
+                        panic!()
+                    };
                     // The public key of a program is the hash of its position.
                     let public_key =
                         *blake3::hash(format!("key {}", state.started.len()).as_bytes()).as_bytes();
@@ -174,13 +208,20 @@ fn fuzz() {
                         failure_response.encode_into(|bytes| response.extend_from_slice(bytes));
                     }
                     let mut message = Vec::new();
+                    let (kind, response) = if failed && state.failure_response.is_none() {
+                        (DeliveryKind::HandlerTerminated { id }, Vec::new())
+                    } else {
+                        let mut wrapped = Vec::new();
+                        init_startup::ExecutorResponse {
+                            tag: (),
+                            message: &response,
+                        }
+                        .encode_into(|bytes| wrapped.extend_from_slice(bytes));
+                        (DeliveryKind::Response { id }, wrapped)
+                    };
                     Delivery {
                         sender_public_key: &[0xee; 32],
-                        kind: if failed && state.failure_response.is_none() {
-                            DeliveryKind::HandlerTerminated { id }
-                        } else {
-                            DeliveryKind::Response { id }
-                        },
+                        kind,
                         message: &response,
                     }
                     .encode_into(|bytes| message.extend_from_slice(bytes));
@@ -257,7 +298,7 @@ fn fuzz() {
             assert_eq!(handlers.len(), interfaces.len());
             for (interface, handler) in interfaces {
                 let public_key = match handler {
-                    None => system_programs[interface],
+                    None => [0xee; 32],
                     Some(handler) => {
                         let Some(position) = started.iter().position(|request| {
                             blake3::hash(&handler.to_le_bytes()) == request.hash

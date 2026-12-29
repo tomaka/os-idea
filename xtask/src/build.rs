@@ -1,7 +1,7 @@
 use crate::{
     Target, bootstrap_nodes, build_init, build_init_gpu_helper, build_kernel, build_wasm_programs,
 };
-use alloc::collections::BTreeMap;
+use alloc::collections::BTreeSet;
 use core::{net::IpAddr, num::NonZero};
 use std::{
     ffi::OsStr,
@@ -34,8 +34,8 @@ pub struct BuildOutput {
     pub wasm_programs: Vec<([u8; 32], PathBuf)>,
 }
 
-interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/files-disks.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/init-startup.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
@@ -193,11 +193,9 @@ pub fn build(
 
     // All the interfaces built in the system are implemented by `init`. This list must match the
     // interfaces that `init` registers.
-    // `init` generates its keys when it starts. In the meantime, its public key is represented by a
-    // placeholder, which `init` replaces and which must thus be the same as in the code of `init`.
-    let system_programs = [
-        executor::HASH,
+    let system_interfaces = [
         files_disks::HASH,
+        init_startup::HASH,
         input::HASH,
         random::HASH,
         realtime_clock::HASH,
@@ -207,10 +205,9 @@ pub fn build(
         vulkan::HASH,
     ]
     .into_iter()
-    .map(|interface| (interface, *b"<public key of the init program>"))
-    .collect::<BTreeMap<_, _>>();
+    .collect::<BTreeSet<_>>();
 
-    let init2 = startup_programs_document_exec::build_init2(&startup_programs, &system_programs)
+    let init2 = startup_programs_document_exec::build_init2(&startup_programs, &system_interfaces)
         .unwrap_or_else(|err| {
             panic!(
                 "invalid list of startup programs: {}",

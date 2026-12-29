@@ -6,6 +6,7 @@ mod display;
 mod executor_interface;
 mod files_disks;
 mod gpu;
+mod init_startup;
 mod input;
 mod kernel_modules;
 mod network;
@@ -55,8 +56,8 @@ struct Timex {
 }
 
 /// Entry point of the init program. Starts `init2.wasm`, which is found on the boot partition and is
-/// expected to start all the other programs through the `executor` interface, then runs the programs
-/// forever.
+/// expected to start all the other programs through the `init-startup` interface, then runs the
+/// programs forever.
 ///
 /// The public key of the init program is different every time it starts.
 pub fn run() -> ! {
@@ -197,6 +198,7 @@ pub fn run() -> ! {
         }
     }
 
+    // The key pair of `init` is randomly generated every time the system starts.
     // The secret key is never written anywhere, and other programs only know the public key.
     let mut secret_key = [0u8; 32];
     // SAFETY: `secret_key` is a valid writable buffer of the given length.
@@ -234,7 +236,7 @@ pub fn run() -> ! {
         let mut executor_builder = executor::ExecutorBuilder::new();
         executor_builder
             .register_native_interface(
-                executor_interface::bindings::executor::HASH,
+                init_startup::bindings::init_startup::HASH,
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
             .unwrap_or_else(|_| unreachable!());
@@ -291,28 +293,15 @@ pub fn run() -> ! {
     };
 
     // `init2.wasm` is the only program started by `init` itself. It only has access to the
-    // `executor` interface.
+    // `init-startup` interface.
     match std::fs::read("/boot/init2.wasm") {
-        Ok(mut wasm) => {
-            // `init2.wasm` indicates which programs use the interfaces implemented natively, and thus
-            // contains the public key of `init`. As this public key isn't known when `init2.wasm` is
-            // built, it contains a placeholder instead. The placeholder must be the same as in
-            // `xtask`.
-            let mut offset = 0;
-            while let Some(candidate) = wasm.get_mut(offset..).and_then(|w| w.get_mut(..32)) {
-                if candidate == b"<public key of the init program>" {
-                    candidate
-                        .copy_from_slice(x25519_dalek::PublicKey::from(&secret_key).as_bytes());
-                }
-                offset += 1;
-            }
-
+        Ok(wasm) => {
             if let Err(err) = executor_interface::start_program(
                 &executor,
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
                 &wasm,
                 &alloc::collections::BTreeMap::from([(
-                    executor_interface::bindings::executor::HASH,
+                    init_startup::bindings::init_startup::HASH,
                     x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
                 )]),
             ) {
@@ -329,9 +318,8 @@ pub fn run() -> ! {
     let mut next_timer_key = 0u64;
 
     let mut udp = udp::Udp::new();
-    let mut executor_interface = executor_interface::ExecutorInterface::new(
-        x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
-    );
+    let mut init_startup =
+        init_startup::InitStartup::new(x25519_dalek::PublicKey::from(&secret_key).to_bytes());
     let mut files_disks = files_disks::FilesDisks::new();
     let mut input_devices = input::devices::Devices::open(monotonic_origin);
     let mut input = input::Input::new(
@@ -508,8 +496,8 @@ pub fn run() -> ! {
                 sender,
                 id,
                 message,
-            } if interface == executor_interface::bindings::executor::HASH => {
-                match executor_interface.request(&executor, sender, id, &message, |hash| {
+            } if interface == init_startup::bindings::init_startup::HASH => {
+                match init_startup.request(&executor, sender, id, &message, |hash| {
                     // The programs are stored at the root of the boot partition.
                     let mut path = String::from("/boot/");
                     for byte in hash {
@@ -528,7 +516,7 @@ pub fn run() -> ! {
                     Ok(responses) => {
                         for response in responses {
                             executor.respond_native(
-                                &executor_interface::bindings::executor::HASH,
+                                &init_startup::bindings::init_startup::HASH,
                                 &response.requester,
                                 response.id,
                                 response.message,
@@ -537,26 +525,26 @@ pub fn run() -> ! {
                     }
                     // TODO: kill the sender?
                     Err(executor_interface::InvalidMessage) => {
-                        println!("Invalid executor request");
+                        println!("Invalid init-startup request");
                     }
                 }
             }
-            // The `executor` interface doesn't have any notification.
+            // The `init-startup` interface doesn't have any notification.
             // TODO: kill the sender?
             executor::RunOutcome::NativeNotification { interface, .. }
-                if interface == executor_interface::bindings::executor::HASH =>
+                if interface == init_startup::bindings::init_startup::HASH =>
             {
-                println!("Invalid notification on the executor interface");
+                println!("Invalid notification on the init-startup interface");
             }
             executor::RunOutcome::NativeUserTerminated { interface, user }
-                if interface == executor_interface::bindings::executor::HASH =>
+                if interface == init_startup::bindings::init_startup::HASH =>
             {
-                executor_interface.user_terminated(&executor, &user);
+                init_startup.user_terminated(&executor, &user);
             }
             executor::RunOutcome::ExternalMessageReady { program } => {
-                for response in executor_interface.on_message_ready(&executor, &program) {
+                for response in init_startup.on_message_ready(&executor, &program) {
                     executor.respond_native(
-                        &executor_interface::bindings::executor::HASH,
+                        &init_startup::bindings::init_startup::HASH,
                         &response.requester,
                         response.id,
                         response.message,
@@ -905,7 +893,7 @@ pub fn run() -> ! {
                 println!("Invalid notification on the random interface");
             }
             // None of the `test`, `realtime-clock`, and `random` interfaces needs to track its users,
-            // and the `executor`, `timer`, `vulkan`, `input`, and `files-disks` interfaces don't need
+            // and the `init-startup`, `timer`, `vulkan`, `input`, and `files-disks` interfaces don't need
             // to know when a user connects.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
