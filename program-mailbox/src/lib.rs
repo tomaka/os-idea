@@ -1,7 +1,7 @@
 //! Encoding and decoding of the messages delivered to programs.
 //!
 //! This is the format of the messages that Wasm programs receive by calling `wait_for_message`,
-//! and of the messages carried by the `message-tunneling` interface.
+//! and of the messages carried by the `executor` interface.
 //!
 //! A message is encoded as a CBOR sequence of:
 //!

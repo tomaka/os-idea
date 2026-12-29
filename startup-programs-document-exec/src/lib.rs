@@ -26,7 +26,9 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/executor
 /// the public key of that program.
 ///
 /// The generated program starts the programs one by one, each program being started after the ones
-/// that handle the interfaces that it uses, then returns. It traps if a request fails.
+/// that handle the interfaces that it uses, then waits forever, as the programs that it has started
+/// terminate at the same time as itself. It traps if a request fails, which consequently terminates
+/// all the programs that it has already started.
 ///
 /// # Panic
 ///
@@ -70,8 +72,12 @@ pub fn build_init2(
         }
 
         let start = memory.len();
-        executor::StartRequest(program.hash, executor::Interfaces(interfaces.clone()))
-            .encode_into(|bytes| memory.extend_from_slice(bytes));
+        executor::StartRequest {
+            tag: (),
+            hash: program.hash,
+            interfaces: executor::Interfaces(interfaces.clone()),
+        }
+        .encode_into(|bytes| memory.extend_from_slice(bytes));
         requests.push(start..memory.len());
 
         for (interface, binding) in &program.interfaces {
@@ -82,8 +88,12 @@ pub fn build_init2(
             let mut interfaces = interfaces.clone();
             interfaces.insert(*interface, [0xff; 32]);
             let mut other = Vec::new();
-            executor::StartRequest(program.hash, executor::Interfaces(interfaces))
-                .encode_into(|bytes| other.extend_from_slice(bytes));
+            executor::StartRequest {
+                tag: (),
+                hash: program.hash,
+                interfaces: executor::Interfaces(interfaces),
+            }
+            .encode_into(|bytes| other.extend_from_slice(bytes));
             let offset = memory[start..]
                 .iter()
                 .zip(&other)
@@ -238,7 +248,17 @@ pub fn build_init2(
                 .memory_copy(0, 0);
         }
     }
-    instructions.end();
+    instructions
+        // Wait forever. No message is ever received, as this program doesn't handle any interface
+        // and no longer has any request in progress.
+        .loop_(wasm_encoder::BlockType::Empty)
+        .i32_const(response_ptr)
+        .i32_const(i32::from(RESPONSE_BUFFER_LEN))
+        .call(1)
+        .drop()
+        .br(0)
+        .end()
+        .end();
     let mut code = wasm_encoder::CodeSection::new();
     code.function(&main);
 

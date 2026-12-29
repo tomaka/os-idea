@@ -489,6 +489,7 @@ fn interface_users_random() {
 
 /// Users send requests and notifications to a handler. The host decides at random what each
 /// instance does: users send a message or trap, while the handler answers a request or traps.
+/// The host also terminates instances at random moments, after which they must not run anymore.
 /// Every message received by an instance is reported to the host. Checks that each request leads
 /// to exactly one response, or to exactly one failure if the handler has terminated.
 /// This includes situations where the handler answers a user that is itself suspended sending
@@ -584,6 +585,8 @@ fn terminated_handler_random() {
     let mut num_responses = 0usize;
     let mut num_terminated_after_received = 0usize;
     let mut num_terminated_other = 0usize;
+    let mut num_killed_handlers = 0usize;
+    let mut num_killed_users = 0usize;
 
     let mut rng_state = 0xd1b5_4a32_d192_ed03u64;
 
@@ -641,6 +644,8 @@ fn terminated_handler_random() {
         let mut trapping = hashbrown::HashSet::<[u8; 32], fnv::FnvBuildHasher>::default();
         let mut terminated = hashbrown::HashSet::<[u8; 32], fnv::FnvBuildHasher>::default();
         let mut handler_told_to_trap = false;
+        // Instances passed to `terminate_instance`.
+        let mut killed = hashbrown::HashSet::<[u8; 32], fnv::FnvBuildHasher>::default();
         let mut next_id = 2u32;
 
         loop {
@@ -648,11 +653,41 @@ fn terminated_handler_random() {
             rng_state ^= rng_state >> 7;
             rng_state ^= rng_state << 17;
 
+            if (rng_state >> 40).is_multiple_of(256) {
+                let index = usize::try_from((rng_state >> 48) % 64)
+                    .unwrap_or_else(|_| unreachable!())
+                    % (num_users + 1);
+                let key = if index < num_users {
+                    Some([u8::try_from(index).unwrap_or_else(|_| unreachable!()); 32])
+                } else {
+                    handler_can_trap.then_some([0x80; 32])
+                };
+                if let Some(key) = key {
+                    executor.terminate_instance(&key);
+                    if !terminated.contains(&key) && killed.insert(key) {
+                        if key == [0x80; 32] {
+                            num_killed_handlers += 1;
+                        } else {
+                            num_killed_users += 1;
+                        }
+                    }
+                }
+            }
+
             let outcome = if rng_state.is_multiple_of(4) {
                 None
             } else {
                 Some(executor.run())
             };
+
+            // Instances don't run anymore after having been terminated.
+            if let Some(
+                RunOutcome::NativeRequest { sender, .. }
+                | RunOutcome::NativeNotification { sender, .. },
+            ) = &outcome
+            {
+                assert!(!killed.contains(sender));
+            }
 
             match outcome {
                 Some(RunOutcome::Ran | RunOutcome::NativeUserConnected { .. }) => {}
@@ -664,9 +699,9 @@ fn terminated_handler_random() {
                 }
                 Some(RunOutcome::NativeUserTerminated { user, .. }) => {
                     if user == [0x80; 32] {
-                        assert!(handler_told_to_trap);
+                        assert!(handler_told_to_trap || killed.contains(&user));
                     } else {
-                        assert!(trapping.contains(&user));
+                        assert!(trapping.contains(&user) || killed.contains(&user));
                     }
                     terminated.insert(user);
                 }
@@ -723,6 +758,8 @@ fn terminated_handler_random() {
                                 Some(RequestState::Sent | RequestState::SentAfterTermination) => {
                                     num_terminated_other += 1
                                 }
+                                // The handler has been terminated before answering.
+                                Some(RequestState::Answered) if killed.contains(&[0x80; 32]) => {}
                                 Some(RequestState::Answered) | None => panic!(),
                             }
                         }
@@ -803,14 +840,17 @@ fn terminated_handler_random() {
         // No request is left without a response or a failure.
         assert!(requests.keys().all(|(user, _)| terminated.contains(user)));
         assert!(trapping.iter().all(|user| terminated.contains(user)));
-        if !handler_told_to_trap {
-            assert!(notifications.is_empty());
+        assert!(killed.iter().all(|key| terminated.contains(key)));
+        if !handler_told_to_trap && !killed.contains(&[0x80; 32]) {
+            assert!(notifications.iter().all(|(user, _)| killed.contains(user)));
         }
     }
 
     assert_ne!(num_responses, 0);
     assert_ne!(num_terminated_after_received, 0);
     assert_ne!(num_terminated_other, 0);
+    assert_ne!(num_killed_handlers, 0);
+    assert_ne!(num_killed_users, 0);
 }
 
 /// An external program uses an interface handled by an instance, and handles an interface used by

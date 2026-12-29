@@ -19,12 +19,15 @@ fn fuzz() {
         failure_response: Option<executor::StartResponse>,
         /// Messages waiting to be delivered by `wait_for_message`.
         messages: VecDeque<Vec<u8>>,
+        /// `true` if the program has called `wait_for_message` while no message was going to be
+        /// delivered, and is thus waiting forever.
+        waiting_forever: bool,
     }
 
     // State of the xorshift random number generator.
     let mut rng = 0x2545_f491_4f6c_dd1du64;
     // Number of documents that have been rejected, whose program has trapped, and whose
-    // program has succeeded.
+    // program has started all the other ones.
     let mut num_outcomes = [0; 3];
 
     for _ in 0..500 {
@@ -190,16 +193,19 @@ fn fuzz() {
             .func_wrap(
                 "interface",
                 "wait_for_message",
-                |mut caller: wasmi::Caller<'_, State>, ptr: u32, len: u32| -> u32 {
+                |mut caller: wasmi::Caller<'_, State>,
+                 ptr: u32,
+                 len: u32|
+                 -> Result<u32, wasmi::Error> {
                     let memory = caller
                         .get_export("memory")
                         .and_then(wasmi::Extern::into_memory)
                         .unwrap_or_else(|| panic!());
-                    let message = caller
-                        .data_mut()
-                        .messages
-                        .pop_front()
-                        .unwrap_or_else(|| panic!());
+                    let Some(message) = caller.data_mut().messages.pop_front() else {
+                        // Stop the execution.
+                        caller.data_mut().waiting_forever = true;
+                        return Err(wasmi::Error::new("waiting forever"));
+                    };
                     let message_len = u32::try_from(message.len()).unwrap_or_else(|_| panic!());
                     assert!(message_len <= len);
                     memory
@@ -209,7 +215,7 @@ fn fuzz() {
                             &message,
                         )
                         .unwrap_or_else(|err| panic!("{err}"));
-                    message_len
+                    Ok(message_len)
                 },
             )
             .unwrap_or_else(|err| panic!("{err}"));
@@ -219,22 +225,32 @@ fn fuzz() {
             .unwrap_or_else(|err| panic!("{err}"))
             .call(&mut store, ());
 
+        let Err(err) = result else {
+            panic!("the program must never return")
+        };
+
         let started = &store.data().started;
         if let Some(failure) = failure {
-            assert!(result.is_err());
+            assert_eq!(
+                err.as_trap_code(),
+                Some(wasmi::TrapCode::UnreachableCodeReached)
+            );
+            assert!(!store.data().waiting_forever);
             // Nothing is started after a failure.
             assert_eq!(started.len(), failure + 1);
             num_outcomes[1] += 1;
             continue;
         }
 
-        result.unwrap_or_else(|err| panic!("{err}"));
+        assert!(store.data().waiting_forever, "{err}");
         assert_eq!(started.len(), num_programs);
         for (index, interfaces) in expected.iter().enumerate() {
-            let Some(executor::StartRequest(_, executor::Interfaces(handlers))) =
-                started.iter().find(|executor::StartRequest(hash, _)| {
-                    blake3::hash(&index.to_le_bytes()) == *hash
-                })
+            let Some(executor::StartRequest {
+                interfaces: executor::Interfaces(handlers),
+                ..
+            }) = started
+                .iter()
+                .find(|request| blake3::hash(&index.to_le_bytes()) == request.hash)
             else {
                 panic!()
             };
@@ -243,11 +259,9 @@ fn fuzz() {
                 let public_key = match handler {
                     None => system_programs[interface],
                     Some(handler) => {
-                        let Some(position) =
-                            started.iter().position(|executor::StartRequest(hash, _)| {
-                                blake3::hash(&handler.to_le_bytes()) == *hash
-                            })
-                        else {
+                        let Some(position) = started.iter().position(|request| {
+                            blake3::hash(&handler.to_le_bytes()) == request.hash
+                        }) else {
                             panic!()
                         };
                         *blake3::hash(format!("key {position}").as_bytes()).as_bytes()

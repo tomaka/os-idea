@@ -8,7 +8,6 @@ mod files_disks;
 mod gpu;
 mod input;
 mod kernel_modules;
-mod message_tunneling;
 mod network;
 pub mod udp;
 mod vulkan;
@@ -271,12 +270,6 @@ pub fn run() -> ! {
             .unwrap_or_else(|_| unreachable!());
         executor_builder
             .register_native_interface(
-                message_tunneling::bindings::message_tunneling::HASH,
-                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
-            )
-            .unwrap_or_else(|_| unreachable!());
-        executor_builder
-            .register_native_interface(
                 vulkan::bindings::vulkan::HASH,
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
@@ -336,7 +329,9 @@ pub fn run() -> ! {
     let mut next_timer_key = 0u64;
 
     let mut udp = udp::Udp::new();
-    let mut message_tunneling = message_tunneling::MessageTunneling::new();
+    let mut executor_interface = executor_interface::ExecutorInterface::new(
+        x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+    );
     let mut files_disks = files_disks::FilesDisks::new();
     let mut input_devices = input::devices::Devices::open(monotonic_origin);
     let mut input = input::Input::new(
@@ -514,115 +509,36 @@ pub fn run() -> ! {
                 id,
                 message,
             } if interface == executor_interface::bindings::executor::HASH => {
-                match executor_interface::bindings::executor::StartRequest::decode(&message) {
-                    Ok(executor_interface::bindings::executor::StartRequest(
-                        hash,
-                        executor_interface::bindings::executor::Interfaces(interfaces),
-                    )) => {
-                        // The programs are stored at the root of the boot partition.
-                        let mut path = String::from("/boot/");
-                        for byte in hash {
-                            path.push_str(&format!("{byte:02x}"));
+                match executor_interface.request(&executor, sender, id, &message, |hash| {
+                    // The programs are stored at the root of the boot partition.
+                    let mut path = String::from("/boot/");
+                    for byte in hash {
+                        path.push_str(&format!("{byte:02x}"));
+                    }
+                    path.push_str(".wasm");
+                    std::fs::read(&path).map_err(|err| {
+                        println!("Failed to read {path}: {err}");
+                        if err.kind() == std::io::ErrorKind::OutOfMemory {
+                            executor_interface::LoadProgramError::OutOfMemory
+                        } else {
+                            executor_interface::LoadProgramError::NotFound
                         }
-                        path.push_str(".wasm");
-
-                        // TODO: this blocks all the programs while the new one is being compiled
-                        let outcome = match std::fs::read(&path) {
-                            Ok(wasm) => executor_interface::start_program(
-                                &executor,
-                                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
-                                &wasm,
-                                &interfaces,
-                            ),
-                            Err(err) if err.kind() == std::io::ErrorKind::OutOfMemory => {
-                                Err(executor_interface::StartProgramError::OutOfMemory)
-                            }
-                            // The request is never answered if the program can't be found.
-                            Err(err) => {
-                                println!("Failed to read {path}: {err}");
-                                continue;
-                            }
-                        };
-                        if let Err(err) = &outcome {
-                            println!("Failed to start {path}: {err}");
+                    })
+                }) {
+                    Ok(responses) => {
+                        for response in responses {
+                            executor.respond_native(
+                                &executor_interface::bindings::executor::HASH,
+                                &response.requester,
+                                response.id,
+                                response.message,
+                            );
                         }
-                        let mut response = Vec::new();
-                        match outcome {
-                            Ok(program) => {
-                                executor_interface::bindings::executor::ProgramStarted {
-                                    tag: (),
-                                    program,
-                                }
-                                .encode_into(|bytes| response.extend_from_slice(bytes));
-                            }
-                            Err(
-                                executor_interface::StartProgramError::OutOfMemory
-                                | executor_interface::StartProgramError::Compile(
-                                    executor::ModuleBuilderError::Vm(
-                                        executor::low_level_vm::Error::Allocation,
-                                    ),
-                                )
-                                | executor_interface::StartProgramError::Instantiate(
-                                    executor::InstanceBuilderError::Vm(
-                                        executor::low_level_vm::Error::Allocation,
-                                    ),
-                                ),
-                            ) => {
-                                executor_interface::bindings::executor::OutOfMemory { tag: () }
-                                    .encode_into(|bytes| response.extend_from_slice(bytes));
-                            }
-                            Err(
-                                executor_interface::StartProgramError::Compile(_)
-                                | executor_interface::StartProgramError::Instantiate(
-                                    executor::InstanceBuilderError::Vm(_),
-                                ),
-                            ) => {
-                                executor_interface::bindings::executor::InvalidProgram { tag: () }
-                                    .encode_into(|bytes| response.extend_from_slice(bytes));
-                            }
-                            Err(executor_interface::StartProgramError::MissingInterface {
-                                interface,
-                            }) => {
-                                executor_interface::bindings::executor::InterfaceNotBound {
-                                    tag: (),
-                                    interface,
-                                }
-                                .encode_into(|bytes| response.extend_from_slice(bytes));
-                            }
-                            // `MissingInterfaceHandler` happens if the interface is bound to
-                            // `init`, but `init` doesn't implement it.
-                            Err(executor_interface::StartProgramError::Instantiate(
-                                executor::InstanceBuilderError::UnknownInterfaceHandler {
-                                    interface,
-                                    ..
-                                }
-                                | executor::InstanceBuilderError::MissingInterfaceHandler {
-                                    interface,
-                                },
-                            )) => {
-                                executor_interface::bindings::executor::InvalidInterfaceHandler {
-                                    tag: (),
-                                    interface,
-                                }
-                                .encode_into(|bytes| response.extend_from_slice(bytes));
-                            }
-                            // The interfaces come from a map, and the public key is random.
-                            Err(executor_interface::StartProgramError::Instantiate(
-                                executor::InstanceBuilderError::DuplicateInterfaceHandler {
-                                    ..
-                                }
-                                | executor::InstanceBuilderError::DuplicatePublicKey,
-                            )) => unreachable!(),
-                        }
-                        executor.respond_native(
-                            &executor_interface::bindings::executor::HASH,
-                            &sender,
-                            id,
-                            response,
-                        );
                     }
                     // TODO: kill the sender?
-                    Err(err) => println!("Invalid executor request: {err:?}"),
+                    Err(executor_interface::InvalidMessage) => {
+                        println!("Invalid executor request");
+                    }
                 }
             }
             // The `executor` interface doesn't have any notification.
@@ -631,6 +547,21 @@ pub fn run() -> ! {
                 if interface == executor_interface::bindings::executor::HASH =>
             {
                 println!("Invalid notification on the executor interface");
+            }
+            executor::RunOutcome::NativeUserTerminated { interface, user }
+                if interface == executor_interface::bindings::executor::HASH =>
+            {
+                executor_interface.user_terminated(&executor, &user);
+            }
+            executor::RunOutcome::ExternalMessageReady { program } => {
+                for response in executor_interface.on_message_ready(&executor, &program) {
+                    executor.respond_native(
+                        &executor_interface::bindings::executor::HASH,
+                        &response.requester,
+                        response.id,
+                        response.message,
+                    );
+                }
             }
             executor::RunOutcome::NativeRequest {
                 interface,
@@ -683,51 +614,6 @@ pub fn run() -> ! {
                 // External programs can terminate then be registered again with the same public
                 // key, in which case they must not receive the responses to their old requests.
                 timers.retain(|_, (requester, _)| *requester != user);
-            }
-            executor::RunOutcome::NativeRequest {
-                interface,
-                sender,
-                id,
-                message,
-            } if interface == message_tunneling::bindings::message_tunneling::HASH => {
-                match message_tunneling.request(&executor, sender, id, &message) {
-                    Ok(responses) => {
-                        for response in responses {
-                            executor.respond_native(
-                                &message_tunneling::bindings::message_tunneling::HASH,
-                                &response.requester,
-                                response.id,
-                                response.message,
-                            );
-                        }
-                    }
-                    // TODO: kill the sender?
-                    Err(message_tunneling::InvalidMessage) => {
-                        println!("Invalid message-tunneling request");
-                    }
-                }
-            }
-            // The `message-tunneling` interface doesn't have any notification.
-            // TODO: kill the sender?
-            executor::RunOutcome::NativeNotification { interface, .. }
-                if interface == message_tunneling::bindings::message_tunneling::HASH =>
-            {
-                println!("Invalid notification on the message-tunneling interface");
-            }
-            executor::RunOutcome::NativeUserTerminated { interface, user }
-                if interface == message_tunneling::bindings::message_tunneling::HASH =>
-            {
-                message_tunneling.user_terminated(&executor, &user);
-            }
-            executor::RunOutcome::ExternalMessageReady { program } => {
-                for response in message_tunneling.on_message_ready(&executor, &program) {
-                    executor.respond_native(
-                        &message_tunneling::bindings::message_tunneling::HASH,
-                        &response.requester,
-                        response.id,
-                        response.message,
-                    );
-                }
             }
             executor::RunOutcome::NativeRequest {
                 interface,
@@ -1018,9 +904,9 @@ pub fn run() -> ! {
             {
                 println!("Invalid notification on the random interface");
             }
-            // None of the `executor`, `test`, `realtime-clock`, and `random` interfaces needs to
-            // track its users, and the `timer`, `message-tunneling`, `vulkan`, `input`, and
-            // `files-disks` interfaces don't need to know when a user connects.
+            // None of the `test`, `realtime-clock`, and `random` interfaces needs to track its users,
+            // and the `executor`, `timer`, `vulkan`, `input`, and `files-disks` interfaces don't need
+            // to know when a user connects.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.
