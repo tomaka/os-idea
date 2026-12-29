@@ -53,7 +53,7 @@ runs:
         path: |
           target/init-gpu-helper/x86_64-uefi/gpu
           target/init-gpu-helper/x86_64-uefi/firmware
-        key: gpu-helper-x86_64-uefi-${{ hashFiles('init-gpu-helper/Cargo.toml', 'init-gpu-helper/Cargo.lock', 'init-gpu-helper/protocol.cddl', 'init-gpu-helper/src/main.rs', 'xtask/init-gpu-helper-Dockerfile', 'xtask/src/build_init_gpu_helper.rs') }}
+        key: gpu-helper-x86_64-uefi-${{ hashFiles('init-gpu-helper/Cargo.toml', 'init-gpu-helper/Cargo.lock', 'init-gpu-helper/protocol.cddl', 'init-gpu-helper/src/main.rs', 'init-gpu-helper/src/vulkan.rs', 'init-gpu-helper/src/vulkan/commands.rs', 'init-gpu-helper/src/vulkan/convert.rs', 'init-gpu-helper/src/vulkan/objects.rs', 'interfaces/vulkan.cddl', 'xtask/init-gpu-helper-Dockerfile', 'xtask/src/build_init_gpu_helper.rs') }}
 
     - name: Restore Cargo dependencies and build artifacts
       id: cargo

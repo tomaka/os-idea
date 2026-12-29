@@ -1,0 +1,1706 @@
+; Gives access to the GPUs, by using the same concepts as Vulkan 1.3.
+;
+; Unless indicated otherwise, everything behaves as described in the specification of Vulkan. The
+; numeric values of enumerations and flags are the same as in Vulkan, and the messages and their
+; fields are named after the corresponding functions, structures, and fields. The differences are:
+;
+; - Memory can't be mapped, as programs can't share memory with each other. Instead, the program
+;   sends the data that it writes with `flush-memory-request`, and receives the data that it reads
+;   with `invalidate-memory-request`. This is necessary for all types of memory: contrary to
+;   Vulkan, there is never any host-coherent memory.
+; - A command buffer is recorded with a single message that contains all its commands. There is
+;   consequently no command pool and no secondary command buffer.
+; - An object can be destroyed at any time, even if the GPU or another object is still using it. It
+;   then stays alive for as long as necessary. There is consequently no message to wait for a queue
+;   or a device to be idle.
+; - Render passes and framebuffers aren't available, as they are superseded by dynamic rendering.
+; - Events, sparse resources, pipeline caches, and the formats that were added after Vulkan 1.0
+;   aren't available.
+;
+; Messages are processed in the order in which they are sent. It isn't necessary to wait for the
+; response to a request before sending the next message, except in order to know the identifier of
+; an object that has been created.
+;
+; Objects are identified by numbers that are never reused, and that only have a meaning for the
+; program that has created them. All the objects of a program are destroyed when it terminates.
+;
+; It is the responsibility of the program to follow the rules of the Vulkan specification that are
+; named "valid usage". Violating them has unpredictable consequences, but only for the objects of
+; the program itself. Some violations, in particular using an object that doesn't exist, are
+; detected and lead to a `VK_ERROR_VALIDATION_FAILED_EXT` error.
+;
+; If the GPU or its driver crashes, all requests that use existing objects, including the ones
+; waiting for an answer, are answered with a `VK_ERROR_DEVICE_LOST` error. The program can then
+; create a new device.
+;
+; Every message, every response, and every command starts with a tag that identifies its type. This
+; tag is the xxHash64, with a seed of 0, of its name in this document.
+
+; TODO: add a way to show images on the screen
+
+message =
+    [ enumerate-physical-devices-request, enumerate-physical-devices-response ] /
+    [ get-format-properties-request, get-format-properties-response ] /
+    [ get-image-format-properties-request, get-image-format-properties-response ] /
+    [ create-device-request, create-device-response ] /
+    destroy-notification /
+    [ allocate-memory-request, allocate-memory-response ] /
+    [ flush-memory-request, flush-memory-response ] /
+    [ invalidate-memory-request, invalidate-memory-response ] /
+    [ create-buffer-request, create-buffer-response ] /
+    [ create-image-request, create-image-response ] /
+    [ bind-buffer-memory-request, bind-buffer-memory-response ] /
+    [ bind-image-memory-request, bind-image-memory-response ] /
+    [ get-image-subresource-layout-request, get-image-subresource-layout-response ] /
+    [ create-buffer-view-request, create-buffer-view-response ] /
+    [ create-image-view-request, create-image-view-response ] /
+    [ create-sampler-request, create-sampler-response ] /
+    [ create-shader-module-request, create-shader-module-response ] /
+    [ create-descriptor-set-layout-request, create-descriptor-set-layout-response ] /
+    [ create-descriptor-pool-request, create-descriptor-pool-response ] /
+    [ allocate-descriptor-sets-request, allocate-descriptor-sets-response ] /
+    [ update-descriptor-sets-request, update-descriptor-sets-response ] /
+    [ create-pipeline-layout-request, create-pipeline-layout-response ] /
+    [ create-graphics-pipeline-request, create-graphics-pipeline-response ] /
+    [ create-compute-pipeline-request, create-compute-pipeline-response ] /
+    [ create-query-pool-request, create-query-pool-response ] /
+    [ get-query-pool-results-request, get-query-pool-results-response ] /
+    [ create-fence-request, create-fence-response ] /
+    [ reset-fences-request, reset-fences-response ] /
+    [ wait-for-fences-request, wait-for-fences-response ] /
+    [ create-semaphore-request, create-semaphore-response ] /
+    [ get-semaphore-counter-value-request, get-semaphore-counter-value-response ] /
+    [ signal-semaphore-request, signal-semaphore-response ] /
+    [ wait-semaphores-request, wait-semaphores-response ] /
+    [ create-command-buffer-request, create-command-buffer-response ] /
+    [ queue-submit-request, queue-submit-response ]
+
+; Response to a request that has failed.
+error = [
+    tag: 0xd6f35dd608d0a203,
+    ; Value of `VkResult`.
+    result: -2147483648..-1,
+]
+
+; Response to a request that has succeeded and that doesn't return anything.
+success = [
+    tag: 0x6d28ab33201fe964,
+]
+
+; Response to a request that waits for something, when the timeout has elapsed.
+timeout = [
+    tag: 0xfa61a36833ded806,
+]
+
+
+; # Physical devices
+
+; Asks for the list of GPUs. The first one is the preferred one.
+enumerate-physical-devices-request = [
+    tag: 0xbf37122ff340da56,
+]
+
+enumerate-physical-devices-response = physical-devices / error
+
+physical-devices = [
+    tag: 0x31afe286defe4c5c,
+    ; Never changes while the program is running. Can be empty.
+    physical-devices: [ * physical-device-properties ],
+]
+
+; Index of a physical device in the list of `physical-devices`.
+physical-device = uint .size 4
+
+physical-device-properties = [
+    device-name: tstr,
+    device-type: physical-device-type,
+    vendor-id: uint .size 4,
+    device-id: uint .size 4,
+    ; The version of Vulkan supported by the driver. Always at least 1.3. This is purely
+    ; informative, as only what is described in this document is available.
+    api-version: uint .size 4,
+    driver-version: uint .size 4,
+    limits: physical-device-limits,
+    ; Names of the optional features that are supported. See `create-device-request`.
+    features: [ * tstr ],
+    queue-families: [ * queue-family-properties ],
+    memory-heaps: [ * memory-heap ],
+    memory-types: [ * memory-type ],
+]
+
+; Value of `VkPhysicalDeviceType`.
+physical-device-type = 0..4
+
+queue-family-properties = [
+    ; Value of `VkQueueFlags`. Only contains `VK_QUEUE_GRAPHICS_BIT`, `VK_QUEUE_COMPUTE_BIT`, and
+    ; `VK_QUEUE_TRANSFER_BIT`.
+    queue-flags: 0..7,
+    queue-count: uint .size 4,
+    timestamp-valid-bits: uint .size 4,
+    min-image-transfer-granularity: extent3d,
+]
+
+memory-heap = [
+    ; In bytes.
+    size: uint,
+    device-local: bool,
+]
+
+memory-type = [
+    ; Value of `VkMemoryPropertyFlags`. Never contains `VK_MEMORY_PROPERTY_HOST_COHERENT_BIT`.
+    property-flags: uint .size 4,
+    heap-index: uint .size 4,
+]
+
+; See `VkPhysicalDeviceLimits`.
+physical-device-limits = [
+    max-image-dimension1d: uint .size 4,
+    max-image-dimension2d: uint .size 4,
+    max-image-dimension3d: uint .size 4,
+    max-image-dimension-cube: uint .size 4,
+    max-image-array-layers: uint .size 4,
+    max-texel-buffer-elements: uint .size 4,
+    max-uniform-buffer-range: uint .size 4,
+    max-storage-buffer-range: uint .size 4,
+    max-push-constants-size: uint .size 4,
+    max-memory-allocation-count: uint .size 4,
+    max-sampler-allocation-count: uint .size 4,
+    buffer-image-granularity: uint,
+    max-bound-descriptor-sets: uint .size 4,
+    max-per-stage-descriptor-samplers: uint .size 4,
+    max-per-stage-descriptor-uniform-buffers: uint .size 4,
+    max-per-stage-descriptor-storage-buffers: uint .size 4,
+    max-per-stage-descriptor-sampled-images: uint .size 4,
+    max-per-stage-descriptor-storage-images: uint .size 4,
+    max-per-stage-resources: uint .size 4,
+    max-descriptor-set-samplers: uint .size 4,
+    max-descriptor-set-uniform-buffers: uint .size 4,
+    max-descriptor-set-uniform-buffers-dynamic: uint .size 4,
+    max-descriptor-set-storage-buffers: uint .size 4,
+    max-descriptor-set-storage-buffers-dynamic: uint .size 4,
+    max-descriptor-set-sampled-images: uint .size 4,
+    max-descriptor-set-storage-images: uint .size 4,
+    max-vertex-input-attributes: uint .size 4,
+    max-vertex-input-bindings: uint .size 4,
+    max-vertex-input-attribute-offset: uint .size 4,
+    max-vertex-input-binding-stride: uint .size 4,
+    max-vertex-output-components: uint .size 4,
+    max-tessellation-generation-level: uint .size 4,
+    max-tessellation-patch-size: uint .size 4,
+    max-tessellation-control-per-vertex-input-components: uint .size 4,
+    max-tessellation-control-per-vertex-output-components: uint .size 4,
+    max-tessellation-control-per-patch-output-components: uint .size 4,
+    max-tessellation-control-total-output-components: uint .size 4,
+    max-tessellation-evaluation-input-components: uint .size 4,
+    max-tessellation-evaluation-output-components: uint .size 4,
+    max-geometry-shader-invocations: uint .size 4,
+    max-geometry-input-components: uint .size 4,
+    max-geometry-output-components: uint .size 4,
+    max-geometry-output-vertices: uint .size 4,
+    max-geometry-total-output-components: uint .size 4,
+    max-fragment-input-components: uint .size 4,
+    max-fragment-output-attachments: uint .size 4,
+    max-fragment-dual-src-attachments: uint .size 4,
+    max-fragment-combined-output-resources: uint .size 4,
+    max-compute-shared-memory-size: uint .size 4,
+    max-compute-work-group-count: [ 3*3 uint .size 4 ],
+    max-compute-work-group-invocations: uint .size 4,
+    max-compute-work-group-size: [ 3*3 uint .size 4 ],
+    sub-pixel-precision-bits: uint .size 4,
+    sub-texel-precision-bits: uint .size 4,
+    mipmap-precision-bits: uint .size 4,
+    max-draw-indexed-index-value: uint .size 4,
+    max-draw-indirect-count: uint .size 4,
+    max-sampler-lod-bias: float32,
+    max-sampler-anisotropy: float32,
+    max-viewports: uint .size 4,
+    max-viewport-dimensions: [ 2*2 uint .size 4 ],
+    viewport-bounds-range: [ 2*2 float32 ],
+    viewport-sub-pixel-bits: uint .size 4,
+    min-texel-buffer-offset-alignment: uint,
+    min-uniform-buffer-offset-alignment: uint,
+    min-storage-buffer-offset-alignment: uint,
+    min-texel-offset: -2147483648..2147483647,
+    max-texel-offset: uint .size 4,
+    min-texel-gather-offset: -2147483648..2147483647,
+    max-texel-gather-offset: uint .size 4,
+    min-interpolation-offset: float32,
+    max-interpolation-offset: float32,
+    sub-pixel-interpolation-offset-bits: uint .size 4,
+    max-framebuffer-width: uint .size 4,
+    max-framebuffer-height: uint .size 4,
+    max-framebuffer-layers: uint .size 4,
+    framebuffer-color-sample-counts: uint .size 4,
+    framebuffer-depth-sample-counts: uint .size 4,
+    framebuffer-stencil-sample-counts: uint .size 4,
+    framebuffer-no-attachments-sample-counts: uint .size 4,
+    max-color-attachments: uint .size 4,
+    sampled-image-color-sample-counts: uint .size 4,
+    sampled-image-integer-sample-counts: uint .size 4,
+    sampled-image-depth-sample-counts: uint .size 4,
+    sampled-image-stencil-sample-counts: uint .size 4,
+    storage-image-sample-counts: uint .size 4,
+    max-sample-mask-words: uint .size 4,
+    timestamp-compute-and-graphics: bool,
+    timestamp-period: float32,
+    max-clip-distances: uint .size 4,
+    max-cull-distances: uint .size 4,
+    max-combined-clip-and-cull-distances: uint .size 4,
+    discrete-queue-priorities: uint .size 4,
+    point-size-range: [ 2*2 float32 ],
+    line-width-range: [ 2*2 float32 ],
+    point-size-granularity: float32,
+    line-width-granularity: float32,
+    strict-lines: bool,
+    standard-sample-locations: bool,
+    optimal-buffer-copy-offset-alignment: uint,
+    optimal-buffer-copy-row-pitch-alignment: uint,
+    ; Alignment required by `flush-memory-request` and `invalidate-memory-request`.
+    non-coherent-atom-size: uint,
+]
+
+get-format-properties-request = [
+    tag: 0x21119ef0d8b73e86,
+    physical-device: physical-device,
+    format: format,
+]
+
+get-format-properties-response = format-properties / error
+
+format-properties = [
+    tag: 0xc1458d49566daf40,
+    ; Values of `VkFormatFeatureFlags`.
+    linear-tiling-features: uint .size 4,
+    optimal-tiling-features: uint .size 4,
+    buffer-features: uint .size 4,
+]
+
+get-image-format-properties-request = [
+    tag: 0x3027c776e2f8f59a,
+    physical-device: physical-device,
+    flags: image-create-flags,
+    image-type: image-type,
+    format: format,
+    tiling: image-tiling,
+    usage: image-usage-flags,
+]
+
+; The error is `VK_ERROR_FORMAT_NOT_SUPPORTED` if this combination isn't supported.
+get-image-format-properties-response = image-format-properties / error
+
+image-format-properties = [
+    tag: 0xffec1a4770131235,
+    max-extent: extent3d,
+    max-mip-levels: uint .size 4,
+    max-array-layers: uint .size 4,
+    ; Value of `VkSampleCountFlags`.
+    sample-counts: uint .size 4,
+    max-resource-size: uint,
+]
+
+
+; # Devices and objects
+
+create-device-request = [
+    tag: 0x3fb93327e3fad5be,
+    physical-device: physical-device,
+    ; Must not contain multiple times the same family.
+    queues: [ + device-queue-create-info ],
+    ; Names of the optional features to enable. They are the names of the fields of
+    ; `VkPhysicalDeviceFeatures`, `VkPhysicalDeviceVulkan11Features`,
+    ; `VkPhysicalDeviceVulkan12Features`, and `VkPhysicalDeviceVulkan13Features`, for example
+    ; `samplerAnisotropy`. The error is `VK_ERROR_FEATURE_NOT_PRESENT` if a feature isn't in the
+    ; list of features supported by the physical device.
+    ;
+    ; The features `robustBufferAccess`, `timelineSemaphore`, `synchronization2`, and
+    ; `dynamicRendering` are always enabled, and aren't in the list.
+    enabled-features: [ * tstr ],
+]
+
+device-queue-create-info = [
+    queue-family-index: uint .size 4,
+    ; One item per queue to create.
+    queue-priorities: [ + float32 ],
+]
+
+create-device-response = device-created / error
+
+device-created = [
+    tag: 0x170360526236b90d,
+    device: device,
+]
+
+; Destroys an object, or frees memory. Does nothing if the object doesn't exist.
+;
+; Destroying a device destroys all the objects that were created with it, and destroying a
+; descriptor pool destroys all the descriptor sets that were allocated from it.
+destroy-notification = [
+    tag: 0x95828c48022a114f,
+    ; Identifier of any type of object: device, memory, buffer, image, and so on.
+    object: uint,
+]
+
+device = uint
+device-memory = uint
+buffer = uint
+image = uint
+buffer-view = uint
+image-view = uint
+sampler = uint
+shader-module = uint
+descriptor-set-layout = uint
+descriptor-pool = uint
+descriptor-set = uint
+pipeline-layout = uint
+; Either a graphics pipeline or a compute pipeline.
+pipeline = uint
+query-pool = uint
+fence = uint
+semaphore = uint
+command-buffer = uint
+
+
+; # Memory
+
+allocate-memory-request = [
+    tag: 0xf41b641a02db9675,
+    device: device,
+    ; In bytes. The content of the memory is initially undefined.
+    allocation-size: uint,
+    ; Index within `memory-types`.
+    memory-type-index: uint .size 4,
+]
+
+allocate-memory-response = memory-allocated / error
+
+memory-allocated = [
+    tag: 0x36b29c56b3c97f0a,
+    memory: device-memory,
+]
+
+; Writes data to memory, and makes it available to the GPU. This replaces writing to mapped memory
+; then calling `vkFlushMappedMemoryRanges`.
+;
+; Similar to Vulkan, the data is automatically visible to the command buffers that are submitted
+; afterwards, and the program must make sure that the GPU isn't accessing this memory.
+;
+; Either all the ranges are written, or, in case of error, none of them.
+flush-memory-request = [
+    tag: 0x820933dab61afa83,
+    memory-ranges: [ * flushed-memory-range ],
+]
+
+flushed-memory-range = [
+    ; Must have been allocated from a type that has `VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT`.
+    memory: device-memory,
+    ; Must be a multiple of `non-coherent-atom-size`.
+    offset: uint,
+    ; The size must be a multiple of `non-coherent-atom-size`, unless the end of the range is the
+    ; end of the memory.
+    data: bytes,
+]
+
+flush-memory-response = success / error
+
+; Reads data from memory. This replaces calling `vkInvalidateMappedMemoryRanges` then reading from
+; mapped memory.
+;
+; Similar to Vulkan, the writes done by the GPU must have been made available with a barrier whose
+; destination is `VK_PIPELINE_STAGE_HOST_BIT`, and must be finished, for example by waiting for a
+; fence.
+invalidate-memory-request = [
+    tag: 0xde5880e2ed785c6d,
+    memory-ranges: [ * invalidated-memory-range ],
+]
+
+; The constraints are the same as for `flushed-memory-range`.
+invalidated-memory-range = [
+    memory: device-memory,
+    offset: uint,
+    size: uint,
+]
+
+invalidate-memory-response = memory-invalidated / error
+
+memory-invalidated = [
+    tag: 0x9cf53d587f0a45a1,
+    ; Content of each of the ranges of the request, in the same order.
+    data: [ * bytes ],
+]
+
+
+; # Buffers and images
+
+create-buffer-request = [
+    tag: 0x7177665c08d099ed,
+    device: device,
+    size: uint,
+    usage: buffer-usage-flags,
+    ; Queue families that can access the buffer at the same time. If empty, the buffer uses
+    ; `VK_SHARING_MODE_EXCLUSIVE`.
+    concurrent-queue-families: [ * uint .size 4 ],
+]
+
+; Value of `VkBufferUsageFlags`.
+buffer-usage-flags = 0..511
+
+create-buffer-response = buffer-created / error
+
+buffer-created = [
+    tag: 0x5a928a34df469edd,
+    buffer: buffer,
+    memory-requirements: memory-requirements,
+]
+
+memory-requirements = [
+    size: uint,
+    alignment: uint,
+    ; Bit `n` is set if the memory type of index `n` can be used.
+    memory-type-bits: uint .size 4,
+]
+
+create-image-request = [
+    tag: 0x011e7eb527fcd387,
+    device: device,
+    flags: image-create-flags,
+    image-type: image-type,
+    format: format,
+    extent: extent3d,
+    mip-levels: uint .size 4,
+    array-layers: uint .size 4,
+    samples: sample-count,
+    tiling: image-tiling,
+    usage: image-usage-flags,
+    ; See `create-buffer-request`.
+    concurrent-queue-families: [ * uint .size 4 ],
+    initial-layout: image-layout,
+]
+
+; Value of `VkImageCreateFlags`. Can only contain `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`,
+; `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT`, `VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT`,
+; `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT`, `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT`, and
+; `VK_IMAGE_CREATE_ALIAS_BIT`.
+image-create-flags = uint .size 4
+
+; Value of `VkImageType`.
+image-type = 0..2
+
+; Value of `VkImageTiling`.
+image-tiling = 0..1
+
+; Value of `VkImageUsageFlags`.
+image-usage-flags = 0..127
+
+; Value of `VkImageLayout`.
+image-layout = 0..8
+
+; Value of `VkFormat`.
+format = 1..184
+
+; Value of `VkSampleCountFlagBits`. Must contain exactly one bit.
+sample-count = 1..64
+
+create-image-response = image-created / error
+
+image-created = [
+    tag: 0x1a13c851c7274c17,
+    image: image,
+    memory-requirements: memory-requirements,
+]
+
+bind-buffer-memory-request = [
+    tag: 0x9ba469cb92d21aff,
+    buffer: buffer,
+    memory: device-memory,
+    memory-offset: uint,
+]
+
+bind-buffer-memory-response = success / error
+
+bind-image-memory-request = [
+    tag: 0x54ac3f73664ea8f5,
+    image: image,
+    memory: device-memory,
+    memory-offset: uint,
+]
+
+bind-image-memory-response = success / error
+
+; Asks for the location of the texels of an image whose tiling is `VK_IMAGE_TILING_LINEAR`.
+get-image-subresource-layout-request = [
+    tag: 0x02384b82aa066c9b,
+    image: image,
+    aspect: image-aspect-flags,
+    mip-level: uint .size 4,
+    array-layer: uint .size 4,
+]
+
+get-image-subresource-layout-response = image-subresource-layout / error
+
+image-subresource-layout = [
+    tag: 0x99cbf0bb15c0eabe,
+    offset: uint,
+    size: uint,
+    row-pitch: uint,
+    array-pitch: uint,
+    depth-pitch: uint,
+]
+
+create-buffer-view-request = [
+    tag: 0x6092323572353cf7,
+    device: device,
+    buffer: buffer,
+    format: format,
+    offset: uint,
+    ; Can be `VK_WHOLE_SIZE`.
+    range: uint,
+]
+
+create-buffer-view-response = buffer-view-created / error
+
+buffer-view-created = [
+    tag: 0x87ca8d42c4937d46,
+    buffer-view: buffer-view,
+]
+
+create-image-view-request = [
+    tag: 0x0953c4f3c5de969b,
+    device: device,
+    image: image,
+    view-type: image-view-type,
+    format: format,
+    components: component-mapping,
+    subresource-range: image-subresource-range,
+]
+
+; Value of `VkImageViewType`.
+image-view-type = 0..6
+
+component-mapping = [
+    r: component-swizzle,
+    g: component-swizzle,
+    b: component-swizzle,
+    a: component-swizzle,
+]
+
+; Value of `VkComponentSwizzle`.
+component-swizzle = 0..6
+
+create-image-view-response = image-view-created / error
+
+image-view-created = [
+    tag: 0x597d7c03a59a5d2c,
+    image-view: image-view,
+]
+
+; Value of `VkImageAspectFlags`.
+image-aspect-flags = 0..7
+
+image-subresource-range = [
+    aspect-mask: image-aspect-flags,
+    base-mip-level: uint .size 4,
+    ; Can be `VK_REMAINING_MIP_LEVELS`.
+    level-count: uint .size 4,
+    base-array-layer: uint .size 4,
+    ; Can be `VK_REMAINING_ARRAY_LAYERS`.
+    layer-count: uint .size 4,
+]
+
+image-subresource-layers = [
+    aspect-mask: image-aspect-flags,
+    mip-level: uint .size 4,
+    base-array-layer: uint .size 4,
+    layer-count: uint .size 4,
+]
+
+extent3d = [
+    width: uint .size 4,
+    height: uint .size 4,
+    depth: uint .size 4,
+]
+
+offset3d = [
+    x: -2147483648..2147483647,
+    y: -2147483648..2147483647,
+    z: -2147483648..2147483647,
+]
+
+rect2d = [
+    x: -2147483648..2147483647,
+    y: -2147483648..2147483647,
+    width: uint .size 4,
+    height: uint .size 4,
+]
+
+create-sampler-request = [
+    tag: 0x240f253a459f6801,
+    device: device,
+    mag-filter: filter,
+    min-filter: filter,
+    mipmap-mode: sampler-mipmap-mode,
+    address-mode-u: sampler-address-mode,
+    address-mode-v: sampler-address-mode,
+    address-mode-w: sampler-address-mode,
+    mip-lod-bias: float32,
+    ; `nil` if anisotropic filtering is disabled.
+    max-anisotropy: float32 / nil,
+    ; `nil` if the comparison is disabled.
+    compare-op: compare-op / nil,
+    min-lod: float32,
+    max-lod: float32,
+    border-color: border-color,
+    unnormalized-coordinates: bool,
+]
+
+; Value of `VkFilter`.
+filter = 0..1
+
+; Value of `VkSamplerMipmapMode`.
+sampler-mipmap-mode = 0..1
+
+; Value of `VkSamplerAddressMode`.
+sampler-address-mode = 0..4
+
+; Value of `VkBorderColor`.
+border-color = 0..5
+
+; Value of `VkCompareOp`.
+compare-op = 0..7
+
+create-sampler-response = sampler-created / error
+
+sampler-created = [
+    tag: 0x6703bdaa1d230b38,
+    sampler: sampler,
+]
+
+
+; # Descriptors
+
+create-descriptor-set-layout-request = [
+    tag: 0x319fe47c22a5b54c,
+    device: device,
+    bindings: [ * descriptor-set-layout-binding ],
+]
+
+descriptor-set-layout-binding = [
+    binding: uint .size 4,
+    descriptor-type: descriptor-type,
+    descriptor-count: uint .size 4,
+    stage-flags: shader-stage-flags,
+    ; Either empty or contains `descriptor-count` items.
+    immutable-samplers: [ * sampler ],
+    ; If any of the bindings has `VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT`, the descriptor sets
+    ; must be allocated from a pool where `update-after-bind` is `true`.
+    binding-flags: descriptor-binding-flags,
+]
+
+; Value of `VkDescriptorBindingFlags`.
+descriptor-binding-flags = 0..15
+
+; Value of `VkDescriptorType`.
+descriptor-type = 0..9
+
+; Value of `VkShaderStageFlags`, or of `VkShaderStageFlagBits` where a single stage is expected.
+shader-stage-flags = 0..63
+
+create-descriptor-set-layout-response = descriptor-set-layout-created / error
+
+descriptor-set-layout-created = [
+    tag: 0x2433d6def630dc70,
+    descriptor-set-layout: descriptor-set-layout,
+]
+
+create-descriptor-pool-request = [
+    tag: 0x0457a34deb14514a,
+    device: device,
+    max-sets: uint .size 4,
+    pool-sizes: [ * descriptor-pool-size ],
+    update-after-bind: bool,
+]
+
+descriptor-pool-size = [
+    descriptor-type: descriptor-type,
+    descriptor-count: uint .size 4,
+]
+
+create-descriptor-pool-response = descriptor-pool-created / error
+
+descriptor-pool-created = [
+    tag: 0x994b1a8cbccdfe27,
+    descriptor-pool: descriptor-pool,
+]
+
+allocate-descriptor-sets-request = [
+    tag: 0x759034dadc7956d0,
+    descriptor-pool: descriptor-pool,
+    ; One item per descriptor set to allocate.
+    descriptor-sets: [ * descriptor-set-allocate-info ],
+]
+
+descriptor-set-allocate-info = [
+    layout: descriptor-set-layout,
+    ; Number of descriptors in the binding that has
+    ; `VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT`. Ignored if there is no such binding.
+    variable-descriptor-count: uint .size 4,
+]
+
+allocate-descriptor-sets-response = descriptor-sets-allocated / error
+
+descriptor-sets-allocated = [
+    tag: 0x086fd34d69fb71b3,
+    ; In the same order as in the request.
+    descriptor-sets: [ * descriptor-set ],
+]
+
+; In case of error, none of the descriptor sets is modified.
+update-descriptor-sets-request = [
+    tag: 0xd1a6c040552b0451,
+    descriptor-writes: [ * write-descriptor-set ],
+]
+
+write-descriptor-set = [
+    dst-set: descriptor-set,
+    dst-binding: uint .size 4,
+    dst-array-element: uint .size 4,
+    ; The type of the descriptors is determined by the layout of the descriptor set. Contrary to
+    ; Vulkan, all the descriptors must be in the same binding.
+    descriptors: image-descriptors / buffer-descriptors / texel-buffer-descriptors,
+]
+
+; For the types from `VK_DESCRIPTOR_TYPE_SAMPLER` to `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`.
+image-descriptors = [
+    tag: 0xbf81cfe04b6ade3e,
+    descriptors: [ * descriptor-image-info ],
+]
+
+; Fields that aren't relevant for the type of descriptor are ignored.
+descriptor-image-info = [
+    sampler: sampler / nil,
+    image-view: image-view / nil,
+    image-layout: image-layout,
+]
+
+; For the types from `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER` to
+; `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC`.
+buffer-descriptors = [
+    tag: 0xb12da9880408e4fc,
+    descriptors: [ * descriptor-buffer-info ],
+]
+
+descriptor-buffer-info = [
+    buffer: buffer,
+    offset: uint,
+    ; Can be `VK_WHOLE_SIZE`.
+    range: uint,
+]
+
+; For the types `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER` and
+; `VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER`.
+texel-buffer-descriptors = [
+    tag: 0x876a72054ba1d0bf,
+    descriptors: [ * buffer-view ],
+]
+
+update-descriptor-sets-response = success / error
+
+
+; # Pipelines
+
+create-shader-module-request = [
+    tag: 0xeabf90f0f8411849,
+    device: device,
+    ; SPIR-V code, where each word is in little endian.
+    code: bytes,
+]
+
+create-shader-module-response = shader-module-created / error
+
+shader-module-created = [
+    tag: 0x0c15d44438cee51a,
+    shader-module: shader-module,
+]
+
+create-pipeline-layout-request = [
+    tag: 0x9507fc57d6616e16,
+    device: device,
+    set-layouts: [ * descriptor-set-layout ],
+    push-constant-ranges: [ * push-constant-range ],
+]
+
+push-constant-range = [
+    stage-flags: shader-stage-flags,
+    offset: uint .size 4,
+    size: uint .size 4,
+]
+
+create-pipeline-layout-response = pipeline-layout-created / error
+
+pipeline-layout-created = [
+    tag: 0x1d6984c73b70be30,
+    pipeline-layout: pipeline-layout,
+]
+
+pipeline-shader-stage = [
+    ; Must contain exactly one bit.
+    stage: shader-stage-flags,
+    module: shader-module,
+    ; Name of the entry point.
+    name: tstr,
+    specialization-constants: [ * specialization-constant ],
+]
+
+specialization-constant = [
+    constant-id: uint .size 4,
+    ; Value of the constant in little endian. Booleans are 4 bytes long.
+    value: bytes,
+]
+
+create-compute-pipeline-request = [
+    tag: 0xfedddb3d6a4c9164,
+    device: device,
+    stage: pipeline-shader-stage,
+    layout: pipeline-layout,
+]
+
+create-compute-pipeline-response = pipeline-created / error
+
+pipeline-created = [
+    tag: 0xda6a45c8496136a7,
+    pipeline: pipeline,
+]
+
+create-graphics-pipeline-request = [
+    tag: 0x582a0c8220e892d5,
+    device: device,
+    stages: [ + pipeline-shader-stage ],
+    vertex-bindings: [ * vertex-input-binding ],
+    vertex-attributes: [ * vertex-input-attribute ],
+    topology: primitive-topology,
+    primitive-restart-enable: bool,
+    ; Ignored if there is no tessellation stage.
+    patch-control-points: uint .size 4,
+    ; There must be as many viewports as scissors. If the viewports or the scissors are dynamic,
+    ; only the number of items matters.
+    viewports: [ + viewport ],
+    scissors: [ + rect2d ],
+    rasterization-state: pipeline-rasterization-state,
+    multisample-state: pipeline-multisample-state,
+    depth-stencil-state: pipeline-depth-stencil-state,
+    color-blend-state: pipeline-color-blend-state,
+    dynamic-states: [ * dynamic-state ],
+    layout: pipeline-layout,
+    rendering-info: pipeline-rendering-info,
+]
+
+create-graphics-pipeline-response = pipeline-created / error
+
+vertex-input-binding = [
+    binding: uint .size 4,
+    stride: uint .size 4,
+    input-rate: vertex-input-rate,
+]
+
+; Value of `VkVertexInputRate`.
+vertex-input-rate = 0..1
+
+vertex-input-attribute = [
+    location: uint .size 4,
+    binding: uint .size 4,
+    format: format,
+    offset: uint .size 4,
+]
+
+; Value of `VkPrimitiveTopology`.
+primitive-topology = 0..10
+
+viewport = [
+    x: float32,
+    y: float32,
+    width: float32,
+    height: float32,
+    min-depth: float32,
+    max-depth: float32,
+]
+
+pipeline-rasterization-state = [
+    depth-clamp-enable: bool,
+    rasterizer-discard-enable: bool,
+    polygon-mode: polygon-mode,
+    cull-mode: cull-mode-flags,
+    front-face: front-face,
+    ; `nil` if the depth bias is disabled.
+    depth-bias: depth-bias / nil,
+    line-width: float32,
+]
+
+; Value of `VkPolygonMode`.
+polygon-mode = 0..2
+
+; Value of `VkCullModeFlags`.
+cull-mode-flags = 0..3
+
+; Value of `VkFrontFace`.
+front-face = 0..1
+
+depth-bias = [
+    constant-factor: float32,
+    clamp: float32,
+    slope-factor: float32,
+]
+
+pipeline-multisample-state = [
+    rasterization-samples: sample-count,
+    ; `nil` if sample shading is disabled.
+    min-sample-shading: float32 / nil,
+    ; If empty, all the samples are enabled. Otherwise, must contain one item per 32 samples.
+    sample-mask: [ * uint .size 4 ],
+    alpha-to-coverage-enable: bool,
+    alpha-to-one-enable: bool,
+]
+
+pipeline-depth-stencil-state = [
+    depth-test-enable: bool,
+    depth-write-enable: bool,
+    depth-compare-op: compare-op,
+    ; `nil` if the depth bounds test is disabled.
+    depth-bounds: depth-bounds / nil,
+    stencil-test-enable: bool,
+    front: stencil-op-state,
+    back: stencil-op-state,
+]
+
+depth-bounds = [
+    min: float32,
+    max: float32,
+]
+
+stencil-op-state = [
+    fail-op: stencil-op,
+    pass-op: stencil-op,
+    depth-fail-op: stencil-op,
+    compare-op: compare-op,
+    compare-mask: uint .size 4,
+    write-mask: uint .size 4,
+    reference: uint .size 4,
+]
+
+; Value of `VkStencilOp`.
+stencil-op = 0..7
+
+pipeline-color-blend-state = [
+    ; `nil` if logical operations are disabled.
+    logic-op: logic-op / nil,
+    ; Must have the same number of items as `color-attachment-formats`.
+    attachments: [ * pipeline-color-blend-attachment-state ],
+    blend-constants: blend-constants,
+]
+
+; Value of `VkLogicOp`.
+logic-op = 0..15
+
+pipeline-color-blend-attachment-state = [
+    ; `nil` if blending is disabled.
+    blend: color-blend / nil,
+    ; Value of `VkColorComponentFlags`.
+    color-write-mask: 0..15,
+]
+
+color-blend = [
+    src-color-blend-factor: blend-factor,
+    dst-color-blend-factor: blend-factor,
+    color-blend-op: blend-op,
+    src-alpha-blend-factor: blend-factor,
+    dst-alpha-blend-factor: blend-factor,
+    alpha-blend-op: blend-op,
+]
+
+; Value of `VkBlendFactor`.
+blend-factor = 0..18
+
+; Value of `VkBlendOp`.
+blend-op = 0..4
+
+blend-constants = [
+    r: float32,
+    g: float32,
+    b: float32,
+    a: float32,
+]
+
+; Value of `VkDynamicState`.
+dynamic-state = 0..8
+
+; Attachments that the pipeline can be used with. The formats are `nil` for attachments that aren't
+; used.
+pipeline-rendering-info = [
+    view-mask: uint .size 4,
+    color-attachment-formats: [ * (format / nil) ],
+    depth-attachment-format: format / nil,
+    stencil-attachment-format: format / nil,
+]
+
+
+; # Queries
+
+create-query-pool-request = [
+    tag: 0x2630aa9b0645113f,
+    device: device,
+    query-type: query-type,
+    query-count: uint .size 4,
+    ; Ignored if the type isn't `VK_QUERY_TYPE_PIPELINE_STATISTICS`.
+    pipeline-statistics: query-pipeline-statistic-flags,
+]
+
+; Value of `VkQueryType`.
+query-type = 0..2
+
+; Value of `VkQueryPipelineStatisticFlags`.
+query-pipeline-statistic-flags = 0..2047
+
+create-query-pool-response = query-pool-created / error
+
+query-pool-created = [
+    tag: 0x33b90ac12a6a16f8,
+    query-pool: query-pool,
+]
+
+; Asks for the current results, without waiting for them to be available.
+get-query-pool-results-request = [
+    tag: 0x9fcc137fc7ec9e61,
+    query-pool: query-pool,
+    first-query: uint .size 4,
+    query-count: uint .size 4,
+]
+
+get-query-pool-results-response = query-pool-results / error
+
+query-pool-results = [
+    tag: 0x9b318c0aca58cc0a,
+    ; One item per query. `nil` if the result isn't available.
+    results: [ * (query-result / nil) ],
+]
+
+; Contains one item, or, for pipeline statistics, one item per enabled statistic.
+query-result = [ + uint ]
+
+
+; # Synchronization
+
+create-fence-request = [
+    tag: 0xe6df302400dee8df,
+    device: device,
+    signaled: bool,
+]
+
+create-fence-response = fence-created / error
+
+fence-created = [
+    tag: 0x73a7d6d93cde41c2,
+    fence: fence,
+]
+
+reset-fences-request = [
+    tag: 0xfc10fedd8badb4cf,
+    ; Must all belong to the same device.
+    fences: [ + fence ],
+]
+
+reset-fences-response = success / error
+
+; Answered once the fences are signaled or the timeout has elapsed. In the meantime, the other
+; messages continue to be processed.
+wait-for-fences-request = [
+    tag: 0x655ff78ef0a070e4,
+    ; Must all belong to the same device.
+    fences: [ + fence ],
+    ; If `true`, waits for all the fences to be signaled. If `false`, waits for at least one.
+    wait-all: bool,
+    ; In nanoseconds. Use 0 in order to know whether the fences are signaled, and
+    ; 0xffffffffffffffff in order to wait forever.
+    timeout: uint,
+]
+
+wait-for-fences-response = success / timeout / error
+
+create-semaphore-request = [
+    tag: 0x08ed4b06f1e4405a,
+    device: device,
+    ; Initial value for timeline semaphores, or `nil` for binary semaphores.
+    initial-value: uint / nil,
+]
+
+create-semaphore-response = semaphore-created / error
+
+semaphore-created = [
+    tag: 0x2125953531356754,
+    semaphore: semaphore,
+]
+
+get-semaphore-counter-value-request = [
+    tag: 0x8735ded8b6ee5658,
+    ; Must be a timeline semaphore.
+    semaphore: semaphore,
+]
+
+get-semaphore-counter-value-response = semaphore-counter-value / error
+
+semaphore-counter-value = [
+    tag: 0x70ad6b464fe5d904,
+    value: uint,
+]
+
+signal-semaphore-request = [
+    tag: 0x11a81c5dbf07ac91,
+    ; Must be a timeline semaphore.
+    semaphore: semaphore,
+    value: uint,
+]
+
+signal-semaphore-response = success / error
+
+; Similar to `wait-for-fences-request`.
+wait-semaphores-request = [
+    tag: 0x08804262c89440a1,
+    ; Must all belong to the same device.
+    semaphores: [ + semaphore-wait ],
+    wait-all: bool,
+    timeout: uint,
+]
+
+semaphore-wait = [
+    ; Must be a timeline semaphore.
+    semaphore: semaphore,
+    value: uint,
+]
+
+wait-semaphores-response = success / timeout / error
+
+; Value of `VkPipelineStageFlags2`.
+pipeline-stage-flags = 0..131071
+
+; Value of `VkAccessFlags2`.
+access-flags = 0..131071
+
+
+; # Command buffers
+
+create-command-buffer-request = [
+    tag: 0x8401bc38f98f3323,
+    device: device,
+    ; Queue family that the command buffer can be submitted to.
+    queue-family-index: uint .size 4,
+    ; If `true`, the command buffer can only be submitted once.
+    one-time-submit: bool,
+    ; If `true`, the command buffer can be submitted again while the GPU is still executing it.
+    simultaneous-use: bool,
+    commands: [ * command ],
+]
+
+create-command-buffer-response = command-buffer-created / error
+
+command-buffer-created = [
+    tag: 0xc2eedaf6772365b7,
+    command-buffer: command-buffer,
+]
+
+queue-submit-request = [
+    tag: 0x35a7f2698f5d1012,
+    device: device,
+    queue-family-index: uint .size 4,
+    ; Must be inferior to the number of queues created for this family.
+    queue-index: uint .size 4,
+    submits: [ * submit-info ],
+    ; Signaled once everything has been executed.
+    fence: fence / nil,
+]
+
+submit-info = [
+    wait-semaphores: [ * semaphore-submit-info ],
+    command-buffers: [ * command-buffer ],
+    signal-semaphores: [ * semaphore-submit-info ],
+]
+
+semaphore-submit-info = [
+    semaphore: semaphore,
+    ; Ignored for binary semaphores.
+    value: uint,
+    stage-mask: pipeline-stage-flags,
+]
+
+; Answered once the submission is queued, without waiting for the GPU.
+queue-submit-response = success / error
+
+command =
+    bind-pipeline-command /
+    bind-descriptor-sets-command /
+    bind-vertex-buffers-command /
+    bind-index-buffer-command /
+    push-constants-command /
+    set-viewport-command /
+    set-scissor-command /
+    set-line-width-command /
+    set-depth-bias-command /
+    set-blend-constants-command /
+    set-depth-bounds-command /
+    set-stencil-compare-mask-command /
+    set-stencil-write-mask-command /
+    set-stencil-reference-command /
+    begin-rendering-command /
+    end-rendering-command /
+    draw-command /
+    draw-indexed-command /
+    draw-indirect-command /
+    draw-indexed-indirect-command /
+    clear-attachments-command /
+    dispatch-command /
+    dispatch-indirect-command /
+    copy-buffer-command /
+    copy-image-command /
+    copy-buffer-to-image-command /
+    copy-image-to-buffer-command /
+    blit-image-command /
+    resolve-image-command /
+    update-buffer-command /
+    fill-buffer-command /
+    clear-color-image-command /
+    clear-depth-stencil-image-command /
+    pipeline-barrier-command /
+    begin-query-command /
+    end-query-command /
+    reset-query-pool-command /
+    write-timestamp-command /
+    copy-query-pool-results-command
+
+; Binds either a graphics pipeline or a compute pipeline.
+bind-pipeline-command = [
+    tag: 0x0908c611dd9ab1ec,
+    pipeline: pipeline,
+]
+
+bind-descriptor-sets-command = [
+    tag: 0x4824652364280862,
+    pipeline-bind-point: pipeline-bind-point,
+    layout: pipeline-layout,
+    first-set: uint .size 4,
+    descriptor-sets: [ + descriptor-set ],
+    dynamic-offsets: [ * uint .size 4 ],
+]
+
+; Value of `VkPipelineBindPoint`.
+pipeline-bind-point = 0..1
+
+bind-vertex-buffers-command = [
+    tag: 0xd499ee10ea78e949,
+    first-binding: uint .size 4,
+    buffers: [ + vertex-buffer ],
+]
+
+vertex-buffer = [
+    buffer: buffer,
+    offset: uint,
+]
+
+bind-index-buffer-command = [
+    tag: 0xc502db052ef96908,
+    buffer: buffer,
+    offset: uint,
+    index-type: index-type,
+]
+
+; Value of `VkIndexType`.
+index-type = 0..1
+
+push-constants-command = [
+    tag: 0x53a731eacb2b9c1a,
+    layout: pipeline-layout,
+    stage-flags: shader-stage-flags,
+    offset: uint .size 4,
+    values: bytes,
+]
+
+set-viewport-command = [
+    tag: 0x71f7430bbe669546,
+    first-viewport: uint .size 4,
+    viewports: [ + viewport ],
+]
+
+set-scissor-command = [
+    tag: 0x0f4ca31277375288,
+    first-scissor: uint .size 4,
+    scissors: [ + rect2d ],
+]
+
+set-line-width-command = [
+    tag: 0x7842f50d0f18afeb,
+    line-width: float32,
+]
+
+set-depth-bias-command = [
+    tag: 0x4dfbbb688c0e6761,
+    depth-bias: depth-bias,
+]
+
+set-blend-constants-command = [
+    tag: 0xebbbd94653a3b891,
+    blend-constants: blend-constants,
+]
+
+set-depth-bounds-command = [
+    tag: 0x26c96eb62108d878,
+    depth-bounds: depth-bounds,
+]
+
+set-stencil-compare-mask-command = [
+    tag: 0x2badc2189ddb8a49,
+    face-mask: stencil-face-flags,
+    compare-mask: uint .size 4,
+]
+
+set-stencil-write-mask-command = [
+    tag: 0x6bf1c1a5f0fd96b7,
+    face-mask: stencil-face-flags,
+    write-mask: uint .size 4,
+]
+
+set-stencil-reference-command = [
+    tag: 0xeda804d5c31559dc,
+    face-mask: stencil-face-flags,
+    reference: uint .size 4,
+]
+
+; Value of `VkStencilFaceFlags`.
+stencil-face-flags = 1..3
+
+begin-rendering-command = [
+    tag: 0xb7a555324016c6b3,
+    render-area: rect2d,
+    layer-count: uint .size 4,
+    view-mask: uint .size 4,
+    color-attachments: [ * (color-attachment / nil) ],
+    depth-attachment: depth-stencil-attachment / nil,
+    stencil-attachment: depth-stencil-attachment / nil,
+]
+
+color-attachment = [
+    image-view: image-view,
+    image-layout: image-layout,
+    resolve: attachment-resolve / nil,
+    load-op: attachment-load-op,
+    store-op: attachment-store-op,
+    ; Only used if the image is cleared by `load-op`.
+    clear-value: clear-color-value,
+]
+
+depth-stencil-attachment = [
+    image-view: image-view,
+    image-layout: image-layout,
+    resolve: attachment-resolve / nil,
+    load-op: attachment-load-op,
+    store-op: attachment-store-op,
+    ; Only used if the image is cleared by `load-op`.
+    clear-value: clear-depth-stencil-value,
+]
+
+; Value of `VkAttachmentLoadOp`.
+attachment-load-op = 0..2
+
+; Value of `VkAttachmentStoreOp`.
+attachment-store-op = 0..1
+
+attachment-resolve = [
+    resolve-mode: resolve-mode,
+    image-view: image-view,
+    image-layout: image-layout,
+]
+
+; Value of `VkResolveModeFlagBits`. Must contain exactly one bit.
+resolve-mode = 1..8
+
+; Four consecutive numbers, in little endian, corresponding to the red, green, blue, and alpha
+; components. Depending on the format of the image, they are either signed 32 bits integers,
+; unsigned 32 bits integers, or, for all the other formats, 32 bits floating point numbers.
+clear-color-value = bytes .size 16
+
+clear-depth-stencil-value = [
+    depth: float32,
+    stencil: uint .size 4,
+]
+
+end-rendering-command = [
+    tag: 0x8e5f657efb82eb68,
+]
+
+draw-command = [
+    tag: 0x4e1e68b2a2b21033,
+    vertex-count: uint .size 4,
+    instance-count: uint .size 4,
+    first-vertex: uint .size 4,
+    first-instance: uint .size 4,
+]
+
+draw-indexed-command = [
+    tag: 0x7401015d637d88e9,
+    index-count: uint .size 4,
+    instance-count: uint .size 4,
+    first-index: uint .size 4,
+    vertex-offset: -2147483648..2147483647,
+    first-instance: uint .size 4,
+]
+
+draw-indirect-command = [
+    tag: 0xbd9011ebd2b5fee9,
+    buffer: buffer,
+    offset: uint,
+    draw-count: uint .size 4,
+    stride: uint .size 4,
+]
+
+draw-indexed-indirect-command = [
+    tag: 0x29f4acb83cdf8c20,
+    buffer: buffer,
+    offset: uint,
+    draw-count: uint .size 4,
+    stride: uint .size 4,
+]
+
+clear-attachments-command = [
+    tag: 0xbab921689aa0298b,
+    attachments: [ + (clear-color-attachment / clear-depth-stencil-attachment) ],
+    rects: [ + clear-rect ],
+]
+
+clear-color-attachment = [
+    tag: 0x7db4e61f9567cbce,
+    color-attachment: uint .size 4,
+    clear-value: clear-color-value,
+]
+
+clear-depth-stencil-attachment = [
+    tag: 0x2985a3e6272f783c,
+    aspect-mask: image-aspect-flags,
+    clear-value: clear-depth-stencil-value,
+]
+
+clear-rect = [
+    rect: rect2d,
+    base-array-layer: uint .size 4,
+    layer-count: uint .size 4,
+]
+
+dispatch-command = [
+    tag: 0xaf249a164dd5d96f,
+    group-count-x: uint .size 4,
+    group-count-y: uint .size 4,
+    group-count-z: uint .size 4,
+]
+
+dispatch-indirect-command = [
+    tag: 0x11d6d388560a0034,
+    buffer: buffer,
+    offset: uint,
+]
+
+copy-buffer-command = [
+    tag: 0xb08afe83670089c9,
+    src-buffer: buffer,
+    dst-buffer: buffer,
+    regions: [ + buffer-copy ],
+]
+
+buffer-copy = [
+    src-offset: uint,
+    dst-offset: uint,
+    size: uint,
+]
+
+copy-image-command = [
+    tag: 0x1fd31bd037140b24,
+    src-image: image,
+    src-image-layout: image-layout,
+    dst-image: image,
+    dst-image-layout: image-layout,
+    regions: [ + image-copy ],
+]
+
+image-copy = [
+    src-subresource: image-subresource-layers,
+    src-offset: offset3d,
+    dst-subresource: image-subresource-layers,
+    dst-offset: offset3d,
+    extent: extent3d,
+]
+
+copy-buffer-to-image-command = [
+    tag: 0x33eda037909e21c9,
+    src-buffer: buffer,
+    dst-image: image,
+    dst-image-layout: image-layout,
+    regions: [ + buffer-image-copy ],
+]
+
+copy-image-to-buffer-command = [
+    tag: 0xf0e79d4b3e8daea0,
+    src-image: image,
+    src-image-layout: image-layout,
+    dst-buffer: buffer,
+    regions: [ + buffer-image-copy ],
+]
+
+buffer-image-copy = [
+    buffer-offset: uint,
+    ; In texels. 0 if the rows are contiguous.
+    buffer-row-length: uint .size 4,
+    ; In texels. 0 if the layers are contiguous.
+    buffer-image-height: uint .size 4,
+    image-subresource: image-subresource-layers,
+    image-offset: offset3d,
+    image-extent: extent3d,
+]
+
+blit-image-command = [
+    tag: 0x7ef0989a0a7c151f,
+    src-image: image,
+    src-image-layout: image-layout,
+    dst-image: image,
+    dst-image-layout: image-layout,
+    regions: [ + image-blit ],
+    filter: filter,
+]
+
+image-blit = [
+    src-subresource: image-subresource-layers,
+    src-offset-start: offset3d,
+    src-offset-end: offset3d,
+    dst-subresource: image-subresource-layers,
+    dst-offset-start: offset3d,
+    dst-offset-end: offset3d,
+]
+
+resolve-image-command = [
+    tag: 0xdd11ee8b01688711,
+    src-image: image,
+    src-image-layout: image-layout,
+    dst-image: image,
+    dst-image-layout: image-layout,
+    regions: [ + image-copy ],
+]
+
+update-buffer-command = [
+    tag: 0x18a0ff557867ebcd,
+    dst-buffer: buffer,
+    dst-offset: uint,
+    data: bytes,
+]
+
+fill-buffer-command = [
+    tag: 0x69080ee80a4c52fe,
+    dst-buffer: buffer,
+    dst-offset: uint,
+    ; Can be `VK_WHOLE_SIZE`.
+    size: uint,
+    data: uint .size 4,
+]
+
+clear-color-image-command = [
+    tag: 0xaa704e9fb7643ae8,
+    image: image,
+    image-layout: image-layout,
+    color: clear-color-value,
+    ranges: [ + image-subresource-range ],
+]
+
+clear-depth-stencil-image-command = [
+    tag: 0x129a97b41edaa53d,
+    image: image,
+    image-layout: image-layout,
+    depth-stencil: clear-depth-stencil-value,
+    ranges: [ + image-subresource-range ],
+]
+
+pipeline-barrier-command = [
+    tag: 0xcba4e2e013aae010,
+    memory-barriers: [ * memory-barrier ],
+    buffer-memory-barriers: [ * buffer-memory-barrier ],
+    image-memory-barriers: [ * image-memory-barrier ],
+]
+
+memory-barrier = [
+    src-stage-mask: pipeline-stage-flags,
+    src-access-mask: access-flags,
+    dst-stage-mask: pipeline-stage-flags,
+    dst-access-mask: access-flags,
+]
+
+buffer-memory-barrier = [
+    src-stage-mask: pipeline-stage-flags,
+    src-access-mask: access-flags,
+    dst-stage-mask: pipeline-stage-flags,
+    dst-access-mask: access-flags,
+    ; `nil` if the ownership of the buffer isn't transferred between queue families.
+    queue-family-transfer: queue-family-transfer / nil,
+    buffer: buffer,
+    offset: uint,
+    ; Can be `VK_WHOLE_SIZE`.
+    size: uint,
+]
+
+image-memory-barrier = [
+    src-stage-mask: pipeline-stage-flags,
+    src-access-mask: access-flags,
+    dst-stage-mask: pipeline-stage-flags,
+    dst-access-mask: access-flags,
+    old-layout: image-layout,
+    new-layout: image-layout,
+    ; `nil` if the ownership of the image isn't transferred between queue families.
+    queue-family-transfer: queue-family-transfer / nil,
+    image: image,
+    subresource-range: image-subresource-range,
+]
+
+queue-family-transfer = [
+    src-queue-family-index: uint .size 4,
+    dst-queue-family-index: uint .size 4,
+]
+
+begin-query-command = [
+    tag: 0x2a2a69c91c5f09a1,
+    query-pool: query-pool,
+    query: uint .size 4,
+    ; `true` if `VK_QUERY_CONTROL_PRECISE_BIT` is set.
+    precise: bool,
+]
+
+end-query-command = [
+    tag: 0x16d0d87da796527b,
+    query-pool: query-pool,
+    query: uint .size 4,
+]
+
+reset-query-pool-command = [
+    tag: 0x613a6f183c4ff337,
+    query-pool: query-pool,
+    first-query: uint .size 4,
+    query-count: uint .size 4,
+]
+
+write-timestamp-command = [
+    tag: 0x550f58463bcccad3,
+    stage: pipeline-stage-flags,
+    query-pool: query-pool,
+    query: uint .size 4,
+]
+
+copy-query-pool-results-command = [
+    tag: 0x5357a4e6aa7e8a77,
+    query-pool: query-pool,
+    first-query: uint .size 4,
+    query-count: uint .size 4,
+    dst-buffer: buffer,
+    dst-offset: uint,
+    stride: uint,
+    flags: query-result-flags,
+]
+
+; Value of `VkQueryResultFlags`.
+query-result-flags = 0..15

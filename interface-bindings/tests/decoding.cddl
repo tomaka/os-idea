@@ -22,3 +22,7 @@ encoder = [ decoder ]
 tagged = tagged-uint / tagged-nint
 tagged-uint = [ tag: 3, value: uint ]
 tagged-nint = [ tag: -2 ]
+
+sized-integers = [ uint .size 1, uint .size 2, uint .size 4, uint .size 8 ]
+
+nullable = [ tstr / nil, 0..5 / null, [ * (uint / nil) ] ]

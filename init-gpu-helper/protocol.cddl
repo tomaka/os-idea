@@ -1,17 +1,32 @@
 ; Messages sent between `init` and `init-gpu-helper` over the socket that `init` passes to the
 ; helper as file descriptor 3. This is an implementation detail of `init` and not a Redshirt
 ; interface, so it can change at any time.
-message = physical-devices-notification
+;
+; The socket is a stream. Each message is preceded with its length in bytes, as a 64 bits little
+; endian number.
 
-; Sent once by the helper to `init` after it has loaded the Vulkan driver. Lists the physical
-; devices of the driver that correspond to the GPU the helper is responsible for.
-physical-devices-notification = [
-    driver: tstr,
-    devices: [ * physical-device ],
+message =
+    request /
+    notification /
+    response
+
+; Sent by `init` when the program sends a request on the `vulkan` interface.
+request = [
+    tag: 0,
+    ; Identifier of the request, as chosen by the program.
+    id: uint .size 4,
+    message: bytes,
 ]
 
-physical-device = [
-    name: tstr,
-    vendor-id: uint,
-    device-id: uint,
+; Sent by `init` when the program sends a notification on the `vulkan` interface.
+notification = [
+    tag: 1,
+    message: bytes,
+]
+
+; Sent by the helper. Answers a request of the program, not necessarily in order.
+response = [
+    tag: 2,
+    id: uint .size 4,
+    message: bytes,
 ]
