@@ -958,10 +958,14 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// [`RunOutcome::NativeUserConnected`]. The program can then send messages on these interfaces
     /// with [`Executor::send_external_message`].
     ///
+    /// `public_key` can be the public key of the handler of interfaces implemented natively, which
+    /// makes it possible for the host to use the interfaces handled by the instances. In that
+    /// case, the program can't be the handler of any interface, other than the ones that it
+    /// implements natively.
+    ///
     /// Returns an error, and does nothing, if an instance or external program with the same
-    /// public key exists or if it is the public key of the handler of an interface implemented
-    /// natively, or if an interface is found multiple times in the list, or if a handler is
-    /// neither an instance, nor an external program, nor the native implementation of the
+    /// public key exists, or if an interface is found multiple times in the list, or if a handler
+    /// is neither an instance, nor an external program, nor the native implementation of the
     /// interface.
     pub fn register_external_program(
         &self,
@@ -971,12 +975,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         // The lock is held until the end of the function, so that no other program with the same
         // public key can be registered in the meantime.
         let mut mailboxes = self.mailboxes.lock();
-        if mailboxes.contains_key(&public_key)
-            || self
-                .native_interfaces
-                .values()
-                .any(|key| *key == public_key)
-        {
+        if mailboxes.contains_key(&public_key) {
             return Err(RegisterExternalProgramError::DuplicatePublicKey);
         }
 
@@ -990,7 +989,12 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             if self.native_interfaces.get(&interface) == Some(&handler_public_key) {
                 continue;
             }
-            let Some(mailbox) = mailboxes.get(&handler_public_key) else {
+            let Some(mailbox) = mailboxes.get(&handler_public_key).filter(|_| {
+                !self
+                    .native_interfaces
+                    .values()
+                    .any(|key| *key == handler_public_key)
+            }) else {
                 return Err(RegisterExternalProgramError::UnknownInterfaceHandler {
                     interface,
                     handler_public_key,
@@ -1290,8 +1294,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
 /// Error that can happen in [`Executor::register_external_program`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisterExternalProgramError {
-    /// The public key is already used by an instance, by an external program, or by the handler
-    /// of an interface implemented natively.
+    /// The public key is already used by an instance or by an external program.
     DuplicatePublicKey,
     /// The interface is present multiple times in the list.
     DuplicateInterfaceHandler {
@@ -1809,7 +1812,12 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             fnv::FnvBuildHasher::default(),
         );
         for (interface, handler_public_key) in self.interface_handlers {
-            let Some(mailbox) = mailboxes.get(&handler_public_key) else {
+            let Some(mailbox) = mailboxes.get(&handler_public_key).filter(|_| {
+                !executor
+                    .native_interfaces
+                    .values()
+                    .any(|key| *key == handler_public_key)
+            }) else {
                 return Err(InstanceBuilderError::UnknownInterfaceHandler {
                     interface,
                     handler_public_key,

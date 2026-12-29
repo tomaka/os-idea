@@ -11,21 +11,27 @@ extern crate alloc;
 
 mod tests;
 
-use alloc::{collections::BTreeMap, format, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    vec::Vec,
+};
 use core::{fmt, ops::Range};
 use startup_programs_document::Handler;
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/init-startup.cddl");
 
 /// Generates a Wasm program that starts all the programs of the given document, by sending
-/// requests on the `executor` interface.
+/// requests on the `init-startup` interface.
 ///
 /// See the documentation of the `startup_programs_document` crate for the format of the document.
 ///
-/// `system_programs` contains, for each interface implemented by a program built in the system,
-/// the public key of that program.
+/// `system_interfaces` contains the interfaces that are implemented by the system, in other words by
+/// the program that handles the `init-startup` interface.
 ///
-/// The generated program starts the programs one by one, each program being started after the ones
+/// The generated program asks for the public key of the system, as it isn't known ahead of time. It
+/// then starts the programs one by one, each program being started after the ones
 /// that handle the interfaces that it uses, then waits forever, as the programs that it has started
 /// terminate at the same time as itself. It traps if a request fails, which consequently terminates
 /// all the programs that it has already started.
@@ -36,7 +42,7 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/executor
 /// memory.
 pub fn build_init2(
     document: &str,
-    system_programs: &BTreeMap<[u8; 32], [u8; 32]>,
+    system_interfaces: &BTreeSet<[u8; 32]>,
 ) -> Result<Vec<u8>, BuildInit2Error> {
     // Size of the buffer where the responses are written. Much larger than any valid response.
     const RESPONSE_BUFFER_LEN: u16 = 256;
@@ -48,59 +54,51 @@ pub fn build_init2(
         .map_err(BuildInit2Error::InvalidDocument)?;
 
     // The requests are entirely encoded ahead of time and stored one after the other at the start
-    // of the memory, except for the public keys of the programs of the document, which are only
-    // known after these programs have been started.
+    // of the memory, except for the public keys of the system and of the programs of the document,
+    // which are only known after having received the responses.
     let mut memory = Vec::new();
-    // Location in `memory` of the request that starts each program, in the same order as
-    // `programs`.
-    let mut requests = Vec::with_capacity(programs.len());
-    // For each program, offsets in `memory` where its public key must be written.
-    let mut public_key_offsets = BTreeMap::<&str, Vec<usize>>::new();
-    for (_, program) in &programs {
+    // Requests to send, in order. Contains the name of the program that the request starts, or
+    // `None` for the request that asks for the public key of the system, and the location of the
+    // request in `memory`.
+    let mut requests = Vec::with_capacity(programs.len() + 1);
+    init_startup::GetPublicKeyRequest { tag: () }
+        .encode_into(|bytes| memory.extend_from_slice(bytes));
+    requests.push((None, 0..memory.len()));
+    // For each program, or `None` for the system, offsets in `memory` where its public key must be
+    // written.
+    let mut public_key_offsets = BTreeMap::<Option<&str>, Vec<usize>>::new();
+    for (name, program) in &programs {
         let mut interfaces = BTreeMap::new();
         for (interface, binding) in &program.interfaces {
-            let public_key = match binding.handler {
-                Handler::Program { .. } => [0; 32],
-                Handler::System => *system_programs.get(interface).ok_or_else(|| {
-                    BuildInit2Error::UnknownSystemProgram {
-                        interface: *interface,
-                        span: binding.interface_span.clone(),
-                    }
-                })?,
-            };
-            interfaces.insert(*interface, public_key);
+            if matches!(binding.handler, Handler::System) && !system_interfaces.contains(interface)
+            {
+                return Err(BuildInit2Error::UnknownSystemProgram {
+                    interface: *interface,
+                    span: binding.interface_span.clone(),
+                });
+            }
+            interfaces.insert(*interface, [0; 32]);
         }
 
         let start = memory.len();
-        executor::StartRequest {
-            tag: (),
-            hash: program.hash,
-            interfaces: executor::Interfaces(interfaces.clone()),
-        }
-        .encode_into(|bytes| memory.extend_from_slice(bytes));
-        requests.push(start..memory.len());
+        let request = encode_start_request(program.hash, interfaces.clone());
+        memory.extend_from_slice(&request);
+        requests.push((Some(*name), start..memory.len()));
 
         for (interface, binding) in &program.interfaces {
-            let Handler::Program { name, .. } = &binding.handler else {
-                continue;
-            };
             // Find where the public key is by encoding the same request with a different value.
             let mut interfaces = interfaces.clone();
             interfaces.insert(*interface, [0xff; 32]);
-            let mut other = Vec::new();
-            executor::StartRequest {
-                tag: (),
-                hash: program.hash,
-                interfaces: executor::Interfaces(interfaces),
-            }
-            .encode_into(|bytes| other.extend_from_slice(bytes));
-            let offset = memory[start..]
+            let offset = request
                 .iter()
-                .zip(&other)
+                .zip(&encode_start_request(program.hash, interfaces))
                 .position(|(a, b)| a != b)
                 .unwrap_or_else(|| unreachable!());
             public_key_offsets
-                .entry(name)
+                .entry(match &binding.handler {
+                    Handler::Program { name, .. } => Some(name),
+                    Handler::System => None,
+                })
                 .or_default()
                 .push(start + offset);
         }
@@ -118,16 +116,31 @@ pub fn build_init2(
         .unwrap_or_else(|_| unreachable!())
         .cast_signed();
 
-    // Length of a message containing a successful response: the public key of the sender takes 34
-    // bytes, the kind of message and the identifier of the request 1 byte each, and the length of
-    // the response 2 bytes. See the `program-mailbox` crate.
-    let mut success_len = 38i32;
+    // Lengths of the messages containing the response to the request that asks for the public key of
+    // the system, and a successful response to a request that starts a program. The public key of the
+    // sender takes 34 bytes, the kind of message and the identifier of the request 1 byte each, and
+    // the length of the response 2 bytes. See the `program-mailbox` crate.
+    let mut public_key_response_len = 38i32;
+    init_startup::GetPublicKeyResponse {
+        tag: (),
+        public_key: [0; 32],
+    }
+    .encode_into(|bytes| {
+        public_key_response_len += i32::try_from(bytes.len()).unwrap_or_else(|_| unreachable!());
+    });
+    let mut program_started = Vec::new();
     executor::ProgramStarted {
         tag: (),
         program: [0; 32],
     }
+    .encode_into(|bytes| program_started.extend_from_slice(bytes));
+    let mut program_started_len = 38i32;
+    init_startup::ExecutorResponse {
+        tag: (),
+        message: &program_started,
+    }
     .encode_into(|bytes| {
-        success_len += i32::try_from(bytes.len()).unwrap_or_else(|_| unreachable!());
+        program_started_len += i32::try_from(bytes.len()).unwrap_or_else(|_| unreachable!());
     });
 
     let mut types = wasm_encoder::TypeSection::new();
@@ -146,7 +159,7 @@ pub fn build_init2(
     imports.import(
         &format!(
             "interface-{}",
-            blake3::Hash::from_bytes(executor::HASH).to_hex()
+            blake3::Hash::from_bytes(init_startup::HASH).to_hex()
         ),
         "request",
         wasm_encoder::EntityType::Function(0),
@@ -176,7 +189,12 @@ pub fn build_init2(
     // The local 0 contains the length of the last message received.
     let mut main = wasm_encoder::Function::new([(1, wasm_encoder::ValType::I32)]);
     let mut instructions = main.instructions();
-    for ((name, _), request) in programs.iter().zip(&requests) {
+    for (name, request) in &requests {
+        let success_len = if name.is_some() {
+            program_started_len
+        } else {
+            public_key_response_len
+        };
         let request_ptr = u32::try_from(request.start)
             .unwrap_or_else(|_| unreachable!())
             .cast_signed();
@@ -216,23 +234,27 @@ pub fn build_init2(
             .i32_ne()
             .if_(wasm_encoder::BlockType::Empty)
             .unreachable()
-            .end()
-            // The response starts at offset 38 with the header of the array, followed with the tag.
-            // Trap if the tag isn't 0, which indicates that the program has been started. Some of
-            // the other responses have the same length.
-            .i32_const(response_ptr)
-            .i32_load8_u(wasm_encoder::MemArg {
-                offset: 39,
-                align: 0,
-                target: wasm_encoder::MemArgTarget::Memory(0),
-                ordering: None,
-            })
-            .if_(wasm_encoder::BlockType::Empty)
-            .unreachable()
             .end();
+        if name.is_some() {
+            // The message ends with the response of the `executor` interface, which ends with a tag
+            // of 1 byte then the public key, which takes 34 bytes. Trap if the tag isn't 0, which
+            // indicates that the program has been started. Some of the other responses have the
+            // same length.
+            instructions
+                .i32_const(response_ptr)
+                .i32_load8_u(wasm_encoder::MemArg {
+                    offset: u64::try_from(success_len - 35).unwrap_or_else(|_| unreachable!()),
+                    align: 0,
+                    target: wasm_encoder::MemArgTarget::Memory(0),
+                    ordering: None,
+                })
+                .if_(wasm_encoder::BlockType::Empty)
+                .unreachable()
+                .end();
+        }
 
-        // The public key of the program that has been started is the last field of the response,
-        // which is itself the last field of the message. It is thus always the last 32 bytes.
+        // In both cases, the public key is the last field of the response, which is itself the last
+        // field of the message. It is thus always the last 32 bytes.
         for offset in public_key_offsets.get(name).into_iter().flatten() {
             let offset = u32::try_from(*offset)
                 .unwrap_or_else(|_| unreachable!())
@@ -281,6 +303,24 @@ pub fn build_init2(
     Ok(module.finish())
 }
 
+/// Encodes the request of the `init-startup` interface that starts the program with the given hash.
+fn encode_start_request(hash: [u8; 32], interfaces: BTreeMap<[u8; 32], [u8; 32]>) -> Vec<u8> {
+    let mut message = Vec::new();
+    executor::StartRequest {
+        tag: (),
+        hash,
+        interfaces: executor::Interfaces(interfaces),
+    }
+    .encode_into(|bytes| message.extend_from_slice(bytes));
+    let mut request = Vec::new();
+    init_startup::ExecutorRequest {
+        tag: (),
+        message: &message,
+    }
+    .encode_into(|bytes| request.extend_from_slice(bytes));
+    request
+}
+
 /// Error returned by [`build_init2`].
 ///
 /// The implementation of `Display` doesn't mention the location of the error. Use
@@ -289,8 +329,8 @@ pub fn build_init2(
 pub enum BuildInit2Error {
     /// The document can't be parsed or isn't valid.
     InvalidDocument(startup_programs_document::Error),
-    /// The document binds an interface to the system, but no program built in the system
-    /// implements this interface.
+    /// The document binds an interface to the system, but the system doesn't implement this
+    /// interface.
     UnknownSystemProgram {
         /// Hash of the interface.
         interface: [u8; 32],
@@ -315,7 +355,7 @@ impl fmt::Display for BuildInit2Error {
             BuildInit2Error::InvalidDocument(err) => fmt::Display::fmt(err, f),
             BuildInit2Error::UnknownSystemProgram { interface, .. } => write!(
                 f,
-                "no program built in the system implements the interface {}",
+                "the system doesn't implement the interface {}",
                 blake3::Hash::from_bytes(*interface)
             ),
         }

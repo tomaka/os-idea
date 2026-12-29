@@ -1,0 +1,74 @@
+; Gives control over `init`, which is the program that implements the interfaces built in the
+; system. Meant to be used by the program that starts all the other ones.
+;
+; Every message and every response starts with a tag that identifies its type. This tag is the
+; xxHash64, with a seed of 0, of its name in this document.
+
+message =
+    [ executor-request, executor-response ] /
+    [ get-public-key-request, get-public-key-response ] /
+    [ set-programs-fetch-handler-request, set-programs-fetch-handler-response ]
+
+; Sends a request on the `executor` interface of `init`. See the documentation of this interface.
+;
+; The program with the given hash of a `start-request` is searched on the boot disk, then, if it
+; isn't there, through the program set with `set-programs-fetch-handler-request`. If no such program
+; has been set yet, the search continues once it is.
+executor-request = [
+    tag: 0x8f1bf78d5aadac0e,
+    ; Request of the `executor` interface, encoded in CBOR. The `executor-request` is ignored and
+    ; never answered if it is invalid.
+    message: bytes,
+]
+
+executor-response = [
+    tag: 0x02db1ed5f85233a4,
+    ; Response of the `executor` interface to the request, encoded in CBOR.
+    message: bytes,
+]
+
+; Asks for the public key of `init`.
+;
+; This is the public key to use in the `interfaces` of the `executor` interface in order to designate
+; the interfaces that are implemented by the local system. It is different every time the system
+; starts.
+get-public-key-request = [
+    tag: 0x1b39ef5a692c45da,
+]
+
+get-public-key-response = [
+    tag: 0x947e0427f433243e,
+    public-key: bytes .size 32,
+]
+
+; Sets the program that `init` uses as the handler of the `content-address-fetch` interface, in order
+; to obtain the programs that aren't on the boot disk.
+;
+; This can only succeed once, no matter which program sends the request. The handler can't be
+; replaced, even after it has terminated, in which case only the programs that are on the boot disk
+; can be started.
+set-programs-fetch-handler-request = [
+    tag: 0xee8476415ea908ff,
+    ; Public key of the handler. Must have been returned to the sender in a `program-started` of the
+    ; `executor` interface.
+    program: bytes .size 32,
+]
+
+set-programs-fetch-handler-response =
+    programs-fetch-handler-set /
+    programs-fetch-handler-already-set /
+    invalid-programs-fetch-handler
+
+programs-fetch-handler-set = [
+    tag: 0xb9be31372a77fa95,
+]
+
+; A previous `set-programs-fetch-handler-request` has succeeded. The handler hasn't been modified.
+programs-fetch-handler-already-set = [
+    tag: 0x08e80b8e1718df21,
+]
+
+; The sender hasn't started this program, or the program has terminated. The handler remains unset.
+invalid-programs-fetch-handler = [
+    tag: 0x5b5858f97d881109,
+]
