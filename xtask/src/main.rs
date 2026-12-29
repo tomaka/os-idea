@@ -443,6 +443,7 @@ fn main() {
             *p2p_private_key,
             *p2p_udp_port,
             &bootstrap_nodes,
+            !matches!(cli.command, Command::BootnodesDeployScaleway { .. }),
         );
 
         disk_image::build_disk_image(

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "doom",
     "http3-test",
     "p2p-bin",
     "p2p-lib",

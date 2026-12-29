@@ -1,1 +1,2 @@
 linux-*.tar.gz filter=lfs diff=lfs merge=lfs -text
+*.wad filter=lfs diff=lfs merge=lfs -text
