@@ -1,0 +1,206 @@
+; Gives access to the keyboard and the mouse.
+;
+; The handler of this interface decides which program receives the events. Only one program at a
+; time has the keyboard, and only one program at a time, not necessarily the same one, has the
+; pointer. A program that has neither doesn't receive anything, and can't know that something has
+; happened. Typically, a program has the keyboard and the pointer while what it displays with the
+; `vulkan` interface is visible. The handler can also keep some events for itself, for example a
+; combination of keys that switches to a different program.
+;
+; All the keyboards of the machine behave as if they were a single keyboard, and all the mice as if
+; they were a single mouse.
+;
+; The handler never draws the pointer. This is the responsibility of the program that has it.
+;
+; Every message, every response, and every event starts with a tag that identifies its type. This
+; tag is the xxHash64, with a seed of 0, of its name in this document.
+
+message =
+    [ next-events-request, next-events-response ] /
+    set-pointer-lock-notification
+
+; Waits until there is at least one event that hasn't been returned yet, and returns all of them.
+; If multiple requests are waiting, the oldest one is answered first.
+;
+; Events are only kept for a program once it has sent its first request. If the program already has
+; the keyboard or the pointer at that moment, the first events are `keyboard-gained` or
+; `pointer-gained`.
+;
+; Between two requests, the handler can merge successive `pointer-moved` events, and successive
+; `wheel-scrolled` events, by adding up their deltas. If a program still has too many events
+; waiting, the handler can discard all of them, and replace them with `keyboard-lost` and
+; `pointer-lost`, followed with `keyboard-gained` and `pointer-gained` if the program still has
+; them.
+next-events-request = [
+    tag: 0x157cc15e8156cac3,
+]
+
+next-events-response = [
+    tag: 0x5f11f7de909cccf6,
+    ; From the oldest to the most recent.
+    events: [ + event ],
+]
+
+event = [
+    ; When the event has happened, in nanoseconds. Uses the same clock as `monotonic-now-request`
+    ; of the `timer` interface.
+    time: uint,
+    details: event-details,
+]
+
+event-details =
+    keyboard-gained /
+    keyboard-lost /
+    key-pressed /
+    key-repeated /
+    key-released /
+    text-entered /
+    pointer-gained /
+    pointer-lost /
+    pointer-moved /
+    pointer-button-pressed /
+    pointer-button-released /
+    wheel-scrolled
+
+
+; # Keyboard
+
+; Physical key of a keyboard, no matter what is printed on it or which layout is used. For example,
+; the key on the right of the Tab key is always the same, whether it is a Q or an A.
+;
+; This is a usage of the "HID Usage Tables" of the USB specification. The 16 most significant bits
+; are the usage page, and the 16 least significant bits are the usage ID. Most keys are in the page
+; 0x07 ("Keyboard/Keypad"), for example 0x00070004 for the A of a QWERTY keyboard. Multimedia keys
+; are in the page 0x0c ("Consumer").
+key = uint .size 4
+
+; The program now receives the events of the keyboard.
+keyboard-gained = [
+    tag: 0xe852aa907a38cb1a,
+    ; Keys that are already pressed, in no particular order. There is no `key-pressed` event for
+    ; them, but there is a `key-released` event once they are released.
+    pressed-keys: [ * key ],
+]
+
+; The program no longer receives the events of the keyboard. All the keys must be considered as
+; released, as there is no `key-released` event for the ones that are still pressed.
+keyboard-lost = [
+    tag: 0xaddf781fb1f1e2a8,
+]
+
+key-pressed = [
+    tag: 0x56c072cb49b12db6,
+    key: key,
+    ; What the key produces in the current keyboard layout when no other key is pressed, for
+    ; example `a`. Empty if it doesn't produce any text, for example for the Shift key.
+    ;
+    ; Must be used for keyboard shortcuts such as Ctrl+Z, as the position of the Z depends on the
+    ; layout. Must not be used in order to know which text the user enters. See `text-entered`.
+    symbol: tstr,
+]
+
+; Sent at regular intervals while a key remains pressed. The handler chooses the delay and the
+; interval, and which keys are concerned.
+key-repeated = [
+    tag: 0xd3a6226db779927c,
+    key: key,
+    ; See `key-pressed`.
+    symbol: tstr,
+]
+
+key-released = [
+    tag: 0x2a43f3333f9b0f3f,
+    key: key,
+]
+
+; The user has entered some text. Takes into account the keyboard layout, the keys such as Shift
+; and Caps Lock, and the combinations of successive keys that produce a single character.
+;
+; Comes after the `key-pressed` or `key-repeated` event that has caused it, if any. Keys that
+; perform an action, such as Enter, Tab, Backspace, or Ctrl+C, don't produce any text.
+text-entered = [
+    tag: 0xed8ad4672f26939c,
+    ; Never empty, and never contains control characters.
+    text: tstr,
+]
+
+
+; # Pointer
+
+; Position of the pointer on a display.
+position = [
+    ; In pixels, starting from the left of the visible region of the display.
+    x: float32,
+    ; In pixels, starting from the top of the visible region of the display.
+    y: float32,
+]
+
+; Button of a mouse. This is a usage ID of the page 0x09 ("Button") of the "HID Usage Tables" of
+; the USB specification: 1 is the main button (normally the left one), 2 is the secondary button
+; (normally the right one), and 3 is the middle button.
+pointer-button = 1..65535
+
+; The program now receives the events of the pointer. If the pointer moves to another display of
+; the same program, there is a `pointer-lost` event followed with a `pointer-gained` event.
+pointer-gained = [
+    tag: 0x51bc5370d1a4e336,
+    ; Display that the pointer is on. Index in the list that `enumerate-displays-request` of the
+    ; `vulkan` interface returns to this program.
+    display: uint .size 4,
+    position: position,
+    ; Buttons that are already pressed, in no particular order. There is no
+    ; `pointer-button-pressed` event for them, but there is a `pointer-button-released` event once
+    ; they are released.
+    pressed-buttons: [ * pointer-button ],
+]
+
+; The program no longer receives the events of the pointer. All the buttons must be considered as
+; released.
+;
+; While a button is pressed, the pointer normally stays with the program, even if it leaves the
+; display.
+pointer-lost = [
+    tag: 0xd3da8977d9fe08fe,
+]
+
+pointer-moved = [
+    tag: 0x830c89a8bc69dd23,
+    ; New position, on the display indicated in the last `pointer-gained` event. Can be outside of
+    ; the display while a button is pressed.
+    position: position,
+    ; Movement of the mouse itself, towards the right and towards the bottom. The unit depends on
+    ; the mouse. Contrary to `position`, isn't accelerated, and isn't limited by the borders of the
+    ; display. Suitable for example for rotating a camera.
+    delta-x: float32,
+    delta-y: float32,
+]
+
+pointer-button-pressed = [
+    tag: 0x7b67af4b5b1fb389,
+    button: pointer-button,
+]
+
+pointer-button-released = [
+    tag: 0xc31463e0d6dae9c8,
+    button: pointer-button,
+]
+
+; The wheel of the mouse has been turned.
+wheel-scrolled = [
+    tag: 0xbdbaff5e71be7fbd,
+    ; In number of notches, towards the right and towards the bottom of the content. Isn't always
+    ; an integer, as some wheels are more precise than their notches.
+    delta-x: float32,
+    delta-y: float32,
+]
+
+; Locks the pointer at its current position, or unlocks it. While it is locked, moving the mouse
+; still generates `pointer-moved` events, but only their deltas change, and the pointer stays with
+; the program. Suitable for example for games where the mouse rotates the camera.
+;
+; Does nothing if the program doesn't have the pointer. The pointer is automatically unlocked
+; before `pointer-lost`, which the handler can decide to send at any time.
+set-pointer-lock-notification = [
+    tag: 0xa2212e8e07dad5b2,
+    locked: bool,
+]
