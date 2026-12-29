@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "compositor",
     "doom",
+    "filesystem-coordinator",
     "http3-test",
     "p2p-bin",
     "p2p-lib",

@@ -1,0 +1,10 @@
+[package]
+name = "filesystem-coordinator"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+blake3 = { version = "1.8.7", default-features = false }
+interface-bindings = { path = "../../interface-bindings" }
+kernel-bindings = { path = "../../kernel-bindings" }
