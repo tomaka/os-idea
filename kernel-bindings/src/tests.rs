@@ -1,26 +1,18 @@
 #![cfg(test)]
 
-use crate::{DeliveryKind, Message, next_message, redshirt_wasi_foreign_message};
-use alloc::collections::VecDeque;
+use crate::{DeliveryKind, Message, receive};
 
-/// Passes random messages to `redshirt_wasi_foreign_message`, interleaved with calls to
-/// `next_message`, and checks that the messages are returned unmodified and in order.
+/// Receives random messages from a fake executor, and checks that they are decoded properly, no
+/// matter whether they fit in the initial buffer.
 #[test]
-fn foreign_messages_random() {
+fn receive_random() {
     let mut rng_state = 0x2545_f491_4f6c_dd1du64;
-    let mut expected = VecDeque::new();
+    let mut num_retries = 0usize;
 
     for _ in 0..10000 {
         rng_state ^= rng_state << 13;
         rng_state ^= rng_state >> 7;
         rng_state ^= rng_state << 17;
-
-        if (rng_state >> 60) < 8 {
-            if let Some(expected) = expected.pop_front() {
-                assert_eq!(next_message(), expected);
-            }
-            continue;
-        }
 
         let [byte0, byte1, byte2, byte3, id @ ..] = rng_state.to_le_bytes();
         let id = u32::from_le_bytes(id);
@@ -53,14 +45,19 @@ fn foreign_messages_random() {
             message: &message.content,
         }
         .encode_into(|bytes| encoded.extend_from_slice(bytes));
-        // SAFETY: the pointer and length designate a valid buffer.
-        unsafe { redshirt_wasi_foreign_message(encoded.as_ptr(), encoded.len()) };
-        // The message must have been copied.
-        encoded.fill(0);
-        expected.push_back(message);
+        let mut num_calls = 0usize;
+        let received = receive(|buffer| {
+            num_calls += 1;
+            if let Some(destination) = buffer.get_mut(..encoded.len()) {
+                destination.copy_from_slice(&encoded);
+            }
+            encoded.len()
+        });
+        assert_eq!(received, message);
+        assert!(num_calls <= 2);
+        num_retries += num_calls - 1;
     }
 
-    for expected in expected {
-        assert_eq!(next_message(), expected);
-    }
+    // Make sure that the test is meaningful.
+    assert!((100..9000).contains(&num_retries), "{num_retries}");
 }

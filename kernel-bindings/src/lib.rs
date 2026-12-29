@@ -5,24 +5,18 @@
 //!
 //! In order to send requests and notifications, use the `interface-bindings` crate. The responses
 //! to the requests sent with the `emit_*_with_id` functions that it generates are then received
-//! with [`next_message`]. Programs that handle an interface also receive the requests and
-//! notifications of the other programs with [`next_message`], and answer requests with [`respond`].
+//! with [`next_response`] or [`next_message`]. Programs that handle an interface receive the
+//! requests and notifications of the other programs with [`next_interface_message`] or
+//! [`next_message`], and answer requests with [`respond`].
 //!
-//! # Programs that use WASI
+//! [`next_response`] and [`next_interface_message`] only extract the messages that they are asked
+//! for. The other messages are left in the queue of the program, and can be received later.
 //!
-//! `wasi-to-redshirt` implements the WASI functions, which the standard library calls for example
-//! in order to read the clock, by sending requests and waiting for their responses. The messages
-//! that a WASI function receives while waiting for its response, and that aren't for it, would
-//! normally be lost.
+//! The functions of the standard library that use WASI, for example in order to read the clock, also
+//! send requests, and use the identifier `0` for them. Programs must consequently not call them while
+//! one of their own requests whose identifier is `0` is in progress.
 //!
-//! This crate makes the program export the `redshirt_wasi_foreign_message` function, which the WASI
-//! functions call for each of these messages. The messages are put in a queue, and are later
-//! returned by [`next_message`]. The program has nothing to do, except never using the identifier
-//! `0` for its own requests if a WASI function can be called while they are in progress, as it is
-//! the identifier that the WASI functions use.
-//!
-//! Calling the functions of this crate panics on targets other than Wasm, except for
-//! [`next_message`] if the queue isn't empty.
+//! Calling the functions of this crate panics on targets other than Wasm.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -30,13 +24,10 @@ extern crate alloc;
 
 mod tests;
 
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{vec, vec::Vec};
+use core::fmt;
 
 pub use program_mailbox::DeliveryKind;
-
-/// Messages that the WASI functions have received while waiting for the response to one of their
-/// own requests, from the oldest to the newest. See [`redshirt_wasi_foreign_message`].
-static FOREIGN_MESSAGES: spin::Mutex<VecDeque<Vec<u8>>> = spin::Mutex::new(VecDeque::new());
 
 /// Functions provided by the executor.
 #[cfg(target_arch = "wasm32")]
@@ -49,6 +40,19 @@ mod ffi {
         /// format of messages.
         pub(super) fn wait_for_message(ptr: *mut u8, len: usize) -> usize;
 
+        /// Same as `wait_for_message`, but only for the response to the request that has the
+        /// identifier `id`, or the message that indicates that this request has failed.
+        pub(super) fn wait_for_response(id: u32, ptr: *mut u8, len: usize) -> usize;
+
+        /// Same as `wait_for_message`, but only for the messages that concern the interface whose
+        /// identifier is the 32 bytes starting at `interface`, and that are neither responses nor
+        /// failures.
+        pub(super) fn wait_for_interface_message(
+            interface: *const u8,
+            ptr: *mut u8,
+            len: usize,
+        ) -> usize;
+
         /// Answers the request that has been sent by the program whose public key is the 32 bytes
         /// starting at `requester` and that has the identifier `id`. The response is the `len`
         /// bytes starting at `ptr`.
@@ -56,7 +60,7 @@ mod ffi {
     }
 }
 
-/// Message received by the program. Returned by [`next_message`].
+/// Message received by the program. Returned by [`next_message`] and [`next_interface_message`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     /// Public key of the program that has sent the message, or that the message is about. See
@@ -73,53 +77,99 @@ pub struct Message {
 ///
 /// # Panic
 ///
-/// Panics on targets other than Wasm if no message has been received by a WASI function.
+/// Panics on targets other than Wasm.
 pub fn next_message() -> Message {
-    // The lock is released at the end of this statement.
-    let foreign_message = FOREIGN_MESSAGES.lock().pop_front();
-    let mut encoded = match foreign_message {
-        Some(message) => message,
-        #[cfg(target_arch = "wasm32")]
-        None => {
-            // Large enough for most messages.
-            let mut buffer = alloc::vec![0u8; 2048];
-            loop {
-                // SAFETY: the pointer and length designate a valid buffer.
-                let len = unsafe { ffi::wait_for_message(buffer.as_mut_ptr(), buffer.len()) };
-                if len <= buffer.len() {
-                    buffer.truncate(len);
-                    break;
-                }
-                buffer.resize(len, 0);
-            }
-            buffer
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        None => panic!("waiting for messages is only supported on Wasm"),
-    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        receive(|buffer| {
+            // SAFETY: the pointer and length designate a valid buffer.
+            unsafe { ffi::wait_for_message(buffer.as_mut_ptr(), buffer.len()) }
+        })
+    }
 
-    let Ok(program_mailbox::Delivery {
-        sender_public_key,
-        kind,
-        message,
-    }) = program_mailbox::decode(&encoded)
-    else {
-        // The executor always sends valid messages.
-        unreachable!()
-    };
-    let sender_public_key = *sender_public_key;
-    // The content is always at the end. Reuse the buffer rather than allocating a new one.
-    let content_offset = encoded.len() - message.len();
-    encoded.drain(..content_offset);
-    Message {
-        sender_public_key,
-        kind,
-        content: encoded,
+    #[cfg(not(target_arch = "wasm32"))]
+    panic!("waiting for messages is only supported on Wasm")
+}
+
+/// Waits until the program receives a message that concerns the given interface, which the program
+/// handles, and returns it. Messages are returned in the order in which they have been received.
+///
+/// The kind of the message is always [`DeliveryKind::Notification`], [`DeliveryKind::Request`],
+/// [`DeliveryKind::UserConnected`], or [`DeliveryKind::UserTerminated`].
+///
+/// # Panic
+///
+/// Panics on targets other than Wasm.
+pub fn next_interface_message(interface: &[u8; 32]) -> Message {
+    #[cfg(target_arch = "wasm32")]
+    {
+        receive(|buffer| {
+            // SAFETY: the pointers designate respectively 32 bytes and a valid buffer.
+            unsafe {
+                ffi::wait_for_interface_message(
+                    interface.as_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                )
+            }
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = interface;
+        panic!("waiting for messages is only supported on Wasm")
     }
 }
 
-/// Answers a request received with [`next_message`]. Returns without waiting for the response to be
-/// received.
+/// Waits for the response to the request that the program has sent with the identifier `id`, and
+/// returns it. The response can be decoded with the types generated by `interface-bindings`.
+///
+/// Returns an error if the program that handles the interface has terminated without answering.
+///
+/// If multiple requests with the same identifier are in progress, returns the first response to any
+/// of them. If there is no such request, waits forever.
+///
+/// # Panic
+///
+/// Panics on targets other than Wasm.
+pub fn next_response(id: u32) -> Result<Vec<u8>, HandlerTerminatedError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let message = receive(|buffer| {
+            // SAFETY: the pointer and length designate a valid buffer.
+            unsafe { ffi::wait_for_response(id, buffer.as_mut_ptr(), buffer.len()) }
+        });
+        match message.kind {
+            DeliveryKind::Response { .. } => Ok(message.content),
+            DeliveryKind::HandlerTerminated { .. } => Err(HandlerTerminatedError),
+            // The executor only returns the two kinds of messages above.
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = id;
+        panic!("waiting for messages is only supported on Wasm")
+    }
+}
+
+/// Error returned by [`next_response`] when the program that handles the interface has terminated
+/// without answering the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerTerminatedError;
+
+impl fmt::Display for HandlerTerminatedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the handler of the interface has terminated")
+    }
+}
+
+impl core::error::Error for HandlerTerminatedError {}
+
+/// Answers a request received with [`next_interface_message`] or [`next_message`]. Returns without
+/// waiting for the response to be received.
 ///
 /// `requester` and `id` are the [`Message::sender_public_key`] of the request, and the identifier
 /// found in its [`DeliveryKind::Request`]. `response` is the encoded response.
@@ -145,16 +195,39 @@ pub fn respond(requester: &[u8; 32], id: u32, response: &[u8]) {
     }
 }
 
-/// Called by the WASI functions, as implemented by `wasi-to-redshirt`, for each message that they
-/// receive and that isn't the response they are waiting for. The message is the `len` bytes
-/// starting at `ptr`, and is later returned by [`next_message`].
+/// Receives a message by calling `wait` with a buffer.
 ///
-/// # Safety
-///
-/// `ptr` must point to `len` bytes that are valid for reads.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn redshirt_wasi_foreign_message(ptr: *const u8, len: usize) {
-    // SAFETY: guaranteed by the caller.
-    let message = unsafe { core::slice::from_raw_parts(ptr, len) };
-    FOREIGN_MESSAGES.lock().push_back(message.to_vec());
+/// `wait` must write an encoded message at the start of the buffer and return its length. If the
+/// message is larger than the buffer, it must return the same message at the next call.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+fn receive(mut wait: impl FnMut(&mut [u8]) -> usize) -> Message {
+    // Large enough for most messages.
+    let mut buffer = vec![0u8; 2048];
+    loop {
+        let len = wait(&mut buffer);
+        if len <= buffer.len() {
+            buffer.truncate(len);
+            break;
+        }
+        buffer.resize(len, 0);
+    }
+
+    let Ok(program_mailbox::Delivery {
+        sender_public_key,
+        kind,
+        message,
+    }) = program_mailbox::decode(&buffer)
+    else {
+        // The executor always sends valid messages.
+        unreachable!()
+    };
+    let sender_public_key = *sender_public_key;
+    // The content is always at the end. Reuse the buffer rather than allocating a new one.
+    let content_offset = buffer.len() - message.len();
+    buffer.drain(..content_offset);
+    Message {
+        sender_public_key,
+        kind,
+        content: buffer,
+    }
 }

@@ -61,18 +61,14 @@ fn main() {
     }
 }
 
-/// Waits for the response to the only request that hasn't been answered yet.
+/// Waits for the response to the only request that hasn't been answered yet, which must have the
+/// identifier 0.
 fn next_response() -> Vec<u8> {
-    let kernel_bindings::Message {
-        kind: kernel_bindings::DeliveryKind::Response { .. },
-        content,
-        ..
-    } = kernel_bindings::next_message()
-    else {
-        // This program doesn't handle any interface, and `init` never terminates.
+    let Ok(response) = kernel_bindings::next_response(0) else {
+        // `init` never terminates.
         unreachable!()
     };
-    content
+    response
 }
 
 /// Prints the message, and stops the program.

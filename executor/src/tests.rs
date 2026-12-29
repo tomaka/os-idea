@@ -1174,3 +1174,319 @@ fn external_program_random() {
     assert_ne!(num_failed, 0);
     assert_ne!(num_native, 0);
 }
+
+/// The host asks an instance to wait for any message, for the response to a specific request, or
+/// for the messages of a specific interface, while it sends random messages to this instance from
+/// multiple sources. The instance reports the outcome of each wait. Checks that it always receives
+/// the oldest message that matches, that messages that don't match or don't fit in the buffer are
+/// kept, and that messages that don't match don't wake up the instance.
+#[test]
+fn filtered_wait_random() {
+    // Sends requests 1 to 4 to the external program. Then, in a loop, asks the host what to do by
+    // sending request 999, and reports the returned length followed with the message, if it has been
+    // written. The response of the host starts 40 bytes after the start of the message, and contains
+    // the kind of wait, the length of the buffer, and the identifier or interface to wait for.
+    let wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "interface-0101010101010101010101010101010101010101010101010101010101010101"
+            "request" (func $ask_host (param i32 i32 i32)))
+          (import "interface-0202020202020202020202020202020202020202020202020202020202020202"
+            "notification" (func $report (param i32 i32)))
+          (import "interface-0707070707070707070707070707070707070707070707070707070707070707"
+            "request" (func $request (param i32 i32 i32)))
+          (import "interface" "wait_for_message" (func $wait (param i32 i32) (result i32)))
+          (import "interface" "wait_for_response"
+            (func $wait_response (param i32 i32 i32) (result i32)))
+          (import "interface" "wait_for_interface_message"
+            (func $wait_interface (param i32 i32 i32) (result i32)))
+          (memory 1)
+          (func (export "main") (local $n i32) (local $kind i32) (local $len i32)
+            (call $request (i32.const 1) (i32.const 0) (i32.const 0))
+            (call $request (i32.const 2) (i32.const 0) (i32.const 0))
+            (call $request (i32.const 3) (i32.const 0) (i32.const 0))
+            (call $request (i32.const 4) (i32.const 0) (i32.const 0))
+            (loop $next
+              (call $ask_host (i32.const 999) (i32.const 0) (i32.const 0))
+              (drop (call $wait_response (i32.const 999) (i32.const 1024) (i32.const 1024)))
+              (local.set $kind (i32.load (i32.const 1064)))
+              (local.set $len (i32.load (i32.const 1068)))
+              (if (i32.eq (local.get $kind) (i32.const 0))
+                (then (local.set $n (call $wait (i32.const 4096) (local.get $len)))))
+              (if (i32.eq (local.get $kind) (i32.const 1))
+                (then (local.set $n (call $wait_response
+                  (i32.load (i32.const 1072)) (i32.const 4096) (local.get $len)))))
+              (if (i32.eq (local.get $kind) (i32.const 2))
+                (then (local.set $n (call $wait_interface
+                  (i32.const 1072) (i32.const 4096) (local.get $len)))))
+              (i32.store (i32.const 4092) (local.get $n))
+              (if (i32.gt_u (local.get $n) (local.get $len))
+                (then (local.set $n (i32.const 0))))
+              (call $report (i32.const 4092) (i32.add (local.get $n) (i32.const 4)))
+              (br $next))))
+        "#
+    );
+
+    let Ok(module) = Mmap::read_write_exec()
+        .with_jit_write_access(|alloc| ModuleBuilder::new(&wasm, alloc).build())
+    else {
+        panic!()
+    };
+
+    let mut rng_state = 0x510e_527f_ade6_82d1u64;
+    // Number of messages received for each kind of wait, of messages that didn't fit, of messages
+    // received before older ones, and of messages that didn't wake up the instance.
+    let mut num_received = [0usize; 3];
+    let mut num_too_large = 0usize;
+    let mut num_reordered = 0usize;
+    let mut num_ignored = 0usize;
+
+    for _ in 0..30 {
+        let mut builder = ExecutorBuilder::new();
+        for interface in [[1; 32], [2; 32]] {
+            assert_eq!(
+                builder.register_native_interface(interface, [0xaa; 32]),
+                Ok(())
+            );
+        }
+        let executor = builder.build();
+
+        assert_eq!(executor.register_external_program([0x70; 32], []), Ok(()));
+        let mut instance = InstanceBuilder::new(
+            &module,
+            [0x80; 32],
+            Box::new_in([0u64; 16384], Mmap::read_write()),
+            Mmap::read_write(),
+        );
+        instance.register_interface_handler([7; 32], [0x70; 32]);
+        let Ok(()) = instance.build(&executor) else {
+            panic!()
+        };
+
+        // Messages sent to the instance and that it hasn't received yet, as the sender, the kind,
+        // and the content.
+        let mut undelivered = Vec::<([u8; 32], DeliveryKind, Vec<u8>)>::new();
+        // What the instance is currently waiting for, as the kind of wait, the length of the
+        // buffer, and the identifier and interface.
+        let mut current_wait = None::<(u32, u32, u32, [u8; 32])>;
+        // Requests that the external program handling interface 7 hasn't answered yet.
+        let mut unanswered = Vec::<u32>::new();
+        // External programs that use the interfaces handled by the instance.
+        let mut users = [false; 3];
+
+        for _ in 0..400 {
+            // Run the instance until it has nothing left to do.
+            loop {
+                match executor.run() {
+                    RunOutcome::Idle => break,
+                    RunOutcome::Ran | RunOutcome::NativeUserConnected { .. } => {}
+                    RunOutcome::ExternalMessageReady { program } => {
+                        assert_eq!(program, [0x70; 32]);
+                        while let Some(message) = executor.next_external_message(&program) {
+                            if let Ok(Delivery {
+                                kind: DeliveryKind::Request { id, .. },
+                                ..
+                            }) = program_mailbox::decode(&message)
+                            {
+                                unanswered.push(id);
+                            }
+                        }
+                    }
+                    RunOutcome::NativeRequest { sender, id, .. } => {
+                        assert_eq!(id, 999);
+                        assert!(current_wait.is_none());
+
+                        rng_state ^= rng_state << 13;
+                        rng_state ^= rng_state >> 7;
+                        rng_state ^= rng_state << 17;
+                        let [kind, len, id, interface, use_large_buffer, ..] =
+                            rng_state.to_le_bytes();
+                        let kind = u32::from(kind % 3);
+                        let len = if use_large_buffer % 2 == 0 {
+                            1024
+                        } else {
+                            u32::from(len)
+                        };
+                        let id = u32::from(id % 8);
+                        let interface = [5 + interface % 2; 32];
+                        current_wait = Some((kind, len, id, interface));
+
+                        let mut response = Vec::new();
+                        response.extend_from_slice(&kind.to_le_bytes());
+                        response.extend_from_slice(&len.to_le_bytes());
+                        if kind == 1 {
+                            response.extend_from_slice(&id.to_le_bytes());
+                            response.extend_from_slice(&[0; 28]);
+                        } else {
+                            response.extend_from_slice(&interface);
+                        }
+                        executor.respond_native(&[1; 32], &sender, 999, response);
+                    }
+                    RunOutcome::NativeNotification { message, .. } => {
+                        let Some((wait_kind, buffer_len, wait_id, wait_interface)) =
+                            current_wait.take()
+                        else {
+                            panic!()
+                        };
+                        let Some(index) =
+                            undelivered.iter().position(|(_, kind, content)| {
+                                match (wait_kind, *kind) {
+                                    (0, _) => true,
+                                    (
+                                        1,
+                                        DeliveryKind::Response { id }
+                                        | DeliveryKind::HandlerTerminated { id },
+                                    ) => id == wait_id,
+                                    (
+                                        2,
+                                        DeliveryKind::Notification { interface }
+                                        | DeliveryKind::Request { interface, .. },
+                                    ) => interface == wait_interface,
+                                    (
+                                        2,
+                                        DeliveryKind::UserConnected | DeliveryKind::UserTerminated,
+                                    ) => *content == wait_interface,
+                                    _ => false,
+                                }
+                            })
+                        else {
+                            panic!()
+                        };
+
+                        let (sender_public_key, kind, content) = &undelivered[index];
+                        let mut encoded = Vec::new();
+                        Delivery {
+                            sender_public_key,
+                            kind: *kind,
+                            message: content,
+                        }
+                        .encode_into(|bytes| encoded.extend_from_slice(bytes));
+                        let Ok(encoded_len) = u32::try_from(encoded.len()) else {
+                            panic!()
+                        };
+                        assert_eq!(message[..4], encoded_len.to_le_bytes());
+                        if encoded_len > buffer_len {
+                            assert_eq!(message.len(), 4);
+                            num_too_large += 1;
+                        } else {
+                            assert_eq!(message[4..], encoded);
+                            undelivered.remove(index);
+                            num_received
+                                [usize::try_from(wait_kind).unwrap_or_else(|_| unreachable!())] +=
+                                1;
+                            num_reordered += usize::from(index != 0);
+                        }
+                    }
+                    RunOutcome::NativeUserTerminated { .. } => panic!(),
+                }
+            }
+
+            // The instance is now waiting for a message that hasn't been sent.
+            let Some((wait_kind, _, wait_id, wait_interface)) = current_wait else {
+                panic!()
+            };
+
+            // Send random messages to the instance.
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            let [action, user, id, interface, len, byte, ..] = rng_state.to_le_bytes();
+            let user_index = usize::from(user % 3);
+            let user = [0x20 + user % 3; 32];
+            let id = u32::from(id % 8);
+            let interface = [5 + interface % 2; 32];
+            let content = (0..len).map(|n| n ^ byte).collect::<Vec<_>>();
+            let num_undelivered_before = undelivered.len();
+            match action % 8 {
+                0 if users[user_index] => {
+                    executor.unregister_external_program(&user);
+                    users[user_index] = false;
+                    for interface in [[5; 32], [6; 32]] {
+                        undelivered.push((user, DeliveryKind::UserTerminated, interface.to_vec()));
+                    }
+                }
+                0..5 if !users[user_index] => {
+                    assert_eq!(
+                        executor.register_external_program(
+                            user,
+                            [([5; 32], [0x80; 32]), ([6; 32], [0x80; 32])]
+                        ),
+                        Ok(())
+                    );
+                    users[user_index] = true;
+                    for interface in [[5; 32], [6; 32]] {
+                        undelivered.push((user, DeliveryKind::UserConnected, interface.to_vec()));
+                    }
+                }
+                0..5 => {
+                    let kind = if action & 0x80 == 0 {
+                        DeliveryKind::Notification { interface }
+                    } else {
+                        DeliveryKind::Request { interface, id }
+                    };
+                    assert_eq!(
+                        executor.send_external_message(
+                            None,
+                            Delivery {
+                                sender_public_key: &user,
+                                kind,
+                                message: &content,
+                            }
+                        ),
+                        Ok(())
+                    );
+                    undelivered.push((user, kind, content));
+                }
+                5 if !unanswered.is_empty() => {
+                    let id = unanswered.remove(0);
+                    let kind = DeliveryKind::HandlerTerminated { id };
+                    assert_eq!(
+                        executor.send_external_message(
+                            Some(&[0x80; 32]),
+                            Delivery {
+                                sender_public_key: &[0x70; 32],
+                                kind,
+                                message: &[],
+                            }
+                        ),
+                        Ok(())
+                    );
+                    undelivered.push(([0x70; 32], kind, Vec::new()));
+                }
+                _ => {
+                    executor.respond_native(&[1; 32], &[0x80; 32], id, content.clone());
+                    undelivered.push(([0xaa; 32], DeliveryKind::Response { id }, content));
+                }
+            }
+
+            // The instance must only be woken up if one of these messages matches.
+            let matches = undelivered[num_undelivered_before..]
+                .iter()
+                .any(|(_, kind, content)| match (wait_kind, *kind) {
+                    (0, _) => true,
+                    (1, DeliveryKind::Response { id } | DeliveryKind::HandlerTerminated { id }) => {
+                        id == wait_id
+                    }
+                    (
+                        2,
+                        DeliveryKind::Notification { interface }
+                        | DeliveryKind::Request { interface, .. },
+                    ) => interface == wait_interface,
+                    (2, DeliveryKind::UserConnected | DeliveryKind::UserTerminated) => {
+                        *content == wait_interface
+                    }
+                    _ => false,
+                });
+            if !matches {
+                assert!(matches!(executor.run(), RunOutcome::Idle));
+                num_ignored += 1;
+            }
+        }
+    }
+
+    // Make sure that the test is meaningful.
+    assert!(num_received.iter().all(|n| *n >= 100), "{num_received:?}");
+    assert!(num_too_large >= 100, "{num_too_large}");
+    assert!(num_reordered >= 100, "{num_reordered}");
+    assert!(num_ignored >= 100, "{num_ignored}");
+}

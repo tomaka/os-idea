@@ -79,7 +79,7 @@
 //! `wasi:clocks/wall-clock.now`, it only uses `timer` or `realtime-clock`. If it imports
 //! `random_get`, it uses `random`. Using an interface means importing the `request` function
 //! of the Wasm module `interface-<hex>` corresponding to that interface, and
-//! `interface.wait_for_message`, and adding a mutable `i32` global after the globals of the
+//! `interface.wait_for_response`, and adding a mutable `i32` global after the globals of the
 //! module. Requests and responses are written to a 128 kiB buffer that is allocated by growing
 //! the memory of the module by two pages the first time it is needed.
 //!
@@ -89,16 +89,10 @@
 //! function only returns once it has received the response to its request. A program that
 //! also sends requests by itself must thus use other identifiers than 0.
 //!
-//! The messages that a replacement function receives while it is waiting for its response,
-//! such as the responses to the requests that the program has sent by itself, are by default
-//! discarded. If the module exports a function named `redshirt_wasi_foreign_message` whose
-//! signature is `(i32, i32) -> ()`, the replacement functions instead call it once for each of
-//! these messages, in the order in which they are received. Its parameters are a pointer to
-//! and the length of the message, in the format of `interface.wait_for_message`. The message
-//! is only valid until that function returns, and that function must not call any WASI
-//! function that uses a Redshirt interface.
+//! The replacement functions only extract the responses to their own requests, with
+//! `interface.wait_for_response`. All the other messages are left for the program.
 //!
-//! A replacement function traps if it receives a message, of any kind, that is larger than
+//! A replacement function traps if the response to its request is a message larger than
 //! 131056 bytes, which is more than any message of the `timer`, `realtime-clock`, `random`,
 //! and `udp` interfaces. It also traps if its request fails, which happens if the program that
 //! handles the interface has terminated.
@@ -196,8 +190,6 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     let mut first_memory_is_64 = None;
     // Function index of the export named `cabi_realloc`.
     let mut cabi_realloc_export = None;
-    // Function index of the export named `redshirt_wasi_foreign_message`.
-    let mut foreign_message_export = None;
     // Number of globals of the module, imported or defined.
     let mut num_globals = 0u32;
     for payload in wasmparser::Parser::new(0).parse_all(wasm) {
@@ -293,9 +285,6 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                         ("cabi_realloc", wasmparser::ExternalKind::Func) => {
                             cabi_realloc_export = Some(export.index);
                         }
-                        ("redshirt_wasi_foreign_message", wasmparser::ExternalKind::Func) => {
-                            foreign_message_export = Some(export.index);
-                        }
                         _ => {}
                     }
                 }
@@ -382,8 +371,8 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
             + usize::try_from(num_defined_functions).unwrap_or_else(|_| unreachable!()),
     );
     // The imports added to the rewritten module are placed after the kept imports.
-    let wait_for_message_import = num_kept_imports;
-    let timer_request_import = wait_for_message_import + u32::from(uses_interfaces);
+    let wait_for_response_import = num_kept_imports;
+    let timer_request_import = wait_for_response_import + u32::from(uses_interfaces);
     let realtime_clock_request_import = timer_request_import + u32::from(uses_timer);
     let random_request_import = realtime_clock_request_import + u32::from(uses_realtime_clock);
     let num_added_imports = random_request_import + u32::from(uses_random) - num_kept_imports;
@@ -416,7 +405,7 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     // Types added to the rewritten module, placed after the existing ones.
     let num_types = u32::try_from(func_types.len()).unwrap_or_else(|_| unreachable!());
     let request_type = num_types;
-    let wait_for_message_type = num_types + 1;
+    let wait_for_response_type = num_types + 1;
     let void_to_i32_type = num_types + 2;
     let i32_to_i64_type = num_types + 3;
     let void_to_i64_type = num_types + 4;
@@ -449,29 +438,6 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                     ],
                     [wasmparser::ValType::I32]
                 )
-            )
-        })
-        .map(|function_index| {
-            usize::try_from(function_index)
-                .ok()
-                .and_then(|function_index| function_indices.get(function_index))
-                .copied()
-                .unwrap_or_else(|| unreachable!())
-        });
-    // Function that the replacement functions call for each message that isn't the response
-    // they are waiting for, if the module exports one with the expected signature.
-    let foreign_message = foreign_message_export
-        .filter(|function_index| {
-            let func_type = usize::try_from(*function_index)
-                .ok()
-                .and_then(|function_index| functions_types_indices.get(function_index))
-                .and_then(|type_index| usize::try_from(*type_index).ok())
-                .and_then(|type_index| func_types.get(type_index))
-                .and_then(Option::as_ref)
-                .unwrap_or_else(|| unreachable!());
-            matches!(
-                (func_type.params(), func_type.results()),
-                ([wasmparser::ValType::I32, wasmparser::ValType::I32], [])
             )
         })
         .map(|function_index| {
@@ -1237,9 +1203,13 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                 ],
                 [],
             ),
-            // `wait_for_message`.
+            // `wait_for_response`.
             wasm_encoder::FuncType::new(
-                [wasm_encoder::ValType::I32, wasm_encoder::ValType::I32],
+                [
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                    wasm_encoder::ValType::I32,
+                ],
                 [wasm_encoder::ValType::I32],
             ),
             wasm_encoder::FuncType::new([], [wasm_encoder::ValType::I32]),
@@ -1250,8 +1220,8 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
 
         added_imports.push((
             String::from("interface"),
-            "wait_for_message",
-            wait_for_message_type,
+            "wait_for_response",
+            wait_for_response_type,
         ));
         if uses_timer {
             added_imports.push((
@@ -1311,13 +1281,9 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
         // scratch buffer, local 1 the length of the received message, and local 2 the
         // additional information of the head of the response.
         //
-        // Received messages consist in the public key of the sender, always encoded in 34
-        // bytes, the kind of message, always encoded in one byte, the identifier of the request
-        // as a CBOR `uint` (encoded as the single byte 0 if it is 0), and the message as a
-        // CBOR byte string. Requests and notifications additionally contain an interface, but
-        // only responses are decoded here. Other messages than responses to the request with the
-        // identifier 0 are passed to the function that the module exports for this purpose,
-        // if any, and are otherwise ignored.
+        // The received message consists in the public key of the sender, always encoded in 34
+        // bytes, the kind of message, always encoded in one byte, the identifier of the request,
+        // encoded as the single byte 0, and the message as a CBOR byte string.
         let mut function = wasm_encoder::Function::new_with_locals_types([
             wasm_encoder::ValType::I32,
             wasm_encoder::ValType::I32,
@@ -1327,57 +1293,28 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
             .instructions()
             .call(scratch_function)
             .local_set(0)
-            .loop_(wasm_encoder::BlockType::Empty)
+            .i32_const(0)
             .local_get(0)
             .i32_const(16)
             .i32_add()
             .i32_const(131056)
-            .call(wait_for_message_import)
+            .call(wait_for_response_import)
             .local_set(1)
-            // A message larger than the buffer would be returned again and again.
+            // Nothing has been written if the message is larger than the buffer.
             .local_get(1)
             .i32_const(131056)
             .i32_gt_u()
             .if_(wasm_encoder::BlockType::Empty)
             .unreachable()
             .end()
-            // Kind 5 indicates that a request has failed, in which case there will never be any
-            // response.
-            .local_get(0)
-            .i32_load8_u(mem_arg(16 + 34))
-            .i32_const(5)
-            .i32_eq()
-            .local_get(0)
-            .i32_load8_u(mem_arg(16 + 35))
-            .i32_eqz()
-            .i32_and()
-            .if_(wasm_encoder::BlockType::Empty)
-            .unreachable()
-            .end()
-            // Kind 2 is a response.
+            // The kind is either 2 for a response, or 5 if the request has failed, in which case
+            // there will never be any response.
             .local_get(0)
             .i32_load8_u(mem_arg(16 + 34))
             .i32_const(2)
             .i32_ne()
-            .local_get(0)
-            .i32_load8_u(mem_arg(16 + 35))
-            .i32_const(0)
-            .i32_ne()
-            .i32_or()
-            .if_(wasm_encoder::BlockType::Empty);
-        if let Some(foreign_message) = foreign_message {
-            function
-                .instructions()
-                .local_get(0)
-                .i32_const(16)
-                .i32_add()
-                .local_get(1)
-                .call(foreign_message);
-        }
-        function
-            .instructions()
-            .br(1)
-            .end()
+            .if_(wasm_encoder::BlockType::Empty)
+            .unreachable()
             .end()
             // Skip the head of the byte string. Its argument, if not in the additional
             // information, is 1, 2, or 4 bytes.

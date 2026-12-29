@@ -6,4 +6,3 @@ publish = false
 
 [dependencies]
 program-mailbox = { path = "../program-mailbox" }
-spin = { version = "0.9.8", default-features = false, features = ["spin_mutex"] }

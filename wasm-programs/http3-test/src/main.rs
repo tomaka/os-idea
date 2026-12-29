@@ -34,15 +34,15 @@ fn main() {
     // identifier. The identifier 0 is never used, as it is the one that the WASI functions use.
     let mut request_id = 0u32;
 
-    // The response is waited for, as the code below would otherwise mistake it for the response
-    // to its own requests.
-    request_id += 1;
-    test::emit_hello_request_with_id(request_id, &test::HelloRequest("Starting HTTP3 demo"));
-    next_response();
+    // The response is ignored by the code below.
+    test::emit_hello_request_with_id(u32::MAX, &test::HelloRequest("Starting HTTP3 demo"));
 
     request_id += 1;
     udp::emit_bind_any_request_with_id(request_id, &udp::BindAnyRequest { tag: () });
-    let local_port = match udp::BindAnyResponse::decode(&next_response().1) {
+    let Ok(response) = kernel_bindings::next_response(request_id) else {
+        panic!()
+    };
+    let local_port = match udp::BindAnyResponse::decode(&response) {
         Ok(udp::BindAnyResponse::BoundAny(udp::BoundAny {
             tag: (),
             local_port,
@@ -63,7 +63,10 @@ fn main() {
         request_id,
         &random::GenerateRequest { tag: (), length: 2 },
     );
-    let dns_query_id = match random::GenerateResponse::decode(&next_response().1) {
+    let Ok(response) = kernel_bindings::next_response(request_id) else {
+        panic!()
+    };
+    let dns_query_id = match random::GenerateResponse::decode(&response) {
         Ok(random::GenerateResponse {
             tag: (),
             data: &[first, second],
