@@ -26,8 +26,8 @@ fn fuzz() {
 
     // State of the xorshift random number generator.
     let mut rng = 0x2545_f491_4f6c_dd1du64;
-    // Number of documents that have been rejected, whose program has failed to start another
-    // program, and whose program has started all the other ones.
+    // Number of documents that have been rejected, whose program has trapped, and whose
+    // program has started all the other ones.
     let mut num_outcomes = [0; 3];
 
     for _ in 0..500 {
@@ -225,18 +225,24 @@ fn fuzz() {
             .unwrap_or_else(|err| panic!("{err}"))
             .call(&mut store, ());
 
-        // The program never returns nor traps by itself.
-        assert!(result.is_err());
-        assert!(store.data().waiting_forever);
+        let Err(err) = result else {
+            panic!("the program must never return")
+        };
 
         let started = &store.data().started;
         if let Some(failure) = failure {
+            assert_eq!(
+                err.as_trap_code(),
+                Some(wasmi::TrapCode::UnreachableCodeReached)
+            );
+            assert!(!store.data().waiting_forever);
             // Nothing is started after a failure.
             assert_eq!(started.len(), failure + 1);
             num_outcomes[1] += 1;
             continue;
         }
 
+        assert!(store.data().waiting_forever, "{err}");
         assert_eq!(started.len(), num_programs);
         for (index, interfaces) in expected.iter().enumerate() {
             let Some(executor::StartRequest {

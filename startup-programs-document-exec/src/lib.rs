@@ -26,9 +26,9 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/executor
 /// the public key of that program.
 ///
 /// The generated program starts the programs one by one, each program being started after the ones
-/// that handle the interfaces that it uses. If a request fails, the programs that haven't been
-/// started yet are never started. In both cases, the generated program then waits forever, as the
-/// programs that it has started would otherwise terminate at the same time as itself.
+/// that handle the interfaces that it uses, then waits forever, as the programs that it has started
+/// terminate at the same time as itself. It traps if a request fails, which consequently terminates
+/// all the programs that it has already started.
 ///
 /// # Panic
 ///
@@ -176,8 +176,6 @@ pub fn build_init2(
     // The local 0 contains the length of the last message received.
     let mut main = wasm_encoder::Function::new([(1, wasm_encoder::ValType::I32)]);
     let mut instructions = main.instructions();
-    // Jumping out of this block stops starting programs.
-    instructions.block(wasm_encoder::BlockType::Empty);
     for ((name, _), request) in programs.iter().zip(&requests) {
         let request_ptr = u32::try_from(request.start)
             .unwrap_or_else(|_| unreachable!())
@@ -197,13 +195,15 @@ pub fn build_init2(
             .i32_const(i32::from(RESPONSE_BUFFER_LEN))
             .call(1)
             .local_tee(0)
-            // Stop if the message doesn't have the length of a successful response, which includes
+            // Trap if the message doesn't have the length of a successful response, which includes
             // the case where it didn't fit in the buffer and nothing was written.
             .i32_const(success_len)
             .i32_ne()
-            .br_if(0)
+            .if_(wasm_encoder::BlockType::Empty)
+            .unreachable()
+            .end()
             // Messages start with the public key of the sender, which takes 34 bytes, followed
-            // with the kind of message. Stop if it isn't 2, which indicates a response. See the
+            // with the kind of message. Trap if it isn't 2, which indicates a response. See the
             // `program-mailbox` crate.
             .i32_const(response_ptr)
             .i32_load8_u(wasm_encoder::MemArg {
@@ -214,9 +214,11 @@ pub fn build_init2(
             })
             .i32_const(2)
             .i32_ne()
-            .br_if(0)
+            .if_(wasm_encoder::BlockType::Empty)
+            .unreachable()
+            .end()
             // The response starts at offset 38 with the header of the array, followed with the tag.
-            // Stop if the tag isn't 0, which indicates that the program has been started. Some of
+            // Trap if the tag isn't 0, which indicates that the program has been started. Some of
             // the other responses have the same length.
             .i32_const(response_ptr)
             .i32_load8_u(wasm_encoder::MemArg {
@@ -225,7 +227,9 @@ pub fn build_init2(
                 target: wasm_encoder::MemArgTarget::Memory(0),
                 ordering: None,
             })
-            .br_if(0);
+            .if_(wasm_encoder::BlockType::Empty)
+            .unreachable()
+            .end();
 
         // The public key of the program that has been started is the last field of the response,
         // which is itself the last field of the message. It is thus always the last 32 bytes.
@@ -245,7 +249,6 @@ pub fn build_init2(
         }
     }
     instructions
-        .end()
         // Wait forever. No message is ever received, as this program doesn't handle any interface
         // and no longer has any request in progress.
         .loop_(wasm_encoder::BlockType::Empty)
