@@ -137,7 +137,6 @@ pub fn build(
         ("p2p-server-config", &[][..], &[][..]),
         ("test", &[test::HASH][..], &[][..]),
         ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
-        ("vulkan-test", &[test::HASH, vulkan::HASH][..], &[][..]),
     ] {
         let Some((hash, _)) = wasm_programs
             .iter()
