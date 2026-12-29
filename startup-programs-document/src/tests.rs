@@ -11,10 +11,12 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 fn fuzz() {
     // State of the xorshift random number generator.
     let mut rng = 0x2545_f491_4f6c_dd1du64;
-    // Number of documents without any error, with an unknown program, with a cycle, and with each
+    // Number of documents without any error, with an unknown program as the handler of an interface or
+    // as `programs-fetch-handler`, with a cycle, and with each
     // of the injected errors, to make sure that everything is covered.
     let mut num_valid = 0;
     let mut num_unknown = 0;
+    let mut num_unknown_fetcher = 0;
     let mut num_cycles = 0;
     let mut num_injected = [0; 13];
 
@@ -37,6 +39,16 @@ fn fuzz() {
             .collect::<Vec<_>>();
 
         let mut source = String::from("# ünïcode\n");
+        // Sometimes refers to a program that doesn't exist.
+        let fetch_handler = (picks[5] % 2 == 0).then(|| {
+            names
+                .get(picks[6] % 16 % (num_programs + 1))
+                .cloned()
+                .unwrap_or_else(|| String::from("missing fetcher"))
+        });
+        if let Some(name) = &fetch_handler {
+            source.push_str(&format!("programs-fetch-handler = \"{name}\"\n"));
+        }
         if num_programs == 0 {
             source.push_str("[programs]\n");
         }
@@ -241,6 +253,19 @@ fn fuzz() {
 
         let document = super::parse(&source).unwrap_or_else(|err| panic!("{err}\n{source}"));
         assert_eq!(document.programs.len(), names.len());
+        assert_eq!(
+            document
+                .programs_fetch_handler
+                .as_ref()
+                .map(|handler| &handler.name),
+            fetch_handler.as_ref()
+        );
+        if let Some(handler) = &document.programs_fetch_handler {
+            assert_eq!(
+                source[handler.name_span.clone()],
+                format!("\"{}\"", handler.name)
+            );
+        }
         for (name, (hash, interfaces)) in names.iter().zip(&expected) {
             let program = &document.programs[name];
             assert_eq!(source[program.name_span.clone()], format!("\"{name}\""));
@@ -288,6 +313,22 @@ fn fuzz() {
             Ok(ordered) => {
                 assert_eq!(startable.len(), names.len(), "{source}");
                 assert_eq!(ordered.len(), names.len());
+                if let Some(fetch_handler) = &fetch_handler {
+                    // Only preceded with the programs that it directly or indirectly uses.
+                    let mut necessary = Vec::from([fetch_handler.as_str()]);
+                    for (name, _) in ordered
+                        .iter()
+                        .rev()
+                        .skip_while(|(name, _)| name != fetch_handler)
+                    {
+                        assert!(necessary.contains(name), "{source}");
+                        for binding in document.programs[*name].interfaces.values() {
+                            if let Handler::Program { name, .. } = &binding.handler {
+                                necessary.push(name);
+                            }
+                        }
+                    }
+                }
                 for (position, (name, program)) in ordered.iter().enumerate() {
                     assert_eq!(document.programs[*name], **program);
                     assert!(!ordered[..position].iter().any(|(other, _)| other == name));
@@ -300,6 +341,14 @@ fn fuzz() {
                 num_valid += 1;
             }
             Err(error) => {
+                if let ErrorKind::UnknownProgram(name) = &error.kind
+                    && name == "missing fetcher"
+                {
+                    assert_eq!(fetch_handler.as_ref(), Some(name));
+                    assert_eq!(&source[error.span], "\"missing fetcher\"");
+                    num_unknown_fetcher += 1;
+                    continue;
+                }
                 assert_ne!(startable.len(), names.len(), "{source}");
                 match error.kind {
                     ErrorKind::UnknownProgram(name) => {
@@ -325,6 +374,7 @@ fn fuzz() {
 
     assert!(num_valid > 500, "{num_valid}");
     assert!(num_unknown > 500, "{num_unknown}");
+    assert!(num_unknown_fetcher > 500, "{num_unknown_fetcher}");
     assert!(num_cycles > 500, "{num_cycles}");
     assert!(num_injected.iter().all(|n| *n > 100), "{num_injected:?}");
 }

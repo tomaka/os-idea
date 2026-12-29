@@ -17,6 +17,10 @@ fn fuzz() {
     struct State {
         /// `true` if the public key of the system has been requested.
         public_key_requested: bool,
+        /// `true` if the request that sets the programs fetch handler must fail.
+        fail_fetch_handler: bool,
+        /// Program set as the programs fetch handler, and number of programs started before that.
+        fetch_handler: Option<([u8; 32], usize)>,
         /// Programs that have been asked to be started, in order.
         started: Vec<executor::StartRequest>,
         /// Index in `started` of the request that must fail, if any.
@@ -34,8 +38,9 @@ fn fuzz() {
     // State of the xorshift random number generator.
     let mut rng = 0x2545_f491_4f6c_dd1du64;
     // Number of documents that have been rejected, whose program has trapped, and whose
-    // program has started all the other ones.
-    let mut num_outcomes = [0; 3];
+    // program has started all the other ones, whose programs fetch handler has been refused, and has
+    // been accepted.
+    let mut num_outcomes = [0; 5];
 
     for _ in 0..500 {
         rng ^= rng << 13;
@@ -49,7 +54,16 @@ fn fuzz() {
             .collect::<BTreeSet<_>>();
         // Reach multiple pages of memory from time to time.
         let num_programs = if picks[0] == 0 { 250 } else { picks[0] % 10 };
-        let mut document = String::from("[programs]\n");
+        let mut document = String::new();
+        let fetch_handler =
+            (picks[4] % 2 == 0 && num_programs != 0).then(|| picks[5] % num_programs);
+        if let Some(index) = fetch_handler {
+            document.push_str(&format!(
+                "programs-fetch-handler = \"p{:03}\"\n",
+                999 - index
+            ));
+        }
+        document.push_str("[programs]\n");
         // For each program, the interfaces that it uses, and either the index of the program
         // that handles it or `None` for the system.
         let mut expected = Vec::<BTreeMap<[u8; 32], Option<usize>>>::new();
@@ -119,6 +133,7 @@ fn fuzz() {
             &engine,
             State {
                 failure,
+                fail_fetch_handler: picks[6] % 8 == 0,
                 failure_response: match picks[3] % 5 {
                     0 => Some(executor::StartResponse::InvalidProgram(
                         executor::InvalidProgram { tag: () },
@@ -172,6 +187,30 @@ fn fuzz() {
                             public_key: [0xee; 32],
                         }
                         .encode_into(|bytes| response.extend_from_slice(bytes));
+                        let mut message = Vec::new();
+                        Delivery {
+                            sender_public_key: &[0xee; 32],
+                            kind: DeliveryKind::Response { id },
+                            message: &response,
+                        }
+                        .encode_into(|bytes| message.extend_from_slice(bytes));
+                        state.messages.push_back(message);
+                        return;
+                    }
+
+                    if let Ok(init_startup::SetProgramsFetchHandlerRequest { tag: (), program }) =
+                        init_startup::SetProgramsFetchHandlerRequest::decode(&request)
+                    {
+                        assert!(state.fetch_handler.is_none());
+                        state.fetch_handler = Some((program, state.started.len()));
+                        let mut response = Vec::new();
+                        if state.fail_fetch_handler {
+                            init_startup::InvalidProgramsFetchHandler { tag: () }
+                                .encode_into(|bytes| response.extend_from_slice(bytes));
+                        } else {
+                            init_startup::ProgramsFetchHandlerSet { tag: () }
+                                .encode_into(|bytes| response.extend_from_slice(bytes));
+                        }
                         let mut message = Vec::new();
                         Delivery {
                             sender_public_key: &[0xee; 32],
@@ -271,6 +310,28 @@ fn fuzz() {
         };
 
         let started = &store.data().started;
+        if let Some((public_key, num_started)) = store.data().fetch_handler {
+            // Set right after having been started.
+            let Some(index) = fetch_handler else { panic!() };
+            assert_eq!(
+                started[num_started - 1].hash,
+                *blake3::hash(&index.to_le_bytes()).as_bytes()
+            );
+            assert_eq!(
+                public_key,
+                *blake3::hash(format!("key {}", num_started - 1).as_bytes()).as_bytes()
+            );
+            if store.data().fail_fetch_handler {
+                assert_eq!(
+                    err.as_trap_code(),
+                    Some(wasmi::TrapCode::UnreachableCodeReached)
+                );
+                assert_eq!(started.len(), num_started);
+                num_outcomes[3] += 1;
+                continue;
+            }
+            num_outcomes[4] += 1;
+        }
         if let Some(failure) = failure {
             assert_eq!(
                 err.as_trap_code(),
@@ -285,6 +346,10 @@ fn fuzz() {
 
         assert!(store.data().waiting_forever, "{err}");
         assert_eq!(started.len(), num_programs);
+        assert_eq!(
+            store.data().fetch_handler.is_some(),
+            fetch_handler.is_some()
+        );
         for (index, interfaces) in expected.iter().enumerate() {
             let Some(executor::StartRequest {
                 interfaces: executor::Interfaces(handlers),

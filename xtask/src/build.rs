@@ -125,7 +125,8 @@ pub fn build(
     // are only known after they have been built.
     // `doom`, `http3-test`, and `p2p-bin` also use the interfaces that WASI functions are converted
     // to.
-    let mut startup_programs = String::new();
+    // `p2p-bin` obtains the programs that aren't on the boot disk from the peer-to-peer network.
+    let mut startup_programs = String::from("programs-fetch-handler = \"p2p-bin\"\n\n");
     // For each program, its name, the interfaces that are handled by the system, and the interfaces
     // that are handled by another program alongside with the name of that program.
     for (name, system_interfaces, program_interfaces) in [

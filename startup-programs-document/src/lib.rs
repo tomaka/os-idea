@@ -35,6 +35,15 @@
 //! - `{ type = "program", name = "..." }`: The program of the same document with the given name.
 //! - `{ type = "system" }`: The program built in the system that implements the interface.
 //!
+//! In addition to `programs`, the document can contain, before any table, a field named
+//! `programs-fetch-handler`. Its value is the name of a program of the document, which must handle
+//! the `content-address-fetch` interface. This program is then used in order to obtain the other
+//! programs that aren't on the boot disk:
+//!
+//! ```toml
+//! programs-fetch-handler = "network"
+//! ```
+//!
 //! All the hashes are 64 lowercase hexadecimal digits. Unknown fields are forbidden.
 //!
 //! # Validity
@@ -64,6 +73,17 @@ use core::{fmt, ops::Range};
 pub struct Document {
     /// Programs to start, indexed by name.
     pub programs: BTreeMap<String, Program>,
+    /// Program used in order to obtain the programs that aren't on the boot disk, if any.
+    pub programs_fetch_handler: Option<ProgramsFetchHandler>,
+}
+
+/// See [`Document::programs_fetch_handler`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramsFetchHandler {
+    /// Name of the program. Might not exist, see [`Document::validate`].
+    pub name: String,
+    /// Location of the value of [`ProgramsFetchHandler::name`].
+    pub name_span: Range<usize>,
 }
 
 /// See [`Document::programs`].
@@ -112,15 +132,25 @@ pub fn parse(source: &str) -> Result<Document, Error> {
     })?;
 
     let mut programs = None;
+    let mut programs_fetch_handler = None;
     for (field, item) in toml.iter() {
         let field_span = key_span(toml.as_table(), field);
-        if field != "programs" {
-            return Err(Error {
-                span: field_span,
-                kind: ErrorKind::UnknownField(field.to_owned()),
-            });
+        match field {
+            "programs" => programs = Some(expect_table(item, field_span)?),
+            "programs-fetch-handler" => {
+                let (name, name_span) = expect_string(item, field_span)?;
+                programs_fetch_handler = Some(ProgramsFetchHandler {
+                    name: name.to_owned(),
+                    name_span,
+                });
+            }
+            _ => {
+                return Err(Error {
+                    span: field_span,
+                    kind: ErrorKind::UnknownField(field.to_owned()),
+                });
+            }
         }
-        programs = Some(expect_table(item, field_span)?);
     }
     let Some(programs_toml) = programs else {
         return Err(Error {
@@ -251,12 +281,15 @@ pub fn parse(source: &str) -> Result<Document, Error> {
         );
     }
 
-    Ok(Document { programs })
+    Ok(Document {
+        programs,
+        programs_fetch_handler,
+    })
 }
 
 impl Document {
-    /// Checks that all the programs referred to by a [`Handler::Program`] exist, and that no
-    /// program directly or indirectly handles an interface that it uses itself.
+    /// Checks that all the programs referred to by a [`Handler::Program`] or by
+    /// [`Document::programs_fetch_handler`] exist, and that no program directly or indirectly handles an interface that it uses itself.
     ///
     /// Doesn't check whether the system implements the interfaces bound to [`Handler::System`],
     /// as this isn't known by this crate.
@@ -268,14 +301,27 @@ impl Document {
     /// Returns the name and description of all the programs, ordered in such a way that each
     /// program is found after all the programs that handle the interfaces that it uses.
     ///
+    /// The program of [`Document::programs_fetch_handler`] is as close to the start as possible, so
+    /// that it can be used to obtain the other programs.
+    ///
     /// Returns an error in the same situations as [`Document::validate`].
     pub fn programs_by_start_order(&self) -> Result<Vec<(&str, &Program)>, Error> {
         let mut ordered = Vec::with_capacity(self.programs.len());
         // Names of the programs in `ordered`.
         let mut visited = BTreeSet::new();
 
+        let fetch_handler = match &self.programs_fetch_handler {
+            Some(ProgramsFetchHandler { name, name_span }) => {
+                Some(self.programs.get_key_value(name).ok_or_else(|| Error {
+                    span: name_span.clone(),
+                    kind: ErrorKind::UnknownProgram(name.clone()),
+                })?)
+            }
+            None => None,
+        };
+
         // Depth-first search, where a program is added to `ordered` after all its handlers.
-        for (name, program) in &self.programs {
+        for (name, program) in fetch_handler.into_iter().chain(&self.programs) {
             if visited.contains(name.as_str()) {
                 continue;
             }
@@ -357,7 +403,7 @@ pub enum ErrorKind {
     InvalidHash,
     /// The `type` of a handler is neither `program` nor `system`.
     UnknownHandlerType(String),
-    /// The handler of an interface is a program that isn't in the document.
+    /// The handler of an interface, or the program that fetches the other ones, isn't in the document.
     UnknownProgram(String),
     /// Each program of the list uses an interface handled by the next one, and the last program
     /// uses an interface handled by the first one. Never empty.
