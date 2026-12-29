@@ -41,15 +41,6 @@ static GAME_DATA_POSITION: AtomicUsize = AtomicUsize::new(0);
 /// Text printed by the game since the latest end of line.
 static CURRENT_LINE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-#[link(wasm_import_module = "interface")]
-unsafe extern "C" {
-    /// Waits for a message, writes it to the `len` bytes starting at `ptr`, and returns its
-    /// length. If the message is larger than `len`, nothing is written, and the same message is
-    /// returned by the next call. See the documentation of the `program-mailbox` crate for the
-    /// format of messages.
-    fn wait_for_message(ptr: *mut u8, len: usize) -> usize;
-}
-
 unsafe extern "C" {
     /// Number of command-line arguments, including the name of the program.
     static mut myargc: c_int;
@@ -70,27 +61,14 @@ fn main() {
     }
 }
 
-/// Waits for the response to the only request that hasn't been answered yet.
+/// Waits for the response to the only request that hasn't been answered yet, which must have the
+/// identifier 0.
 fn next_response() -> Vec<u8> {
-    let mut buffer = vec![0u8; 2048];
-    loop {
-        // SAFETY: the pointer and length designate a valid buffer.
-        let len = unsafe { wait_for_message(buffer.as_mut_ptr(), buffer.len()) };
-        if len > buffer.len() {
-            buffer.resize(len, 0);
-            continue;
-        }
-        let Ok(program_mailbox::Delivery {
-            kind: program_mailbox::DeliveryKind::Response { .. },
-            message,
-            ..
-        }) = program_mailbox::decode(&buffer[..len])
-        else {
-            // This program doesn't handle any interface, and `init` never terminates.
-            unreachable!()
-        };
-        return message.to_vec();
-    }
+    let Ok(response) = kernel_bindings::next_response(0) else {
+        // `init` never terminates.
+        unreachable!()
+    };
+    response
 }
 
 /// Prints the message, and stops the program.

@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 interface-bindings = { path = "../../interface-bindings" }
-program-mailbox = { path = "../../program-mailbox" }
+kernel-bindings = { path = "../../kernel-bindings" }
 
 [build-dependencies]
 naga = { version = "31.0.1", default-features = false, features = ["spv-out", "wgsl-in"] }

@@ -6,5 +6,5 @@ publish = false
 
 [dependencies]
 interface-bindings = { path = "../../interface-bindings" }
+kernel-bindings = { path = "../../kernel-bindings" }
 p2p-lib = { path = "../p2p-lib" }
-program-mailbox = { path = "../../program-mailbox" }

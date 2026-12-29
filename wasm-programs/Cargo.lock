@@ -353,8 +353,8 @@ name = "doom"
 version = "0.1.0"
 dependencies = [
  "interface-bindings",
+ "kernel-bindings",
  "naga",
- "program-mailbox",
 ]
 
 [[package]]
@@ -577,7 +577,7 @@ dependencies = [
  "bytes",
  "hmac",
  "interface-bindings",
- "program-mailbox",
+ "kernel-bindings",
  "quinn-proto",
  "rustls",
  "rustls-rustcrypto",
@@ -642,6 +642,13 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kernel-bindings"
+version = "0.1.0"
+dependencies = [
+ "program-mailbox",
 ]
 
 [[package]]
@@ -755,8 +762,8 @@ name = "p2p-bin"
 version = "0.1.0"
 dependencies = [
  "interface-bindings",
+ "kernel-bindings",
  "p2p-lib",
- "program-mailbox",
 ]
 
 [[package]]

@@ -9,65 +9,25 @@
 //!
 //! The program waits for requests, for UDP datagrams, and for timers at the same time. It thus
 //! sends its own requests with the `emit_*_with_id` functions and receives their responses with
-//! `interface.wait_for_message`, rather than waiting for the response to each request in turn.
-//! The WASI functions that the standard library calls, for example in order to read the clock,
-//! receive messages as well, and pass the ones that aren't for them to
-//! [`redshirt_wasi_foreign_message`].
+//! [`kernel_bindings::next_message`], rather than waiting for the response to each request in turn.
 
 extern crate alloc;
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    vec,
+    collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
 use core::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
-use std::{sync::Mutex, time::Instant};
+use std::time::Instant;
 
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/p2p-server.cddl");
 interface_bindings::interface_bindings!("../../interfaces/random.cddl");
 interface_bindings::interface_bindings!("../../interfaces/realtime-clock.cddl");
 interface_bindings::interface_bindings!("../../interfaces/timer.cddl");
 interface_bindings::interface_bindings!("../../interfaces/udp.cddl");
-
-/// Messages that the WASI functions have received while waiting for the response to one of
-/// their own requests, from the oldest to the newest. See [`redshirt_wasi_foreign_message`].
-static FOREIGN_MESSAGES: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
-
-#[link(wasm_import_module = "interface")]
-unsafe extern "C" {
-    /// Waits for a message, writes it to the `len` bytes starting at `ptr`, and returns its
-    /// length. If the message is larger than `len`, nothing is written, and the same message is
-    /// returned by the next call. See the documentation of the `program-mailbox` crate for the
-    /// format of messages.
-    fn wait_for_message(ptr: *mut u8, len: usize) -> usize;
-
-    /// Answers the request that has been sent by the program whose public key is the 32 bytes
-    /// starting at `requester` and that has the identifier `id`. The response is the `len` bytes
-    /// starting at `ptr`.
-    fn respond(requester: *const u8, id: u32, ptr: *const u8, len: usize);
-}
-
-/// Called by the WASI functions, as implemented by `wasi-to-redshirt`, for each message that
-/// they receive and that isn't the response they are waiting for. The message is the `len`
-/// bytes starting at `ptr`, and is later processed by [`main`].
-///
-/// # Safety
-///
-/// `ptr` must point to `len` bytes that are valid for reads.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn redshirt_wasi_foreign_message(ptr: *const u8, len: usize) {
-    // SAFETY: guaranteed by the caller.
-    let message = unsafe { core::slice::from_raw_parts(ptr, len) };
-    let Ok(mut foreign_messages) = FOREIGN_MESSAGES.lock() else {
-        // The program has a single thread, which never panics while holding the lock.
-        unreachable!()
-    };
-    foreign_messages.push_back(message.to_vec());
-}
 
 /// Request sent by this program and that hasn't been answered yet.
 enum PendingRequest {
@@ -126,46 +86,19 @@ fn main() {
     // Each iteration waits for a message, processes it, then lets the node that it concerns, if
     // any, react to it.
     loop {
-        // The lock is released at the end of this statement.
-        let Ok(foreign_message) = FOREIGN_MESSAGES
-            .lock()
-            .map(|mut foreign_messages| foreign_messages.pop_front())
-        else {
-            // The program has a single thread, which never panics while holding the lock.
-            unreachable!()
-        };
-        let message = match foreign_message {
-            Some(message) => message,
-            None => {
-                let mut buffer = vec![0u8; 2048];
-                loop {
-                    // SAFETY: the pointer and length designate a valid buffer.
-                    let len = unsafe { wait_for_message(buffer.as_mut_ptr(), buffer.len()) };
-                    if len <= buffer.len() {
-                        buffer.truncate(len);
-                        break;
-                    }
-                    buffer.resize(len, 0);
-                }
-                buffer
-            }
-        };
-        let Ok(delivery) = program_mailbox::decode(&message) else {
-            // The executor always sends valid messages.
-            unreachable!()
-        };
+        let message = kernel_bindings::next_message();
 
-        let request = match delivery.kind {
-            program_mailbox::DeliveryKind::Request { interface, id }
+        let request = match message.kind {
+            kernel_bindings::DeliveryKind::Request { interface, id }
                 if interface == p2p_server::HASH =>
             {
                 // Invalid requests are ignored and never answered.
-                let Ok(request) = p2p_server::StartNodeRequest::decode(delivery.message) else {
+                let Ok(request) = p2p_server::StartNodeRequest::decode(&message.content) else {
                     continue;
                 };
                 if !private_keys.insert(request.private_key) {
                     respond_start_node(
-                        delivery.sender_public_key,
+                        &message.sender_public_key,
                         id,
                         p2p_server::StartNodeResponse::PrivateKeyAlreadyUsed(
                             p2p_server::PrivateKeyAlreadyUsed { tag: () },
@@ -176,7 +109,7 @@ fn main() {
                 let request_id = insert_request(
                     &mut pending_requests,
                     PendingRequest::Bind(StartingNode {
-                        requester: *delivery.sender_public_key,
+                        requester: message.sender_public_key,
                         requester_id: id,
                         private_key: request.private_key,
                         local_port: request.udp_listening_port,
@@ -212,7 +145,7 @@ fn main() {
                 );
                 continue;
             }
-            program_mailbox::DeliveryKind::Response { id } => {
+            kernel_bindings::DeliveryKind::Response { id } => {
                 let Some(request) = pending_requests.remove(&id) else {
                     // Only the requests sent by this program are answered, and only once.
                     unreachable!()
@@ -240,14 +173,14 @@ fn main() {
                 }
                 request
             }
-            program_mailbox::DeliveryKind::HandlerTerminated { .. } => {
+            kernel_bindings::DeliveryKind::HandlerTerminated { .. } => {
                 panic!("the handler of an interface has terminated")
             }
-            program_mailbox::DeliveryKind::UserTerminated => {
+            kernel_bindings::DeliveryKind::UserTerminated => {
                 // Shut down all the nodes that this program has started. The other nodes of the
                 // network notice it because these nodes stop answering.
                 nodes.retain(|local_port, node| {
-                    if node.requester != *delivery.sender_public_key {
+                    if node.requester != message.sender_public_key {
                         return true;
                     }
                     private_keys.remove(&node.private_key);
@@ -261,7 +194,7 @@ fn main() {
                     if let PendingRequest::Bind(node)
                     | PendingRequest::RandomnessSeed(node)
                     | PendingRequest::RealtimeNow { node, .. } = request
-                        && node.requester == *delivery.sender_public_key
+                        && node.requester == message.sender_public_key
                     {
                         node.cancelled = true;
                     }
@@ -276,7 +209,7 @@ fn main() {
         let local_port = match request {
             PendingRequest::Bind(node) => {
                 let Ok(udp::BindResponse { tag: (), success }) =
-                    udp::BindResponse::decode(delivery.message)
+                    udp::BindResponse::decode(&message.content)
                 else {
                     unreachable!()
                 };
@@ -304,7 +237,7 @@ fn main() {
             }
             PendingRequest::RandomnessSeed(node) => {
                 let Ok(random::GenerateResponse { tag: (), data }) =
-                    random::GenerateResponse::decode(delivery.message)
+                    random::GenerateResponse::decode(&message.content)
                 else {
                     unreachable!()
                 };
@@ -330,7 +263,7 @@ fn main() {
                 let Ok(realtime_clock::RealtimeNowResponse {
                     tag: (),
                     nanoseconds,
-                }) = realtime_clock::RealtimeNowResponse::decode(delivery.message)
+                }) = realtime_clock::RealtimeNowResponse::decode(&message.content)
                 else {
                     unreachable!()
                 };
@@ -388,7 +321,7 @@ fn main() {
             PendingRequest::NextIncoming { local_port } => {
                 // The ports are at most 65535, as otherwise the decoding fails.
                 let (remote_address, payload) =
-                    match udp::NextIncomingOnPortResponse::decode(delivery.message) {
+                    match udp::NextIncomingOnPortResponse::decode(&message.content) {
                         Ok(udp::NextIncomingOnPortResponse::UdpIpv4Message(datagram)) => (
                             SocketAddr::new(
                                 IpAddr::V4(Ipv4Addr::from(datagram.remote_address)),
@@ -519,6 +452,5 @@ fn insert_request(
 fn respond_start_node(requester: &[u8; 32], id: u32, response: p2p_server::StartNodeResponse) {
     let mut encoded = Vec::new();
     response.encode_into(|bytes| encoded.extend_from_slice(bytes));
-    // SAFETY: the pointers designate respectively 32 bytes and `encoded.len()` bytes.
-    unsafe { respond(requester.as_ptr(), id, encoded.as_ptr(), encoded.len()) }
+    kernel_bindings::respond(requester, id, &encoded);
 }

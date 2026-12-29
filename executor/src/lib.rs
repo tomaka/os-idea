@@ -155,9 +155,13 @@ enum ReadyStatus {
     /// return.
     MessageDelivered,
     /// The instance is suspended in a call to an imported function of type
-    /// [`ModuleImport::WaitForMessage`], and a message is ready to be delivered to it, either
-    /// in [`Instance::oversized_delivery`] or in the queue of its [`Mailbox`].
+    /// [`ModuleImport::WaitForMessage`], [`ModuleImport::WaitForResponse`], or
+    /// [`ModuleImport::WaitForInterfaceMessage`]. Unless the instance is parked, a message that
+    /// matches the filter is ready to be delivered to it, either in [`Instance::undelivered`] or
+    /// in the queue of its [`Mailbox`].
     WaitingForMessage {
+        /// Messages that the instance is waiting for.
+        filter: MessageFilter,
         /// Offset in the linear memory of the instance of the buffer where to write the
         /// message.
         buffer_ptr: u32,
@@ -166,6 +170,19 @@ enum ReadyStatus {
         /// memory, as the linear memory can only grow.
         buffer_len: u32,
     },
+}
+
+/// Messages that an instance is waiting for.
+#[derive(Debug, Clone, Copy)]
+enum MessageFilter {
+    /// Any message.
+    Any,
+    /// Response to the request sent with the given identifier, or
+    /// [`DeliveryKind::HandlerTerminated`] if this request has failed.
+    Response { id: u32 },
+    /// Notifications and requests sent on the given interface, and creation and termination of the
+    /// users of this interface.
+    Interface { interface: [u8; 32] },
 }
 
 /// Messages waiting to be delivered to an instance or an external program, alongside with the
@@ -177,8 +194,8 @@ struct Mailbox<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocat
     queue: crossbeam_queue::SegQueue<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
     /// State of the instance or external program owning the mailbox.
     ///
-    /// In order to avoid missing a wake-up, the instance checks whether [`Mailbox::queue`] is
-    /// empty while holding the lock before parking itself, and senders hold the lock while
+    /// In order to avoid missing a wake-up, the instance checks whether [`Mailbox::queue`]
+    /// contains a message that it is waiting for while holding the lock before parking itself, and senders hold the lock while
     /// pushing to [`Mailbox::queue`], unless they know that the instance isn't parked.
     /// Nothing is ever pushed to [`Mailbox::queue`] after the switch to
     /// [`MailboxOwner::Destroyed`].
@@ -190,8 +207,9 @@ enum MailboxOwner<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allo
     /// The instance owning the mailbox is either in [`Executor::ready`] or being executed.
     Running,
     /// The instance owning the mailbox is suspended in a call to an imported function of type
-    /// [`ModuleImport::WaitForMessage`] and [`Mailbox::queue`] was empty at the time of the
-    /// call. Its status is always [`ReadyStatus::WaitingForMessage`].
+    /// [`ModuleImport::WaitForMessage`], [`ModuleImport::WaitForResponse`], or
+    /// [`ModuleImport::WaitForInterfaceMessage`], and hasn't received any message that matches the
+    /// filter. Its status is always [`ReadyStatus::WaitingForMessage`].
     Parked(ReadyInstance<TCodeAlloc, TStackAlloc, TMemAlloc>),
     /// The mailbox is owned by an external program.
     External {
@@ -296,9 +314,10 @@ struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Alloca
     >,
     /// Messages waiting to be delivered to this instance.
     mailbox: Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-    /// Message that didn't fit in the buffer passed to `wait_for_message`. Delivered before
-    /// the ones in [`Instance::mailbox`], in order to preserve the ordering.
-    oversized_delivery: Option<Box<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+    /// Messages that have been extracted from [`Instance::mailbox`] but not delivered yet, in
+    /// order, either because the instance was waiting for other messages, or because they didn't
+    /// fit in the buffer. They are older than the ones in [`Instance::mailbox`].
+    undelivered: VecDeque<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
     /// Requests delivered to this instance and not answered yet, indexed by public key of the
     /// sender and request identifier. The value contains the mailbox of the sender of each of
     /// these requests, in order of delivery, as a sender can use the same identifier multiple
@@ -341,26 +360,25 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             ReadyStatus::NotStarted => instance.vm.call("main", &[]),
             ReadyStatus::MessageDelivered => instance.vm.resume(None),
             ReadyStatus::WaitingForMessage {
+                filter,
                 buffer_ptr,
                 buffer_len,
             } => {
-                // An instance is only pushed with this status if a message is available, and
-                // nothing else than the instance itself pops from its mailbox.
-                let delivery = instance
-                    .oversized_delivery
-                    .take()
-                    .map(|delivery| *delivery)
-                    .or_else(|| instance.mailbox.queue.pop())
-                    .unwrap_or_else(|| unreachable!());
+                // An instance is only pushed with this status if a message that matches the
+                // filter is available, and nothing else than the instance itself pops from its
+                // mailbox.
+                let Some(delivery_index) = instance.find_message(&filter) else {
+                    unreachable!()
+                };
 
-                let encoded = delivery.as_delivery();
+                let encoded = instance.undelivered[delivery_index].as_delivery();
                 let total_len = encoded.encoded_len();
                 // If the encoded message doesn't fit in a `u32`, it doesn't fit in the buffer
                 // either, and returning `u32::MAX` conveys that.
                 let total_len_u32 = u32::try_from(total_len).unwrap_or(u32::MAX);
                 if total_len_u32 <= buffer_len {
-                    // The buffer is within the bounds of the memory, as checked when
-                    // `wait_for_message` was called, and the memory can only grow.
+                    // The buffer is within the bounds of the memory, as checked when the instance
+                    // started waiting, and the memory can only grow.
                     let Some(destination) = usize::try_from(buffer_ptr).ok().and_then(|ptr| {
                         instance
                             .vm
@@ -375,9 +393,10 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         destination[written..][..bytes.len()].copy_from_slice(bytes);
                         written += bytes.len();
                     });
+                    let Some(delivery) = instance.undelivered.remove(delivery_index) else {
+                        unreachable!()
+                    };
                     self.finish_delivery(&mut instance.pending_responses, delivery);
-                } else {
-                    instance.oversized_delivery = Some(Box::new(delivery));
                 }
 
                 instance
@@ -544,14 +563,47 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                                 status: ReadyStatus::MessageDelivered,
                             });
                         }
-                        ModuleImport::WaitForMessage => {
+                        ModuleImport::WaitForMessage
+                        | ModuleImport::WaitForResponse
+                        | ModuleImport::WaitForInterfaceMessage => {
+                            let filter = match (import, extra_args) {
+                                (ModuleImport::WaitForMessage, []) => MessageFilter::Any,
+                                (ModuleImport::WaitForResponse, [low_level_vm::Value::I32(id)]) => {
+                                    MessageFilter::Response {
+                                        id: id.cast_unsigned(),
+                                    }
+                                }
+                                (
+                                    ModuleImport::WaitForInterfaceMessage,
+                                    [low_level_vm::Value::I32(interface_ptr)],
+                                ) => {
+                                    let Some(interface) =
+                                        usize::try_from(interface_ptr.cast_unsigned())
+                                            .ok()
+                                            .and_then(|ptr| {
+                                                instance.vm.memory().get(ptr..)?.get(..32)
+                                            })
+                                    else {
+                                        // TODO: report the error somehow
+                                        self.destroy(instance);
+                                        return RunOutcome::Ran;
+                                    };
+                                    MessageFilter::Interface {
+                                        interface: <[u8; 32]>::try_from(interface)
+                                            .unwrap_or_else(|_| unreachable!()),
+                                    }
+                                }
+                                _ => unreachable!(),
+                            };
+
                             let mailbox = Arc::clone(&instance.mailbox);
                             let mut owner = mailbox.owner.lock();
                             let status = ReadyStatus::WaitingForMessage {
+                                filter,
                                 buffer_ptr,
                                 buffer_len,
                             };
-                            if instance.oversized_delivery.is_none() && mailbox.queue.is_empty() {
+                            if instance.find_message(&filter).is_none() {
                                 *owner = MailboxOwner::Parked(ReadyInstance { instance, status });
                             } else {
                                 self.ready.push(ReadyInstance { instance, status });
@@ -611,7 +663,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     }
 
     /// Pushes a message to the queue of the given mailbox, and marks the instance owning this
-    /// mailbox as ready if it is waiting for a message.
+    /// mailbox as ready if it is waiting for this message.
     ///
     /// If the mailbox is owned by an external program, [`RunOutcome::ExternalMessageReady`] is
     /// generated if necessary.
@@ -631,9 +683,18 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             return;
         }
 
+        let is_waited_for = match &*owner {
+            MailboxOwner::Parked(ReadyInstance {
+                status: ReadyStatus::WaitingForMessage { filter, .. },
+                ..
+            }) => delivery.matches(filter),
+            _ => false,
+        };
+
         mailbox.queue.push(delivery);
         match &mut *owner {
             MailboxOwner::Running => {}
+            MailboxOwner::Parked(_) if !is_waited_for => {}
             MailboxOwner::Parked(_) => {
                 let MailboxOwner::Parked(parked) =
                     core::mem::replace(&mut *owner, MailboxOwner::Running)
@@ -745,7 +806,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             used_interfaces,
             interface_handlers,
             mailbox,
-            oversized_delivery,
+            undelivered,
             pending_responses,
             ..
         } = instance;
@@ -757,7 +818,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             &used_interfaces,
             &interface_handlers,
             &mailbox,
-            oversized_delivery.map(|delivery| *delivery),
+            undelivered,
             pending_responses,
         );
     }
@@ -774,7 +835,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             fnv::FnvBuildHasher,
         >,
         mailbox: &Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>,
-        oversized_delivery: Option<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+        undelivered: VecDeque<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
         pending_responses: hashbrown::HashMap<
             ([u8; 32], u32),
             VecDeque<Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
@@ -783,7 +844,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     ) {
         // Nothing can be pushed to the queue anymore after this. See `Mailbox::owner`.
         *mailbox.owner.lock() = MailboxOwner::Destroyed;
-        for delivery in oversized_delivery
+        for delivery in undelivered
             .into_iter()
             .chain(core::iter::from_fn(|| mailbox.queue.pop()))
         {
@@ -951,7 +1012,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             &used_interfaces,
             &interface_handlers,
             &mailbox,
-            None,
+            VecDeque::new(),
             pending_responses,
         );
     }
@@ -1088,8 +1149,61 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
 }
 
 impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
+    Instance<TCodeAlloc, TStackAlloc, TMemAlloc>
+{
+    /// Returns the index within [`Instance::undelivered`] of the oldest message that matches the
+    /// filter, or `None` if there isn't any.
+    ///
+    /// Moves messages from [`Instance::mailbox`] to [`Instance::undelivered`] until one of them
+    /// matches the filter.
+    fn find_message(&mut self, filter: &MessageFilter) -> Option<usize> {
+        if let Some(index) = self
+            .undelivered
+            .iter()
+            .position(|delivery| delivery.matches(filter))
+        {
+            return Some(index);
+        }
+
+        while let Some(delivery) = self.mailbox.queue.pop() {
+            let matches = delivery.matches(filter);
+            self.undelivered.push_back(delivery);
+            if matches {
+                return Some(self.undelivered.len() - 1);
+            }
+        }
+
+        None
+    }
+}
+
+impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>
 {
+    /// Returns `true` if an instance that is waiting for the messages described by the filter must
+    /// receive this message.
+    fn matches(&self, filter: &MessageFilter) -> bool {
+        match (filter, self.kind) {
+            (MessageFilter::Any, _) => true,
+            (
+                MessageFilter::Response { id: expected },
+                DeliveryKind::Response { id } | DeliveryKind::HandlerTerminated { id },
+            ) => id == *expected,
+            (
+                MessageFilter::Interface {
+                    interface: expected,
+                },
+                DeliveryKind::Notification { interface } | DeliveryKind::Request { interface, .. },
+            ) => interface == *expected,
+            // The message is the interface.
+            (
+                MessageFilter::Interface { interface },
+                DeliveryKind::UserConnected | DeliveryKind::UserTerminated,
+            ) => self.as_delivery().message == interface,
+            _ => false,
+        }
+    }
+
     /// Returns the message in the form that its recipient must receive.
     fn as_delivery(&self) -> Delivery<'_> {
         let (sender_public_key, message) = match &self.source {
@@ -1277,9 +1391,11 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     /// Each imported function of the module must be in a Wasm module named `interface-<hex>`,
     /// where `<hex>` is the lowercase hexadecimal representation of the 32 bytes identifier of
     /// the interface, and must be named either `request` or `notification`, or must be in a Wasm
-    /// module named `interface` and be named `wait_for_message` or `respond`.
+    /// module named `interface` and be named `wait_for_message`, `wait_for_response`,
+    /// `wait_for_interface_message`, or `respond`.
     ///
     /// The `wait_for_message` function must have the signature `(i32, i32) -> i32`, the
+    /// `wait_for_response` and `wait_for_interface_message` functions `(i32, i32, i32) -> i32`, the
     /// `request` function `(i32, i32, i32) -> ()`, the `notification` function
     /// `(i32, i32) -> ()`, and the `respond` function `(i32, i32, i32, i32) -> ()`.
     ///
@@ -1289,8 +1405,8 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     ///
     /// The parameters of `respond` are a pointer to the 32 bytes public key of the sender of a
     /// request, the identifier of that request, and a pointer and a length of a buffer
-    /// containing the response. Only requests that have been received with `wait_for_message`
-    /// and that haven't been answered yet can be answered, otherwise the instance is destroyed.
+    /// containing the response. Only requests that have been received by the instance and that
+    /// haven't been answered yet can be answered, otherwise the instance is destroyed.
     /// The function returns without waiting for the response to be received.
     ///
     /// The parameters of `wait_for_message` are a pointer and a length of a buffer. When a
@@ -1305,6 +1421,21 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     /// returns the length in bytes of this CBOR sequence, interpreted as a `u32`. If this length
     /// is greater than the size of the buffer, nothing is written, and the same message will be
     /// returned at the next call.
+    ///
+    /// The `wait_for_response` and `wait_for_interface_message` functions are the same as
+    /// `wait_for_message`, except that they only return some of the messages. The other messages
+    /// are left untouched, and are returned by later calls to any of the three functions that
+    /// accept them. Each function returns the messages that it accepts in the order in which they
+    /// have been received.
+    ///
+    /// The first parameter of `wait_for_response` is the identifier of a request. The function only
+    /// returns messages of kinds `2` and `5` that have this identifier. If multiple requests with
+    /// the same identifier are in progress, even on different interfaces, the first response to any
+    /// of them is returned.
+    ///
+    /// The first parameter of `wait_for_interface_message` is a pointer to the 32 bytes identifier
+    /// of an interface. The function only returns messages of kinds `0`, `1`, `3`, and `4` that
+    /// concern this interface.
     ///
     /// Messages of kind `3` and `4` are generated by the executor. A message of kind `3` is
     /// delivered to the handler of an interface when an instance that sends requests or
@@ -1347,6 +1478,10 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
 
             let import = match (module_name, interface, name) {
                 ("interface", _, "wait_for_message") => ModuleImport::WaitForMessage,
+                ("interface", _, "wait_for_response") => ModuleImport::WaitForResponse,
+                ("interface", _, "wait_for_interface_message") => {
+                    ModuleImport::WaitForInterfaceMessage
+                }
                 ("interface", _, "respond") => ModuleImport::Respond,
                 (_, Some(interface), "request") => ModuleImport::Request { interface },
                 (_, Some(interface), "notification") => ModuleImport::Notification { interface },
@@ -1361,6 +1496,14 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
             let (expected_params, expected_results): (&[_], &[_]) = match import {
                 ModuleImport::WaitForMessage => (
                     &[low_level_vm::ValueType::I32, low_level_vm::ValueType::I32],
+                    &[low_level_vm::ValueType::I32],
+                ),
+                ModuleImport::WaitForResponse | ModuleImport::WaitForInterfaceMessage => (
+                    &[
+                        low_level_vm::ValueType::I32,
+                        low_level_vm::ValueType::I32,
+                        low_level_vm::ValueType::I32,
+                    ],
                     &[low_level_vm::ValueType::I32],
                 ),
                 ModuleImport::Request { .. } => (
@@ -1424,8 +1567,9 @@ pub enum ModuleBuilderError {
     Vm(low_level_vm::Error),
     /// An imported function isn't in a Wasm module named `interface-<hex>`, where `<hex>` is
     /// the lowercase hexadecimal representation of 32 bytes, or its name is neither `request`
-    /// nor `notification`. Imported functions named `wait_for_message` or `respond` in the Wasm
-    /// module named `interface` are an exception and are allowed.
+    /// nor `notification`. Imported functions named `wait_for_message`, `wait_for_response`,
+    /// `wait_for_interface_message`, or `respond` in the Wasm module named `interface` are an
+    /// exception and are allowed.
     InvalidImport {
         /// Wasm module name of the offending imported function.
         module: String,
@@ -1509,6 +1653,10 @@ pub enum ModuleImport {
     },
     /// Function named `wait_for_message` in the Wasm module `interface`.
     WaitForMessage,
+    /// Function named `wait_for_response` in the Wasm module `interface`.
+    WaitForResponse,
+    /// Function named `wait_for_interface_message` in the Wasm module `interface`.
+    WaitForInterfaceMessage,
     /// Function named `respond` in the Wasm module `interface`.
     Respond,
 }
@@ -1675,7 +1823,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 public_key: self.public_key,
                 interface_handlers,
                 mailbox,
-                oversized_delivery: None,
+                undelivered: VecDeque::new(),
                 pending_responses: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
             },
             status: ReadyStatus::NotStarted,
