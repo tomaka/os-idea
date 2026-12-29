@@ -14,8 +14,8 @@
 //! the same part of the network. Each part of a blob comes from the first node that obtains it.
 //! Similarly, blobs are provided through all the nodes.
 //!
-//! The blobs that are downloaded through the `p2p-server` interface are never entirely in memory. The
-//! nodes stop downloading when the program that has asked for the blob is too far behind.
+//! The blobs that are downloaded are never entirely in memory. The nodes stop downloading when the
+//! program that has asked for the blob is too far behind.
 //!
 //! The program waits for requests, for UDP datagrams, and for timers at the same time. It thus
 //! sends its own requests with the `emit_*_with_id` functions and receives their responses with
@@ -80,8 +80,16 @@ struct StartingNode {
 struct BlobDownload {
     /// Public key of the program that has asked for the blob.
     requester: [u8; 32],
+    /// Interface that the blob has been asked through, either `p2p-server` or
+    /// `content-address-fetch`. The download can only be used through this interface.
+    interface: [u8; 32],
     hash: [u8; 32],
-    requests: BlobRequests,
+    /// Identifier of the `blob-download-start` or `fetch-start` request, if it hasn't been answered
+    /// yet.
+    start_request: Option<u32>,
+    /// Identifiers of the `blob-download-next` or `fetch-next` requests that haven't been answered
+    /// yet, starting with the oldest.
+    next_requests: VecDeque<u32>,
     source: BlobSource,
     /// Total length of the blob in bytes, once it is known.
     blob_len: Option<u64>,
@@ -90,25 +98,6 @@ struct BlobDownload {
     /// Data that has been obtained from `source` but not sent to the requester yet. None of the
     /// elements is empty.
     buffer: VecDeque<Vec<u8>>,
-}
-
-/// See [`BlobDownload::requests`].
-enum BlobRequests {
-    /// The blob is being downloaded through the `p2p-server` interface.
-    Parts {
-        /// Identifier of the `blob-download-start` request, if it hasn't been answered yet.
-        start_request: Option<u32>,
-        /// Identifiers of the `blob-download-next` requests that haven't been answered yet, starting
-        /// with the oldest.
-        next_requests: VecDeque<u32>,
-    },
-    /// The blob is being downloaded through the `content-address-fetch` interface.
-    Whole {
-        /// Identifier of the `fetch` request.
-        request: u32,
-        /// Start of the blob. Contains what has been removed from [`BlobDownload::buffer`].
-        payload: Vec<u8>,
-    },
 }
 
 /// See [`BlobDownload::source`].
@@ -270,35 +259,17 @@ fn main() {
             kernel_bindings::DeliveryKind::Request { interface, id }
                 if interface == p2p_server::HASH || interface == content_address_fetch::HASH =>
             {
-                // Hash of the blob to download, if the request is about starting a download.
-                let new_download = if interface == content_address_fetch::HASH {
-                    let Ok(content_address_fetch::FetchRequest { tag: (), hash }) =
-                        content_address_fetch::FetchRequest::decode(&message.content)
-                    else {
-                        // Invalid requests are ignored and never answered.
-                        continue;
-                    };
-                    Some((
-                        hash,
-                        BlobRequests::Whole {
-                            request: id,
-                            payload: Vec::new(),
-                        },
-                    ))
+                // Hash of the blob whose download must be started, if any.
+                let start_hash = if interface == content_address_fetch::HASH {
+                    content_address_fetch::FetchStartRequest::decode(&message.content)
+                        .ok()
+                        .map(|request| request.hash)
                 } else {
                     p2p_server::BlobDownloadStartRequest::decode(&message.content)
                         .ok()
-                        .map(|request| {
-                            (
-                                request.hash,
-                                BlobRequests::Parts {
-                                    start_request: Some(id),
-                                    next_requests: VecDeque::new(),
-                                },
-                            )
-                        })
+                        .map(|request| request.hash)
                 };
-                if let Some((hash, requests)) = new_download {
+                if let Some(hash) = start_hash {
                     let download_id = next_blob_download_id;
                     next_blob_download_id += 1;
                     let source = if let Some(provided) = provided_blobs.get(&hash) {
@@ -319,8 +290,10 @@ fn main() {
                         download_id,
                         BlobDownload {
                             requester: message.sender_public_key,
+                            interface,
                             hash,
-                            requests,
+                            start_request: Some(id),
+                            next_requests: VecDeque::new(),
                             source,
                             blob_len: None,
                             received: 0,
@@ -335,18 +308,25 @@ fn main() {
                     );
                     continue;
                 }
-                if let Ok(p2p_server::BlobDownloadNextRequest {
-                    tag: (),
-                    download_id,
-                }) = p2p_server::BlobDownloadNextRequest::decode(&message.content)
-                {
+                // Download whose next part is requested, if any.
+                let next_download_id = if interface == content_address_fetch::HASH {
+                    content_address_fetch::FetchNextRequest::decode(&message.content)
+                        .ok()
+                        .map(|request| request.fetch_id)
+                } else {
+                    p2p_server::BlobDownloadNextRequest::decode(&message.content)
+                        .ok()
+                        .map(|request| request.download_id)
+                };
+                if let Some(download_id) = next_download_id {
                     // The identifiers can be guessed, and are only valid for the requester.
-                    if let Some(download) = blob_downloads
-                        .get_mut(&download_id)
-                        .filter(|download| download.requester == message.sender_public_key)
-                        && let BlobRequests::Parts { next_requests, .. } = &mut download.requests
+                    if let Some(download) =
+                        blob_downloads.get_mut(&download_id).filter(|download| {
+                            download.requester == message.sender_public_key
+                                && download.interface == interface
+                        })
                     {
-                        next_requests.push_back(id);
+                        download.next_requests.push_back(id);
                         advance_blob_download(
                             download_id,
                             &mut blob_downloads,
@@ -356,7 +336,11 @@ fn main() {
                     }
                     continue;
                 }
-                // Invalid requests are ignored and never answered.
+                // Invalid requests are ignored and never answered. This includes all the other requests
+                // of `content-address-fetch`.
+                if interface != p2p_server::HASH {
+                    continue;
+                }
                 let Ok(request) = p2p_server::StartNodeRequest::decode(&message.content) else {
                     continue;
                 };
@@ -410,8 +394,31 @@ fn main() {
                 continue;
             }
             kernel_bindings::DeliveryKind::Notification { interface }
-                if interface == p2p_server::HASH =>
+                if interface == p2p_server::HASH || interface == content_address_fetch::HASH =>
             {
+                // Download to cancel, if any.
+                let stop_download_id = if interface == content_address_fetch::HASH {
+                    content_address_fetch::FetchStop::decode(&message.content)
+                        .ok()
+                        .map(|notification| notification.fetch_id)
+                } else {
+                    p2p_server::BlobDownloadStop::decode(&message.content)
+                        .ok()
+                        .map(|notification| notification.download_id)
+                };
+                if let Some(download_id) = stop_download_id {
+                    if blob_downloads.get(&download_id).is_some_and(|download| {
+                        download.requester == message.sender_public_key
+                            && download.interface == interface
+                    }) && let Some(download) = blob_downloads.remove(&download_id)
+                    {
+                        cancel_blob_download(&download, &mut nodes, &mut nodes_to_poll);
+                    }
+                    continue;
+                }
+                if interface != p2p_server::HASH {
+                    continue;
+                }
                 if let Ok(p2p_server::BlobProvideStart { tag: (), blob }) =
                     p2p_server::BlobProvideStart::decode(&message.content)
                 {
@@ -453,18 +460,6 @@ fn main() {
                             &mut nodes,
                             &mut nodes_to_poll,
                         );
-                    }
-                } else if let Ok(p2p_server::BlobDownloadStop {
-                    tag: (),
-                    download_id,
-                }) = p2p_server::BlobDownloadStop::decode(&message.content)
-                {
-                    if blob_downloads.get(&download_id).is_some_and(|download| {
-                        download.requester == message.sender_public_key
-                            && matches!(download.requests, BlobRequests::Parts { .. })
-                    }) && let Some(download) = blob_downloads.remove(&download_id)
-                    {
-                        cancel_blob_download(&download, &mut nodes, &mut nodes_to_poll);
                     }
                 } else if let Ok(p2p_server::BlobProvideStop { tag: (), hash }) =
                     p2p_server::BlobProvideStop::decode(&message.content)
@@ -782,8 +777,7 @@ impl BlobDownload {
         let buffered = self.buffer.iter().map(Vec::len).sum::<usize>();
         let sent = self.received - u64::try_from(buffered).unwrap_or_else(|_| unreachable!());
         // Arbitrary amount of data to download in advance. It limits the speed of the downloads if
-        // the latency is high, and is roughly the maximum amount of memory that a download uses,
-        // except for the ones of `BlobRequests::Whole`.
+        // the latency is high, and is roughly the maximum amount of memory that a download uses.
         self.received..sent.saturating_add(4 * 1024 * 1024)
     }
 }
@@ -815,89 +809,65 @@ fn advance_blob_download(
     };
 
     let mut encoded = Vec::new();
-    let mut finished = false;
-    match &mut download.requests {
-        BlobRequests::Parts {
-            start_request,
-            next_requests,
-        } => {
-            if let Some(request_id) = start_request.take() {
-                p2p_server::BlobDownloadStarted {
-                    tag: (),
-                    download_id,
-                    blob_length: blob_len,
-                }
-                .encode_into(|bytes| encoded.extend_from_slice(bytes));
-                kernel_bindings::respond(&download.requester, request_id, &encoded);
+    if let Some(request_id) = download.start_request.take() {
+        if download.interface == content_address_fetch::HASH {
+            content_address_fetch::FetchStarted {
+                tag: (),
+                fetch_id: download_id,
+                payload_length: blob_len,
             }
-
-            while let Some(request_id) = next_requests.front().copied() {
-                if download.buffer.is_empty()
-                    && download.received != blob_len
-                    && let BlobSource::Provided(blob) = &download.source
-                {
-                    // The blob is in memory, and thus its length fits in a `usize`.
-                    let start =
-                        usize::try_from(download.received).unwrap_or_else(|_| unreachable!());
-                    // The maximum length is arbitrary.
-                    let data = &blob[start..blob.len().min(start + 65536)];
-                    download.received +=
-                        u64::try_from(data.len()).unwrap_or_else(|_| unreachable!());
-                    download.buffer.push_back(data.to_vec());
-                }
-                let response = if let Some(data) = download.buffer.front() {
-                    p2p_server::BlobDownloadNextResponse::BlobDownloadData(
-                        p2p_server::BlobDownloadData { tag: (), data },
-                    )
-                } else if download.received == blob_len {
-                    finished = true;
-                    p2p_server::BlobDownloadNextResponse::BlobDownloadFinished(
-                        p2p_server::BlobDownloadFinished { tag: () },
-                    )
-                } else {
-                    break;
-                };
-                encoded.clear();
-                response.encode_into(|bytes| encoded.extend_from_slice(bytes));
-                kernel_bindings::respond(&download.requester, request_id, &encoded);
-                next_requests.pop_front();
-                download.buffer.pop_front();
+            .encode_into(|bytes| encoded.extend_from_slice(bytes));
+        } else {
+            p2p_server::BlobDownloadStarted {
+                tag: (),
+                download_id,
+                blob_length: blob_len,
             }
+            .encode_into(|bytes| encoded.extend_from_slice(bytes));
         }
-        BlobRequests::Whole { request, payload } => {
-            // Contrary to the other case, the blob must entirely fit in memory, twice as the
-            // response contains a copy of it. If it doesn't, the request is never answered, similar
-            // to a blob that can't be found.
-            let additional = usize::try_from(blob_len)
-                .unwrap_or(usize::MAX)
-                .saturating_sub(payload.len());
-            // This does nothing if the memory has already been reserved.
-            finished = payload.try_reserve_exact(additional).is_err();
-            if !finished {
-                for data in download.buffer.drain(..) {
-                    payload.extend_from_slice(&data);
-                }
-                if let BlobSource::Provided(blob) = &download.source {
-                    payload.extend_from_slice(&blob[payload.len()..]);
-                    download.received = blob_len;
-                }
-            }
-            if !finished && download.received == blob_len {
-                finished = true;
-                // The header of the response is much smaller than the value added here.
-                if encoded
-                    .try_reserve_exact(payload.len().saturating_add(64))
-                    .is_ok()
-                {
-                    content_address_fetch::FetchResponse { tag: (), payload }
-                        .encode_into(|bytes| encoded.extend_from_slice(bytes));
-                    kernel_bindings::respond(&download.requester, *request, &encoded);
-                }
-            }
-        }
+        kernel_bindings::respond(&download.requester, request_id, &encoded);
     }
 
-    if finished || download.received == blob_len {
+    let mut finished = false;
+    while let Some(request_id) = download.next_requests.front().copied() {
+        if download.buffer.is_empty()
+            && download.received != blob_len
+            && let BlobSource::Provided(blob) = &download.source
+        {
+            // The blob is in memory, and thus its length fits in a `usize`.
+            let start = usize::try_from(download.received).unwrap_or_else(|_| unreachable!());
+            // The maximum length is arbitrary.
+            let data = &blob[start..blob.len().min(start + 65536)];
+            download.received += u64::try_from(data.len()).unwrap_or_else(|_| unreachable!());
+            download.buffer.push_back(data.to_vec());
+        }
+        encoded.clear();
+        if let Some(data) = download.buffer.front() {
+            if download.interface == content_address_fetch::HASH {
+                content_address_fetch::FetchData { tag: (), data }
+                    .encode_into(|bytes| encoded.extend_from_slice(bytes));
+            } else {
+                p2p_server::BlobDownloadData { tag: (), data }
+                    .encode_into(|bytes| encoded.extend_from_slice(bytes));
+            }
+        } else if download.received == blob_len {
+            finished = true;
+            if download.interface == content_address_fetch::HASH {
+                content_address_fetch::FetchFinished { tag: () }
+                    .encode_into(|bytes| encoded.extend_from_slice(bytes));
+            } else {
+                p2p_server::BlobDownloadFinished { tag: () }
+                    .encode_into(|bytes| encoded.extend_from_slice(bytes));
+            }
+        } else {
+            break;
+        }
+        kernel_bindings::respond(&download.requester, request_id, &encoded);
+        download.next_requests.pop_front();
+        download.buffer.pop_front();
+    }
+
+    if download.received == blob_len {
         // The nodes that haven't finished are no longer useful.
         cancel_blob_download(download, nodes, nodes_to_poll);
         if let BlobSource::Network(node_downloads) = &mut download.source {
