@@ -2,16 +2,19 @@ use crate::{cargo, filesystem_uuid};
 use std::{fs, path::Path, path::PathBuf, process};
 
 /// Configuration of the `filesystem-coordinator` program, which is embedded in its binary.
+///
+/// The options must be either all provided or all absent. As clap would otherwise always require
+/// them, they are explicitly marked as not required.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
 pub struct FilesystemCoordinatorConfig {
     /// UUID of the filesystem where to store the files of the `cache` interface, as shown by the
     /// `blkid` command of Linux. If not provided, the `filesystem-coordinator` program isn't
     /// included in the disk image.
-    #[arg(long, value_parser = filesystem_uuid::parse)]
+    #[arg(long, required = false, requires_all = ["cache_directory", "cache_max_size"], value_parser = filesystem_uuid::parse)]
     pub cache_filesystem: String,
     /// Directory of the filesystem where to store the files of the `cache` interface, as names
     /// separated with `/`. Created if it doesn't exist.
-    #[arg(long, value_parser = |directory: &str| {
+    #[arg(long, required = false, requires_all = ["cache_filesystem", "cache_max_size"], value_parser = |directory: &str| {
         if directory.split('/').any(|name| matches!(name, "" | "." | "..")) {
             return Err("must be one or more names separated with `/`, without any `.` nor `..`");
         }
@@ -19,7 +22,7 @@ pub struct FilesystemCoordinatorConfig {
     })]
     pub cache_directory: String,
     /// Maximum total size of the files of the `cache` interface, in bytes.
-    #[arg(long)]
+    #[arg(long, required = false, requires_all = ["cache_filesystem", "cache_directory"])]
     pub cache_max_size: u64,
 }
 
