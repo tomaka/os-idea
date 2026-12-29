@@ -257,7 +257,7 @@ filesystem-usage = [
     ; Number of bytes that can still be written. This is only an estimation.
     available-size: uint,
     ; If `true`, nothing can be modified. This can be the case even if the medium isn't read-only,
-    ; for example if the filesystem is damaged, or is the one that the system has started from.
+    ; for example if the filesystem is damaged.
     is-read-only: bool,
 ]
 

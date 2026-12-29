@@ -16,7 +16,6 @@ mod build_wasm_programs;
 mod cargo;
 mod deploy;
 mod disk_image;
-mod filesystem_uuid;
 mod p2p_private_keys;
 mod qcow2;
 mod scaleway;
@@ -41,8 +40,6 @@ enum Command {
         /// generated, and the disk image is different every time it is built.
         #[arg(long)]
         p2p_private_key_path: Option<PathBuf>,
-        #[command(flatten)]
-        filesystem_coordinator: Option<build_wasm_programs::FilesystemCoordinatorConfig>,
     },
     /// Builds the disk image, then boots it with QEMU. Only for the targets that boot with UEFI.
     Run {
@@ -65,8 +62,6 @@ enum Command {
         /// generated.
         #[arg(long)]
         p2p_private_key_path: Option<PathBuf>,
-        #[command(flatten)]
-        filesystem_coordinator: Option<build_wasm_programs::FilesystemCoordinatorConfig>,
     },
     /// Runs the nodes listed in `bootstrap-nodes.toml` on Scaleway. Builds one disk image and creates
     /// one Instance per node. The nodes that already exist are replaced one after the other if their
@@ -449,17 +444,6 @@ fn main() {
             *p2p_udp_port,
             &bootstrap_nodes,
             !matches!(cli.command, Command::BootnodesDeployScaleway { .. }),
-            match &cli.command {
-                Command::Build {
-                    filesystem_coordinator,
-                    ..
-                }
-                | Command::Run {
-                    filesystem_coordinator,
-                    ..
-                } => filesystem_coordinator.as_ref(),
-                _ => None,
-            },
         );
 
         disk_image::build_disk_image(

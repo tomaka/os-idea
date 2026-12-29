@@ -6,6 +6,10 @@ use std::{
     time::SystemTime,
 };
 
+/// Identifier of the FAT32 file system of the disk image, which is what plays the role of a UUID.
+/// Arbitrary value, but always the same, as programs use it in order to find the boot partition.
+pub const BOOT_VOLUME_ID: u32 = 0x9d3f_61c7;
+
 /// Builds the disk image, made of a single FAT32 partition named `boot`.
 ///
 /// This is done in two steps:
@@ -203,7 +207,8 @@ pub fn build_disk_image(
     // of clusters of 4096 bytes, and one more cluster per file and per directory is counted for
     // the directories and their entries. One sixteenth is added for the file allocation
     // tables, which are less than that, and 64 MiB for the partition table, for the reserved
-    // areas of the file system, and in order to leave some free space. The image is at least
+    // areas of the file system, and in order to leave some free space. 128 MiB are also added for
+    // the files that `filesystem-coordinator` stores in `caches`. The image is at least
     // 1 GiB, which is far more than the minimum size of a FAT32 file system.
     // The size of the programs is rounded up to a multiple of 256 MiB, as the base image would
     // otherwise need to be created again with a different size every time a program changes.
@@ -244,7 +249,7 @@ pub fn build_disk_image(
         key.update(&metadata.len().to_le_bytes());
         key.update(&modified.as_nanos().to_le_bytes());
     }
-    let image_size = (content_size + content_size / 16 + 64 * 1024 * 1024)
+    let image_size = (content_size + content_size / 16 + (64 + 128) * 1024 * 1024)
         .next_multiple_of(1024 * 1024)
         .max(1024 * 1024 * 1024);
     key.update(&image_size.to_le_bytes());
@@ -339,6 +344,7 @@ pub fn build_disk_image(
                 .bytes_per_cluster(4096)
                 .bytes_per_sector(512)
                 .total_sectors(u32::try_from(sectors_length).unwrap())
+                .volume_id(BOOT_VOLUME_ID)
                 .volume_label(*b"BOOT       "),
         )?;
 
