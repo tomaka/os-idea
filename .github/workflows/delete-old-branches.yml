@@ -1,0 +1,84 @@
+# Deletes the branches that haven't been pushed to for a while and that no open pull request uses.
+#
+# The `main` branch is never deleted. Pushing to a branch, or opening a pull request for it, is
+# enough to keep it.
+name: Delete old branches
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only show the branches that would be deleted
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: delete-old-branches
+  cancel-in-progress: false
+
+jobs:
+  delete-old-branches:
+    name: Delete old branches
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Only necessary in order to be able to run `git push`.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Delete old branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAX_AGE_DAYS: 14
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+
+          oldest_allowed=$(date --date="$MAX_AGE_DAYS days ago" +%s)
+          branches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/branches?per_page=100" \
+            --jq '.[] | select(.name != "main") | "\(.commit.sha) \(.name)"')
+
+          # The branches that pull requests target are kept as well, as deleting them would close
+          # these pull requests.
+          used_branches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+            --jq '.[] | (.head | select(.repo.full_name == env.GITHUB_REPOSITORY) | .ref), .base.ref')
+
+          failed=false
+          while read -r sha branch; do
+            if [ -z "$branch" ] || grep --quiet --line-regexp --fixed-strings -e "$branch" <<< "$used_branches"; then
+              continue
+            fi
+
+            # The date of the last push is used rather than the date of the last commit, as an old
+            # commit can have been pushed recently.
+            last_push=$(gh api --method GET "repos/$GITHUB_REPOSITORY/activity" \
+              -f ref="refs/heads/$branch" -F per_page=1 --jq '.[0].timestamp // empty')
+            if [ -z "$last_push" ]; then
+              echo "::warning::Kept $branch, as the date of its last push is unknown"
+              continue
+            fi
+            if [ "$(date --date="$last_push" +%s)" -ge "$oldest_allowed" ]; then
+              continue
+            fi
+
+            # The commit is printed so that the branch can be restored.
+            if [ "$DRY_RUN" = true ]; then
+              echo "Would delete $branch (commit $sha, last push $last_push)"
+            # The deletion is refused if the branch has been pushed to in the meantime.
+            elif git push --quiet --force-with-lease="refs/heads/$branch:$sha" origin ":refs/heads/$branch"; then
+              echo "Deleted $branch (commit $sha, last push $last_push)"
+            else
+              echo "::error::Failed to delete $branch"
+              failed=true
+            fi
+          done <<< "$branches"
+
+          if [ "$failed" = true ]; then
+            exit 1
+          fi
