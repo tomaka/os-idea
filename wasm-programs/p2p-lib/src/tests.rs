@@ -176,17 +176,19 @@ fn fuzz_network() {
             dirty.insert(index);
             if let Some(running) = &mut machine.running {
                 if roll < 30 {
-                    let hash = running.node.provide_blob(blobs[blob].clone());
+                    let hash = running.node.provide_blob(blobs[blob].clone().into());
                     assert_eq!(hash, hashes[blob]);
                     if machine.malicious {
                         let Some(provided) = running.node.provided.get_mut(&hash) else {
                             panic!()
                         };
+                        let mut altered = provided.blob.to_vec();
                         if rng.next_u32() % 2 == 0 {
-                            provided.blob.push(1);
-                        } else if let Some(byte) = provided.blob.first_mut() {
+                            altered.push(1);
+                        } else if let Some(byte) = altered.first_mut() {
                             *byte ^= 1;
                         }
+                        provided.blob = altered.into();
                     } else {
                         running.provided.insert(blob);
                     }
@@ -478,7 +480,7 @@ fn fuzz_network() {
     let Some(running) = &mut machines[0].running else {
         panic!()
     };
-    let hash = running.node.provide_blob(b"local".to_vec());
+    let hash = running.node.provide_blob(b"local".as_slice().into());
     let cancelled = running.node.download_blob(hash, 5);
     let finished = running.node.download_blob(hash, 5);
     let mut outputs = VecDeque::new();
@@ -624,7 +626,7 @@ fn fuzz_rogue_remotes() {
         .collect::<Vec<_>>();
 
     for blob in &blobs {
-        nodes[1].0.provide_blob(blob.clone());
+        nodes[1].0.provide_blob(blob.clone().into());
     }
     let mut downloads = BTreeMap::new();
     let mut num_downloaded = 0;
@@ -667,7 +669,7 @@ fn fuzz_rogue_remotes() {
             if rng.next_u32() % 500 == 0 {
                 let blob = usize::try_from(rng.next_u32() % 3).unwrap();
                 assert!(nodes[1].0.stop_providing_blob(&hashes[blob]));
-                nodes[1].0.provide_blob(blobs[blob].clone());
+                nodes[1].0.provide_blob(blobs[blob].clone().into());
                 nodes[1].1 = Some(now);
             }
 
