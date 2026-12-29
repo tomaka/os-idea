@@ -11,10 +11,13 @@ use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 fn fuzz() {
     // State of the xorshift random number generator.
     let mut rng = 0x2545_f491_4f6c_dd1du64;
-    // Number of documents without any error, with an unknown program, with a cycle, and with each
+    // Number of documents without any error, with an unknown program as the handler of an interface or
+    // as `programs-fetch-handler`, with a cycle, and with each
     // of the injected errors, to make sure that everything is covered.
     let mut num_valid = 0;
     let mut num_unknown = 0;
+    let mut num_unknown_fetcher = 0;
+    let mut num_injected_fetch = [0; 4];
     let mut num_cycles = 0;
     let mut num_injected = [0; 13];
 
@@ -37,6 +40,43 @@ fn fuzz() {
             .collect::<Vec<_>>();
 
         let mut source = String::from("# ünïcode\n");
+        // Programs of `programs-fetch-handler`, starting with the handler itself. Sometimes contains a
+        // program that doesn't exist, or the same program multiple times. Empty if there is no
+        // handler.
+        let fetch_programs = [picks[6] % 16, picks[6] / 16, picks[7] % 16, picks[7] / 16]
+            .into_iter()
+            .take(picks[5] % 5)
+            .map(|pick| {
+                names
+                    .get(pick % num_programs.max(1))
+                    .filter(|_| pick != 15)
+                    .cloned()
+                    .unwrap_or_else(|| String::from("missing fetcher"))
+            })
+            .collect::<Vec<_>>();
+        let fetch_error = (picks[5] >= 230 && !fetch_programs.is_empty())
+            .then_some(picks[5] % num_injected_fetch.len());
+        if let [name, after @ ..] = &fetch_programs[..] {
+            let after = after
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>();
+            source.push_str(&match fetch_error {
+                None if after.is_empty() => {
+                    format!("programs-fetch-handler = {{ name = \"{name}\" }}\n")
+                }
+                None => format!(
+                    "programs-fetch-handler = {{ name = \"{name}\", after = [{}] }}\n",
+                    after.join(", ")
+                ),
+                Some(0) => String::from("programs-fetch-handler = { after = [] }\n"),
+                Some(1) => String::from("programs-fetch-handler = { name = \"a\", after = 51 }\n"),
+                Some(2) => {
+                    String::from("programs-fetch-handler = { name = \"a\", after = [\"b\", 51] }\n")
+                }
+                Some(_) => String::from("programs-fetch-handler = { name = \"a\", foo = 51 }\n"),
+            });
+        }
         if num_programs == 0 {
             source.push_str("[programs]\n");
         }
@@ -179,6 +219,35 @@ fn fuzz() {
             expected.push((hash, interfaces));
         }
 
+        if let Some(error) = fetch_error {
+            let (text, kind) = [
+                ("programs-fetch-handler", ErrorKind::MissingField("name")),
+                (
+                    "51",
+                    ErrorKind::WrongType {
+                        expected: "array",
+                        found: "integer",
+                    },
+                ),
+                (
+                    "51",
+                    ErrorKind::WrongType {
+                        expected: "string",
+                        found: "integer",
+                    },
+                ),
+                ("foo", ErrorKind::UnknownField(String::from("foo"))),
+            ][error]
+                .clone();
+            let Err(error_found) = super::parse(&source) else {
+                panic!("{source}")
+            };
+            assert_eq!(error_found.kind, kind, "{source}");
+            assert_eq!(source[error_found.span], *text, "{source}");
+            num_injected_fetch[error] += 1;
+            continue;
+        }
+
         match injected {
             Some((_, 10)) => {
                 source.push_str("[other]\n");
@@ -241,6 +310,23 @@ fn fuzz() {
 
         let document = super::parse(&source).unwrap_or_else(|err| panic!("{err}\n{source}"));
         assert_eq!(document.programs.len(), names.len());
+        let parsed_fetch_programs = document
+            .programs_fetch_handler
+            .iter()
+            .flat_map(|handler| {
+                core::iter::once((handler.name.clone(), handler.name_span.clone()))
+                    .chain(handler.after.iter().cloned())
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            parsed_fetch_programs
+                .iter()
+                .map(|(name, _)| name)
+                .eq(&fetch_programs)
+        );
+        for (name, span) in parsed_fetch_programs {
+            assert_eq!(source[span], format!("\"{name}\""));
+        }
         for (name, (hash, interfaces)) in names.iter().zip(&expected) {
             let program = &document.programs[name];
             assert_eq!(source[program.name_span.clone()], format!("\"{name}\""));
@@ -288,6 +374,24 @@ fn fuzz() {
             Ok(ordered) => {
                 assert_eq!(startable.len(), names.len(), "{source}");
                 assert_eq!(ordered.len(), names.len());
+                // The programs of `programs-fetch-handler` are only preceded with the programs that
+                // they directly or indirectly use.
+                let mut necessary = fetch_programs
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                for (name, _) in ordered
+                    .iter()
+                    .rev()
+                    .skip_while(|(name, _)| !fetch_programs.iter().any(|n| n == name))
+                {
+                    assert!(necessary.contains(name), "{source}");
+                    for binding in document.programs[*name].interfaces.values() {
+                        if let Handler::Program { name, .. } = &binding.handler {
+                            necessary.push(name);
+                        }
+                    }
+                }
                 for (position, (name, program)) in ordered.iter().enumerate() {
                     assert_eq!(document.programs[*name], **program);
                     assert!(!ordered[..position].iter().any(|(other, _)| other == name));
@@ -300,6 +404,14 @@ fn fuzz() {
                 num_valid += 1;
             }
             Err(error) => {
+                if let ErrorKind::UnknownProgram(name) = &error.kind
+                    && name == "missing fetcher"
+                {
+                    assert!(fetch_programs.contains(name));
+                    assert_eq!(&source[error.span], "\"missing fetcher\"");
+                    num_unknown_fetcher += 1;
+                    continue;
+                }
                 assert_ne!(startable.len(), names.len(), "{source}");
                 match error.kind {
                     ErrorKind::UnknownProgram(name) => {
@@ -325,6 +437,11 @@ fn fuzz() {
 
     assert!(num_valid > 500, "{num_valid}");
     assert!(num_unknown > 500, "{num_unknown}");
+    assert!(num_unknown_fetcher > 500, "{num_unknown_fetcher}");
     assert!(num_cycles > 500, "{num_cycles}");
+    assert!(
+        num_injected_fetch.iter().all(|n| *n > 100),
+        "{num_injected_fetch:?}"
+    );
     assert!(num_injected.iter().all(|n| *n > 100), "{num_injected:?}");
 }

@@ -54,6 +54,8 @@ struct MissingProgram {
     interfaces: BTreeMap<[u8; 32], [u8; 32]>,
     /// `true` if the program has been returned by [`ExecutorInterface::next_program_to_fetch`].
     fetching: bool,
+    /// `true` if the user has terminated since the program has started being fetched.
+    cancelled: bool,
 }
 
 /// See [`ExecutorInterface::programs`].
@@ -125,8 +127,14 @@ impl ExecutorInterface {
         executor: &executor::Executor<Mmap, Mmap, Mmap>,
         user: &[u8; 32],
     ) {
-        self.missing_programs
-            .retain(|_, program| program.requester != *user);
+        self.missing_programs.retain(|_, program| {
+            if program.requester != *user {
+                return true;
+            }
+            program.cancelled = true;
+            // The fetch identifier remains in use until the end of the fetch.
+            program.fetching
+        });
         self.programs.retain(|public_key, program| {
             if program.owner != *user {
                 return true;
@@ -144,7 +152,7 @@ impl ExecutorInterface {
     ///
     /// `load_program` is called at most once, in order to obtain the Wasm code of the program that
     /// has the given hash. If it returns [`LoadProgramError::NotFound`], the request isn't
-    /// answered until [`ExecutorInterface::program_fetched`] is called.
+    /// answered until [`ExecutorInterface::fetch_finished`] is called.
     ///
     /// Returns the responses to all the requests that can now be answered, in the order in which
     /// they must be sent. This doesn't necessarily include a response to this request, in which
@@ -188,6 +196,7 @@ impl ExecutorInterface {
                         hash,
                         interfaces,
                         fetching: false,
+                        cancelled: false,
                     },
                 );
                 return Ok(responses);
@@ -332,8 +341,8 @@ impl ExecutorInterface {
     /// Returns a program that hasn't been found and that must be fetched from elsewhere, or `None`
     /// if there isn't any. Each program is only returned once.
     ///
-    /// Returns an identifier to later pass to [`ExecutorInterface::program_fetched`] or
-    /// [`ExecutorInterface::program_fetch_failed`], and the hash of the program.
+    /// Returns an identifier, and the hash of the program. The identifier must later be passed to
+    /// [`ExecutorInterface::fetch_finished`], and remains valid until then.
     pub fn next_program_to_fetch(&mut self) -> Option<(u32, [u8; 32])> {
         let (fetch_id, program) = self
             .missing_programs
@@ -343,47 +352,59 @@ impl ExecutorInterface {
         Some((*fetch_id, program.hash))
     }
 
-    /// Must be called when a program returned by [`ExecutorInterface::next_program_to_fetch`] has
-    /// been obtained. `wasm` is the Wasm code of the program.
-    ///
-    /// Returns the response to the request that was waiting for this program, or `None` if the
-    /// user that has sent it has terminated in the meantime.
+    /// Returns `true` if it is no longer necessary to fetch this program, as the user that has
+    /// asked for it has terminated. [`ExecutorInterface::fetch_finished`] must still be called.
     ///
     /// # Panic
     ///
+    /// Panics if the identifier is invalid.
+    pub fn is_fetch_cancelled(&self, fetch_id: u32) -> bool {
+        let Some(program) = self.missing_programs.get(&fetch_id) else {
+            panic!("invalid fetch identifier")
+        };
+        program.cancelled
+    }
+
+    /// Must be called when a program returned by [`ExecutorInterface::next_program_to_fetch`] has
+    /// been obtained, or can't be obtained. `outcome` is the Wasm code of the program. The
+    /// identifier is no longer valid afterwards.
+    ///
+    /// Returns the response to the request that was waiting for this program, if there is one.
+    /// Similarly to [`ExecutorInterface::request`], the request is never answered in case of
+    /// [`LoadProgramError::NotFound`].
+    ///
+    /// # Panic
+    ///
+    /// Panics if the identifier is invalid.
     /// Panics if the kernel fails to provide random bytes, which can't happen on the kernels that
     /// this program runs on.
-    pub fn program_fetched(
+    pub fn fetch_finished(
         &mut self,
         executor: &executor::Executor<Mmap, Mmap, Mmap>,
         fetch_id: u32,
-        wasm: Vec<u8>,
+        outcome: Result<Vec<u8>, LoadProgramError>,
     ) -> Option<Response> {
-        let MissingProgram {
-            requester,
-            id,
-            hash,
-            interfaces,
-            ..
-        } = self.missing_programs.remove(&fetch_id)?;
+        let Some(program) = self.missing_programs.remove(&fetch_id) else {
+            panic!("invalid fetch identifier")
+        };
+        if program.cancelled {
+            return None;
+        }
         // The handlers are checked again, as they might have terminated in the meantime.
-        let response = self
-            .start(executor, &requester, &hash, &interfaces, |_| Ok(wasm))
-            .unwrap_or_else(|| unreachable!());
+        let response = self.start(
+            executor,
+            &program.requester,
+            &program.hash,
+            &program.interfaces,
+            |_| outcome,
+        )?;
         let mut message = Vec::new();
         response.encode_into(|bytes| message.extend_from_slice(bytes));
         Some(Response {
-            requester,
-            id,
+            requester: program.requester,
+            id: program.id,
             message,
         })
-    }
-
-    /// Must be called when a program returned by [`ExecutorInterface::next_program_to_fetch`] can't
-    /// be obtained. The request that was waiting for this program is never answered.
-    #[inline]
-    pub fn program_fetch_failed(&mut self, fetch_id: u32) {
-        self.missing_programs.remove(&fetch_id);
     }
 
     /// Returns `true` if the given program has been started by the given user. The program might

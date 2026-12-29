@@ -3,6 +3,9 @@
 //! Peer-to-peer server. Handles the `p2p-server` interface, by running nodes of the peer-to-peer
 //! network of `p2p-lib` on top of the `udp` interface. Never terminates.
 //!
+//! Also handles the `content-address-fetch` interface, by downloading the payloads from the network
+//! in the same way as the blobs of the `p2p-server` interface.
+//!
 //! The program doesn't run any node until it is asked to, and can run any number of nodes at the
 //! same time. Each node has its own private key and UDP port, and is shut down when the program that
 //! has asked for it terminates.
@@ -33,6 +36,9 @@ use core::{
 };
 use std::time::Instant;
 
+interface_bindings::interface_bindings_definitions_only!(
+    "../../interfaces/content-address-fetch.cddl"
+);
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/p2p-server.cddl");
 interface_bindings::interface_bindings!("../../interfaces/random.cddl");
 interface_bindings::interface_bindings!("../../interfaces/realtime-clock.cddl");
@@ -74,11 +80,15 @@ struct StartingNode {
 struct BlobDownload {
     /// Public key of the program that has asked for the blob.
     requester: [u8; 32],
+    /// Interface that the blob has been asked through, either `p2p-server` or
+    /// `content-address-fetch`. The download can only be used through this interface.
+    interface: [u8; 32],
     hash: [u8; 32],
-    /// Identifier of the `blob-download-start` request, if it hasn't been answered yet.
+    /// Identifier of the `blob-download-start` or `fetch-start` request, if it hasn't been answered
+    /// yet.
     start_request: Option<u32>,
-    /// Identifiers of the `blob-download-next` requests that haven't been answered yet, starting
-    /// with the oldest.
+    /// Identifiers of the `blob-download-next` or `fetch-next` requests that haven't been answered
+    /// yet, starting with the oldest.
     next_requests: VecDeque<u32>,
     source: BlobSource,
     /// Total length of the blob in bytes, once it is known.
@@ -247,11 +257,19 @@ fn main() {
 
         let request = match message.kind {
             kernel_bindings::DeliveryKind::Request { interface, id }
-                if interface == p2p_server::HASH =>
+                if interface == p2p_server::HASH || interface == content_address_fetch::HASH =>
             {
-                if let Ok(p2p_server::BlobDownloadStartRequest { tag: (), hash }) =
+                // Hash of the blob whose download must be started, if any.
+                let start_hash = if interface == content_address_fetch::HASH {
+                    content_address_fetch::FetchStartRequest::decode(&message.content)
+                        .ok()
+                        .map(|request| request.hash)
+                } else {
                     p2p_server::BlobDownloadStartRequest::decode(&message.content)
-                {
+                        .ok()
+                        .map(|request| request.hash)
+                };
+                if let Some(hash) = start_hash {
                     let download_id = next_blob_download_id;
                     next_blob_download_id += 1;
                     let source = if let Some(provided) = provided_blobs.get(&hash) {
@@ -272,6 +290,7 @@ fn main() {
                         download_id,
                         BlobDownload {
                             requester: message.sender_public_key,
+                            interface,
                             hash,
                             start_request: Some(id),
                             next_requests: VecDeque::new(),
@@ -289,15 +308,23 @@ fn main() {
                     );
                     continue;
                 }
-                if let Ok(p2p_server::BlobDownloadNextRequest {
-                    tag: (),
-                    download_id,
-                }) = p2p_server::BlobDownloadNextRequest::decode(&message.content)
-                {
+                // Download whose next part is requested, if any.
+                let next_download_id = if interface == content_address_fetch::HASH {
+                    content_address_fetch::FetchNextRequest::decode(&message.content)
+                        .ok()
+                        .map(|request| request.fetch_id)
+                } else {
+                    p2p_server::BlobDownloadNextRequest::decode(&message.content)
+                        .ok()
+                        .map(|request| request.download_id)
+                };
+                if let Some(download_id) = next_download_id {
                     // The identifiers can be guessed, and are only valid for the requester.
-                    if let Some(download) = blob_downloads
-                        .get_mut(&download_id)
-                        .filter(|download| download.requester == message.sender_public_key)
+                    if let Some(download) =
+                        blob_downloads.get_mut(&download_id).filter(|download| {
+                            download.requester == message.sender_public_key
+                                && download.interface == interface
+                        })
                     {
                         download.next_requests.push_back(id);
                         advance_blob_download(
@@ -309,7 +336,11 @@ fn main() {
                     }
                     continue;
                 }
-                // Invalid requests are ignored and never answered.
+                // Invalid requests are ignored and never answered. This includes all the other requests
+                // of `content-address-fetch`.
+                if interface != p2p_server::HASH {
+                    continue;
+                }
                 let Ok(request) = p2p_server::StartNodeRequest::decode(&message.content) else {
                     continue;
                 };
@@ -363,8 +394,31 @@ fn main() {
                 continue;
             }
             kernel_bindings::DeliveryKind::Notification { interface }
-                if interface == p2p_server::HASH =>
+                if interface == p2p_server::HASH || interface == content_address_fetch::HASH =>
             {
+                // Download to cancel, if any.
+                let stop_download_id = if interface == content_address_fetch::HASH {
+                    content_address_fetch::FetchStop::decode(&message.content)
+                        .ok()
+                        .map(|notification| notification.fetch_id)
+                } else {
+                    p2p_server::BlobDownloadStop::decode(&message.content)
+                        .ok()
+                        .map(|notification| notification.download_id)
+                };
+                if let Some(download_id) = stop_download_id {
+                    if blob_downloads.get(&download_id).is_some_and(|download| {
+                        download.requester == message.sender_public_key
+                            && download.interface == interface
+                    }) && let Some(download) = blob_downloads.remove(&download_id)
+                    {
+                        cancel_blob_download(&download, &mut nodes, &mut nodes_to_poll);
+                    }
+                    continue;
+                }
+                if interface != p2p_server::HASH {
+                    continue;
+                }
                 if let Ok(p2p_server::BlobProvideStart { tag: (), blob }) =
                     p2p_server::BlobProvideStart::decode(&message.content)
                 {
@@ -406,18 +460,6 @@ fn main() {
                             &mut nodes,
                             &mut nodes_to_poll,
                         );
-                    }
-                } else if let Ok(p2p_server::BlobDownloadStop {
-                    tag: (),
-                    download_id,
-                }) = p2p_server::BlobDownloadStop::decode(&message.content)
-                {
-                    if blob_downloads
-                        .get(&download_id)
-                        .is_some_and(|download| download.requester == message.sender_public_key)
-                        && let Some(download) = blob_downloads.remove(&download_id)
-                    {
-                        cancel_blob_download(&download, &mut nodes, &mut nodes_to_poll);
                     }
                 } else if let Ok(p2p_server::BlobProvideStop { tag: (), hash }) =
                     p2p_server::BlobProvideStop::decode(&message.content)
@@ -768,12 +810,21 @@ fn advance_blob_download(
 
     let mut encoded = Vec::new();
     if let Some(request_id) = download.start_request.take() {
-        p2p_server::BlobDownloadStarted {
-            tag: (),
-            download_id,
-            blob_length: blob_len,
+        if download.interface == content_address_fetch::HASH {
+            content_address_fetch::FetchStarted {
+                tag: (),
+                fetch_id: download_id,
+                payload_length: blob_len,
+            }
+            .encode_into(|bytes| encoded.extend_from_slice(bytes));
+        } else {
+            p2p_server::BlobDownloadStarted {
+                tag: (),
+                download_id,
+                blob_length: blob_len,
+            }
+            .encode_into(|bytes| encoded.extend_from_slice(bytes));
         }
-        .encode_into(|bytes| encoded.extend_from_slice(bytes));
         kernel_bindings::respond(&download.requester, request_id, &encoded);
     }
 
@@ -790,21 +841,27 @@ fn advance_blob_download(
             download.received += u64::try_from(data.len()).unwrap_or_else(|_| unreachable!());
             download.buffer.push_back(data.to_vec());
         }
-        let response = if let Some(data) = download.buffer.front() {
-            p2p_server::BlobDownloadNextResponse::BlobDownloadData(p2p_server::BlobDownloadData {
-                tag: (),
-                data,
-            })
+        encoded.clear();
+        if let Some(data) = download.buffer.front() {
+            if download.interface == content_address_fetch::HASH {
+                content_address_fetch::FetchData { tag: (), data }
+                    .encode_into(|bytes| encoded.extend_from_slice(bytes));
+            } else {
+                p2p_server::BlobDownloadData { tag: (), data }
+                    .encode_into(|bytes| encoded.extend_from_slice(bytes));
+            }
         } else if download.received == blob_len {
             finished = true;
-            p2p_server::BlobDownloadNextResponse::BlobDownloadFinished(
-                p2p_server::BlobDownloadFinished { tag: () },
-            )
+            if download.interface == content_address_fetch::HASH {
+                content_address_fetch::FetchFinished { tag: () }
+                    .encode_into(|bytes| encoded.extend_from_slice(bytes));
+            } else {
+                p2p_server::BlobDownloadFinished { tag: () }
+                    .encode_into(|bytes| encoded.extend_from_slice(bytes));
+            }
         } else {
             break;
-        };
-        encoded.clear();
-        response.encode_into(|bytes| encoded.extend_from_slice(bytes));
+        }
         kernel_bindings::respond(&download.requester, request_id, &encoded);
         download.next_requests.pop_front();
         download.buffer.pop_front();
