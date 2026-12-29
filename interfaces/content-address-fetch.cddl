@@ -1,0 +1,24 @@
+; Makes it possible to obtain a piece of data by knowing only its hash.
+;
+; Every message and every response starts with a tag that identifies its type. This tag is the
+; xxHash64, with a seed of 0, of its name in this document.
+
+message =
+    [ fetch-request, fetch-response ]
+
+; Asks for the payload that has the given hash.
+;
+; Not finding any payload with the given hash isn't a failure: the request isn't answered until a
+; source provides the payload, which might never happen.
+fetch-request = [
+    tag: 0x04d6bdff70871b7d,
+    ; BLAKE3 hash of the payload.
+    hash: bytes .size 32,
+]
+
+fetch-response = [
+    tag: 0x51f66e02159d1a4a,
+    ; The handler of this interface has verified that the BLAKE3 hash of the payload is the one that
+    ; was requested.
+    payload: bytes,
+]
