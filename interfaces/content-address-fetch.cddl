@@ -1,25 +1,71 @@
 ; Makes it possible to obtain a piece of data by knowing only its hash.
 ;
+; The payload is obtained piece by piece. There is no limit to its size, and it doesn't necessarily
+; fit in memory.
+;
 ; Every message and every response starts with a tag that identifies its type. This tag is the
 ; xxHash64, with a seed of 0, of its name in this document.
 
 message =
-    [ fetch-request, fetch-response ]
+    [ fetch-start-request, fetch-started ] /
+    [ fetch-next-request, fetch-next-response ] /
+    fetch-stop
 
-; Asks for the payload that has the given hash.
+; Starts fetching the payload that has the given hash. The payload is then obtained with
+; `fetch-next-request`.
 ;
 ; Not finding any payload with the given hash isn't a failure: the request isn't answered until a
 ; source provides the payload, which might never happen.
-fetch-request = [
-    tag: 0x04d6bdff70871b7d,
+;
+; The fetch is cancelled if the sender terminates.
+fetch-start-request = [
+    tag: 0xe367110aac0c1a77,
     ; Hash of the payload. This is the root of a Merkle tree of BLAKE3 hashes, whose exact definition
     ; is in the documentation of the `blob-hash` library.
     hash: bytes .size 32,
 ]
 
-fetch-response = [
-    tag: 0x51f66e02159d1a4a,
-    ; The handler of this interface has verified that the hash of the payload is the one that was
-    ; requested.
-    payload: bytes,
+fetch-started = [
+    tag: 0xf6184e70f228cdec,
+    ; Identifies the fetch in the other messages. Only valid for the sender of the request. Never
+    ; reused.
+    fetch-id: uint,
+    ; Total length of the payload in bytes. The handler of this interface has verified that it
+    ; matches the hash.
+    payload-length: uint,
+]
+
+; Asks for the next part of a payload.
+;
+; The parts are returned in order. If multiple requests are waiting for the same fetch, the oldest
+; one is answered first. The handler of this interface only obtains a small part of the payload in
+; advance, and then waits for the next request.
+;
+; Similarly to `fetch-start-request`, the request isn't answered until a source provides the data.
+; The request is ignored and never answered if the fetch doesn't exist.
+fetch-next-request = [
+    tag: 0x8354cf3f19d3ebab,
+    fetch-id: uint,
+]
+
+fetch-next-response = fetch-data / fetch-finished
+
+fetch-data = [
+    tag: 0x2b1e8fcab937b9c7,
+    ; Follows immediately the data of the previous response. Never empty. The handler of this
+    ; interface has verified that it matches the hash of the payload.
+    data: bytes,
+]
+
+; The whole payload has been returned. The fetch no longer exists. The other requests that are
+; waiting for the same fetch receive this response as well.
+fetch-finished = [
+    tag: 0x21e0d8dfd9a9a9ea,
+]
+
+; Cancels a fetch. The requests that are waiting for this fetch are never answered. Does nothing if
+; the fetch doesn't exist.
+fetch-stop = [
+    tag: 0x0b4e812ca608c797,
+    fetch-id: uint,
 ]

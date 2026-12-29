@@ -35,6 +35,25 @@
 //! - `{ type = "program", name = "..." }`: The program of the same document with the given name.
 //! - `{ type = "system" }`: The program built in the system that implements the interface.
 //!
+//! In addition to `programs`, the document can contain a table named `programs-fetch-handler`, that
+//! designates the program used in order to obtain the programs that aren't on the boot disk:
+//!
+//! ```toml
+//! [programs-fetch-handler]
+//! name = "network"
+//! after = ["network-configuration"]
+//! ```
+//!
+//! It has the following fields:
+//!
+//! - `name`: Name of a program of the document, which must handle the `content-address-fetch`
+//!   interface.
+//! - `after`: List of names of programs of the document that must have been started before the program
+//!   above is used, for example because it can't obtain anything without them. Can be omitted.
+//!
+//! These programs, and the ones that handle the interfaces that they use, are started before all the
+//! other ones, and must be on the boot disk.
+//!
 //! All the hashes are 64 lowercase hexadecimal digits. Unknown fields are forbidden.
 //!
 //! # Validity
@@ -64,6 +83,20 @@ use core::{fmt, ops::Range};
 pub struct Document {
     /// Programs to start, indexed by name.
     pub programs: BTreeMap<String, Program>,
+    /// Program used in order to obtain the programs that aren't on the boot disk, if any.
+    pub programs_fetch_handler: Option<ProgramsFetchHandler>,
+}
+
+/// See [`Document::programs_fetch_handler`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramsFetchHandler {
+    /// Name of the program. Might not exist, see [`Document::validate`].
+    pub name: String,
+    /// Location of the value of [`ProgramsFetchHandler::name`].
+    pub name_span: Range<usize>,
+    /// Names of the programs that must be started before this one is used, and their locations.
+    /// They might not exist, see [`Document::validate`].
+    pub after: Vec<(String, Range<usize>)>,
 }
 
 /// See [`Document::programs`].
@@ -112,15 +145,70 @@ pub fn parse(source: &str) -> Result<Document, Error> {
     })?;
 
     let mut programs = None;
+    let mut programs_fetch_handler = None;
     for (field, item) in toml.iter() {
         let field_span = key_span(toml.as_table(), field);
-        if field != "programs" {
-            return Err(Error {
-                span: field_span,
-                kind: ErrorKind::UnknownField(field.to_owned()),
-            });
+        match field {
+            "programs" => programs = Some(expect_table(item, field_span)?),
+            "programs-fetch-handler" => {
+                let handler_toml = expect_table(item, field_span.clone())?;
+                let mut name = None;
+                let mut after = Vec::new();
+                for (field, item) in handler_toml.iter() {
+                    let field_span = key_span(handler_toml, field);
+                    match field {
+                        "name" => name = Some(expect_string(item, field_span)?),
+                        "after" => {
+                            let Some(array) = item.as_array() else {
+                                return Err(Error {
+                                    span: item.span().unwrap_or(field_span),
+                                    kind: ErrorKind::WrongType {
+                                        expected: "array",
+                                        found: item.type_name(),
+                                    },
+                                });
+                            };
+                            for value in array {
+                                let span = value.span().unwrap_or_else(|| field_span.clone());
+                                let Some(name) = value.as_str() else {
+                                    return Err(Error {
+                                        span,
+                                        kind: ErrorKind::WrongType {
+                                            expected: "string",
+                                            found: value.type_name(),
+                                        },
+                                    });
+                                };
+                                after.push((name.to_owned(), span));
+                            }
+                        }
+                        _ => {
+                            return Err(Error {
+                                span: field_span,
+                                kind: ErrorKind::UnknownField(field.to_owned()),
+                            });
+                        }
+                    }
+                }
+                let Some((name, name_span)) = name else {
+                    return Err(Error {
+                        span: field_span,
+                        kind: ErrorKind::MissingField("name"),
+                    });
+                };
+                programs_fetch_handler = Some(ProgramsFetchHandler {
+                    name: name.to_owned(),
+                    name_span,
+                    after,
+                });
+            }
+            _ => {
+                return Err(Error {
+                    span: field_span,
+                    kind: ErrorKind::UnknownField(field.to_owned()),
+                });
+            }
         }
-        programs = Some(expect_table(item, field_span)?);
     }
     let Some(programs_toml) = programs else {
         return Err(Error {
@@ -251,12 +339,16 @@ pub fn parse(source: &str) -> Result<Document, Error> {
         );
     }
 
-    Ok(Document { programs })
+    Ok(Document {
+        programs,
+        programs_fetch_handler,
+    })
 }
 
 impl Document {
-    /// Checks that all the programs referred to by a [`Handler::Program`] exist, and that no
-    /// program directly or indirectly handles an interface that it uses itself.
+    /// Checks that all the programs referred to by a [`Handler::Program`] or by
+    /// [`Document::programs_fetch_handler`] exist, and that no program directly or indirectly
+    /// handles an interface that it uses itself.
     ///
     /// Doesn't check whether the system implements the interfaces bound to [`Handler::System`],
     /// as this isn't known by this crate.
@@ -268,14 +360,32 @@ impl Document {
     /// Returns the name and description of all the programs, ordered in such a way that each
     /// program is found after all the programs that handle the interfaces that it uses.
     ///
+    /// The programs of [`Document::programs_fetch_handler`] are found before all the other ones,
+    /// except for the ones that handle the interfaces that they use.
+    ///
     /// Returns an error in the same situations as [`Document::validate`].
     pub fn programs_by_start_order(&self) -> Result<Vec<(&str, &Program)>, Error> {
         let mut ordered = Vec::with_capacity(self.programs.len());
         // Names of the programs in `ordered`.
         let mut visited = BTreeSet::new();
 
+        // Programs to start before the other ones.
+        let mut first = Vec::new();
+        for (name, name_span) in self.programs_fetch_handler.iter().flat_map(|handler| {
+            core::iter::once((&handler.name, &handler.name_span))
+                .chain(handler.after.iter().map(|(name, span)| (name, span)))
+        }) {
+            let Some(program) = self.programs.get_key_value(name) else {
+                return Err(Error {
+                    span: name_span.clone(),
+                    kind: ErrorKind::UnknownProgram(name.clone()),
+                });
+            };
+            first.push(program);
+        }
+
         // Depth-first search, where a program is added to `ordered` after all its handlers.
-        for (name, program) in &self.programs {
+        for (name, program) in first.into_iter().chain(&self.programs) {
             if visited.contains(name.as_str()) {
                 continue;
             }
@@ -357,7 +467,7 @@ pub enum ErrorKind {
     InvalidHash,
     /// The `type` of a handler is neither `program` nor `system`.
     UnknownHandlerType(String),
-    /// The handler of an interface is a program that isn't in the document.
+    /// The handler of an interface, or a program of `programs-fetch-handler`, isn't in the document.
     UnknownProgram(String),
     /// Each program of the list uses an interface handled by the next one, and the last program
     /// uses an interface handled by the first one. Never empty.

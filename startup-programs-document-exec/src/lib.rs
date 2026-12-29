@@ -14,6 +14,7 @@ mod tests;
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     format,
+    string::String,
     vec::Vec,
 };
 use core::{fmt, ops::Range};
@@ -30,6 +31,10 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/init-sta
 /// `system_interfaces` contains the interfaces that are implemented by the system, in other words by
 /// the program that handles the `init-startup` interface.
 ///
+/// If the document contains a `programs-fetch-handler`, this program is set as the handler of the
+/// `content-address-fetch` interface of the system, right after this program and the ones of its
+/// `after` field have been started.
+///
 /// The generated program asks for the public key of the system, as it isn't known ahead of time. It
 /// then starts the programs one by one, each program being started after the ones
 /// that handle the interfaces that it uses, then waits forever, as the programs that it has started
@@ -44,6 +49,16 @@ pub fn build_init2(
     document: &str,
     system_interfaces: &BTreeSet<[u8; 32]>,
 ) -> Result<Vec<u8>, BuildInit2Error> {
+    /// Request sent by the generated program.
+    enum Request<'a> {
+        /// Asks for the public key of the system.
+        GetPublicKey,
+        /// Starts the program with the given name.
+        Start(&'a str),
+        /// Sets the program that fetches the other ones.
+        SetProgramsFetchHandler,
+    }
+
     // Size of the buffer where the responses are written. Much larger than any valid response.
     const RESPONSE_BUFFER_LEN: u16 = 256;
 
@@ -57,16 +72,24 @@ pub fn build_init2(
     // of the memory, except for the public keys of the system and of the programs of the document,
     // which are only known after having received the responses.
     let mut memory = Vec::new();
-    // Requests to send, in order. Contains the name of the program that the request starts, or
-    // `None` for the request that asks for the public key of the system, and the location of the
-    // request in `memory`.
-    let mut requests = Vec::with_capacity(programs.len() + 1);
+    // Requests to send, in order, and their location in `memory`.
+    let mut requests = Vec::with_capacity(programs.len() + 2);
     init_startup::GetPublicKeyRequest { tag: () }
         .encode_into(|bytes| memory.extend_from_slice(bytes));
-    requests.push((None, 0..memory.len()));
+    requests.push((Request::GetPublicKey, 0..memory.len()));
     // For each program, or `None` for the system, offsets in `memory` where its public key must be
     // written.
     let mut public_key_offsets = BTreeMap::<Option<&str>, Vec<usize>>::new();
+    // Set to `None` once the request that sets the handler is in the list.
+    let mut fetch_handler = document.programs_fetch_handler.as_ref();
+    // Names of the programs that must be started before setting the handler.
+    let mut remaining = fetch_handler
+        .iter()
+        .flat_map(|handler| {
+            core::iter::once(&handler.name).chain(handler.after.iter().map(|(name, _)| name))
+        })
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
     for (name, program) in &programs {
         let mut interfaces = BTreeMap::new();
         for (interface, binding) in &program.interfaces {
@@ -83,7 +106,7 @@ pub fn build_init2(
         let start = memory.len();
         let request = encode_start_request(program.hash, interfaces.clone());
         memory.extend_from_slice(&request);
-        requests.push((Some(*name), start..memory.len()));
+        requests.push((Request::Start(name), start..memory.len()));
 
         for (interface, binding) in &program.interfaces {
             // Find where the public key is by encoding the same request with a different value.
@@ -101,6 +124,25 @@ pub fn build_init2(
                 })
                 .or_default()
                 .push(start + offset);
+        }
+
+        // The handler is set once all the necessary programs have been started.
+        remaining.remove(name);
+        if remaining.is_empty()
+            && let Some(handler) = fetch_handler.take()
+        {
+            let start = memory.len();
+            init_startup::SetProgramsFetchHandlerRequest {
+                tag: (),
+                program: [0; 32],
+            }
+            .encode_into(|bytes| memory.extend_from_slice(bytes));
+            requests.push((Request::SetProgramsFetchHandler, start..memory.len()));
+            // The public key is the last field.
+            public_key_offsets
+                .entry(Some(&handler.name))
+                .or_default()
+                .push(memory.len() - 32);
         }
     }
 
@@ -142,6 +184,16 @@ pub fn build_init2(
     .encode_into(|bytes| {
         program_started_len += i32::try_from(bytes.len()).unwrap_or_else(|_| unreachable!());
     });
+
+    // Same for the successful response to the request that sets the program that fetches the other
+    // ones, except that the length of the response only takes 1 byte.
+    let mut handler_set = Vec::new();
+    init_startup::ProgramsFetchHandlerSet { tag: () }
+        .encode_into(|bytes| handler_set.extend_from_slice(bytes));
+    let handler_set_len = 37 + i32::try_from(handler_set.len()).unwrap_or_else(|_| unreachable!());
+    let Some(handler_set_tag) = handler_set.last_chunk::<8>() else {
+        unreachable!()
+    };
 
     let mut types = wasm_encoder::TypeSection::new();
     // Type of `request`.
@@ -189,11 +241,11 @@ pub fn build_init2(
     // The local 0 contains the length of the last message received.
     let mut main = wasm_encoder::Function::new([(1, wasm_encoder::ValType::I32)]);
     let mut instructions = main.instructions();
-    for (name, request) in &requests {
-        let success_len = if name.is_some() {
-            program_started_len
-        } else {
-            public_key_response_len
+    for (kind, request) in &requests {
+        let success_len = match kind {
+            Request::GetPublicKey => public_key_response_len,
+            Request::Start(_) => program_started_len,
+            Request::SetProgramsFetchHandler => handler_set_len,
         };
         let request_ptr = u32::try_from(request.start)
             .unwrap_or_else(|_| unreachable!())
@@ -235,7 +287,7 @@ pub fn build_init2(
             .if_(wasm_encoder::BlockType::Empty)
             .unreachable()
             .end();
-        if name.is_some() {
+        if let Request::Start(_) = kind {
             // The message ends with the response of the `executor` interface, which ends with a tag
             // of 1 byte then the public key, which takes 34 bytes. Trap if the tag isn't 0, which
             // indicates that the program has been started. Some of the other responses have the
@@ -253,9 +305,32 @@ pub fn build_init2(
                 .end();
         }
 
+        let name = match kind {
+            Request::GetPublicKey => None,
+            Request::Start(name) => Some(*name),
+            Request::SetProgramsFetchHandler => {
+                // All the possible responses only contain a tag, which takes the last 8 bytes of the
+                // message. Trap if it isn't the one that indicates a success.
+                instructions
+                    .i32_const(response_ptr)
+                    .i64_load(wasm_encoder::MemArg {
+                        offset: u64::try_from(success_len - 8).unwrap_or_else(|_| unreachable!()),
+                        align: 0,
+                        target: wasm_encoder::MemArgTarget::Memory(0),
+                        ordering: None,
+                    })
+                    .i64_const(i64::from_le_bytes(*handler_set_tag))
+                    .i64_ne()
+                    .if_(wasm_encoder::BlockType::Empty)
+                    .unreachable()
+                    .end();
+                continue;
+            }
+        };
+
         // In both cases, the public key is the last field of the response, which is itself the last
         // field of the message. It is thus always the last 32 bytes.
-        for offset in public_key_offsets.get(name).into_iter().flatten() {
+        for offset in public_key_offsets.get(&name).into_iter().flatten() {
             let offset = u32::try_from(*offset)
                 .unwrap_or_else(|_| unreachable!())
                 .cast_signed();
