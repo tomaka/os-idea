@@ -3,10 +3,10 @@ This repository contains a prototype for an operating system.
 # Design principles
 
 - Programs are in a cross-platform language (WebAssembly was chosen as it is popular).
-- Programs are isolated on a very fine-grained basis, and privileges are per program and work on a whitelist basis. It must for example be explicitly stated that a web server has access to networking and to which port it has access to, and that it has access to a storage cache and on which path. Programs should not be able to look at what is happening beyond what is explicitly granted to them.
+- Programs are isolated on a very fine-grained basis, and privileges are per program and work on a whitelist basis. It must for example be explicitly stated that a web server has access to networking and to which port it has access, and that it has access to a storage cache and on which path. Programs should not be able to look at what is happening beyond what is explicitly granted to them.
 - It should not matter, except for performance, on which machine a program runs. It should be as easy to connect together programs running on multiple different machines as it is to connect together programs running on the same machine. Technologies such as Kubernetes should not be necessary, as operating systems should have its capabilities built-in.
 - No usernames and passwords. Everything is based on public key cryptography. The only exception is that, for UI purposes, unlocking access to a cryptographic private key might require a password.
-- Network routing should be mostly automatic. Machine identities rely on public key cryptography. Hiding machines behind routers is security by opacity and should not be a thing.
+- Network routing should be mostly automatic. Machine identities rely on public key cryptography. Hiding machines behind routers is security by obscurity and should not be a thing.
 - Distributing programs should not be so difficult.
 
 # AI disclaimer
