@@ -1,5 +1,5 @@
-# Deploys the bootstrap nodes on Scaleway, every time that a commit is pushed to `main`. Nodes whose
-# image hasn't changed are left untouched.
+# Deploys the bootstrap nodes on Scaleway, every time that a commit is pushed to `main` and that the
+# CI has succeeded. Nodes whose image hasn't changed are left untouched.
 #
 # This requires an environment named `bootstrap-nodes` in the settings of the repository. It must
 # only allow the `main` branch, must not have any required reviewer, and must contain these secrets:
@@ -12,23 +12,35 @@
 name: Deploy bootstrap nodes
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Two deployments must never happen at the same time, and must never be interrupted. If several
-# commits are pushed during a deployment, only the latest one is deployed afterwards.
-concurrency:
-  group: deploy-bootstrap-nodes
-  cancel-in-progress: false
-
 jobs:
   deploy:
     name: Deploy
-    if: github.ref == 'refs/heads/main'
+    # `github.sha` is the latest commit of `main`. If it isn't the one that the CI has tested, then
+    # the latest commit is deployed once its own CI has succeeded. The event is checked because the
+    # CI also runs for pull requests coming from the `main` branch of a fork.
+    if: >-
+      github.ref == 'refs/heads/main' && (
+        github.event_name == 'workflow_dispatch' || (
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_sha == github.sha
+        )
+      )
+    # Two deployments must never happen at the same time, and must never be interrupted. If several
+    # commits are ready during a deployment, only the latest one is deployed afterwards. This isn't
+    # set on the whole workflow, as a run that deploys nothing could then replace one that is waiting.
+    concurrency:
+      group: deploy-bootstrap-nodes
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     environment: bootstrap-nodes
     timeout-minutes: 360
