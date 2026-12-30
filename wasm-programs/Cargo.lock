@@ -1277,6 +1277,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tcp-denied"
+version = "0.1.0"
+dependencies = [
+ "interface-bindings",
+ "kernel-bindings",
+]
+
+[[package]]
 name = "test"
 version = "0.1.0"
 dependencies = [

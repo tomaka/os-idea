@@ -1,0 +1,170 @@
+; Makes it possible to open TCP connections to remote machines. Any number of programs can use this
+; interface.
+;
+; This interface only opens connections. It isn't possible to accept the connections that remote
+; machines open.
+;
+; Each direction of a connection is a stream of bytes. How these bytes are split between several
+; messages is irrelevant, and isn't preserved between the two sides of the connection.
+;
+; The messages about the same connection are processed in the order in which they are sent, except
+; that receiving and sending don't wait for each other. The messages about different connections are
+; processed in parallel.
+;
+; All the connections of a program are closed when it terminates.
+;
+; Every message and every response starts with a tag that identifies its type. This tag is the
+; xxHash64, with a seed of 0, of its name in this document.
+
+message =
+    [ connect-request, connect-response ] /
+    [ receive-request, receive-response ] /
+    [ send-request, send-response ] /
+    finish-sending-notification /
+    close-notification
+
+; Identifies a connection in the other messages. Only valid for the program that has opened it. Never
+; reused.
+connection = uint
+
+; Response to a request about a connection that can't be used anymore. Can be because:
+;
+; - The connection has failed, for example because the remote has aborted it or has stopped
+;   responding.
+; - The connection has been closed with `close-notification`, possibly while the request was waiting.
+; - The connection has never existed.
+; - For `send-request`, `finish-sending-notification` has been sent before.
+connection-lost = [
+    tag: 0xb626310d7e27721f,
+]
+
+
+; # Opening
+
+; Opens a connection. Answered once the remote has accepted or refused the connection, or after a
+; duration chosen by the handler if the remote doesn't respond, which can be more than a minute.
+connect-request = [
+    tag: 0x1d80ffd20fde7b21,
+    remote-address: ipv4-address / ipv6-address,
+    remote-port: 1..65535,
+]
+
+ipv4-address = bytes .size 4
+
+ipv6-address = bytes .size 16
+
+connect-response = connected / connect-failure
+
+; The connection is open. It uses resources until `close-notification` is sent, even if the remote
+; closes it.
+connected = [
+    tag: 0xe6fdd1a62d113340,
+    connection: connection,
+]
+
+connect-failure = [
+    tag: 0x430b1b42fe548de7,
+    reason: connect-failure-reason,
+]
+
+connect-failure-reason =
+    connection-refused /
+    unreachable /
+    timed-out /
+    other-failure
+
+; The remote exists, but doesn't accept connections on this port.
+connection-refused = [
+    tag: 0x31704ab90663cc71,
+]
+
+; There is no known way to reach the remote, for example because the machine isn't connected to any
+; network, or isn't allowed to contact this remote.
+unreachable = [
+    tag: 0x2fe2834055a22b9c,
+]
+
+; The remote hasn't responded.
+timed-out = [
+    tag: 0x045953f273e2c734,
+]
+
+; Any other reason, for example too many connections being open.
+other-failure = [
+    tag: 0x241baeb393870ae3,
+]
+
+
+; # Receiving
+
+; Waits until the remote has sent some data, and returns it. If multiple requests are waiting for
+; the same connection, the oldest one is answered first.
+;
+; Data is only taken from the network when there is a request to return it to. If the program stops
+; sending requests, the remote is eventually prevented from sending more.
+receive-request = [
+    tag: 0x6c539aeb5fdda70e,
+    connection: connection,
+]
+
+; If the connection fails, the data that has been received before the failure is still returned, and
+; is followed with `connection-lost`.
+receive-response = received / end-of-data / connection-lost
+
+received = [
+    tag: 0x9c278992276b2d53,
+    ; Follows immediately the data of the previous response. Never empty. The handler chooses how much
+    ; data to return at once.
+    data: bytes,
+]
+
+; The remote has indicated that it won't send anything more, and everything that it has sent has
+; already been returned. All the following requests are answered the same way, unless the connection
+; fails. It is still possible to send data.
+end-of-data = [
+    tag: 0xbbcf4c1a1dc8d509,
+]
+
+
+; # Sending
+
+; Sends some data to the remote, after the data of all the previous requests.
+send-request = [
+    tag: 0xd2ad4f3e85a689e5,
+    connection: connection,
+    ; Can be empty, in which case nothing is sent.
+    data: bytes,
+]
+
+send-response = sent / connection-lost
+
+; The handler has taken all the data, and will transmit it as soon as possible. This doesn't mean
+; that the remote has received it.
+;
+; This response is delayed if the network or the remote is slow. In order to not accumulate data in
+; memory, a program should wait for it before sending much more.
+sent = [
+    tag: 0x9c5af5e01768169d,
+]
+
+; Indicates to the remote that no more data will be sent, after the data of all the previous
+; `send-request`s. It is still possible to receive data. Does nothing if this has already been done, or
+; if the connection doesn't exist.
+finish-sending-notification = [
+    tag: 0xf16da9bbd2f404cf,
+    connection: connection,
+]
+
+
+; # Closing
+
+; Closes a connection, in both directions. Does nothing if the connection doesn't exist.
+;
+; The requests that are waiting are answered with `connection-lost`, and the data of the
+; `send-request`s that haven't been answered yet might not be sent. The data of the ones that have
+; been answered with `sent` is still transmitted. However, if the remote has sent data that hasn't
+; been returned by a `receive-request`, the connection is aborted, and this data can be lost as well.
+close-notification = [
+    tag: 0x62bcba3684fa7690,
+    connection: connection,
+]
