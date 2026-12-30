@@ -2,7 +2,7 @@
 //!
 //! See <https://www.scaleway.com/en/developers/api/>.
 
-use core::{fmt, net::Ipv4Addr, time::Duration};
+use core::{fmt, net::Ipv6Addr, time::Duration};
 use std::{fs, path::Path, thread, time::Instant};
 
 /// Identifies the project that contains everything, and gives access to it.
@@ -203,9 +203,10 @@ impl Client {
         ))
     }
 
-    /// Finds an address of the project that has been reserved through [`Product::Ipam`], and that can
-    /// be used in the zone. This is the kind of address that the console of Scaleway reserves.
-    pub fn find_ipam_ip(&self, ip: Ipv4Addr) -> Result<Option<serde_json::Value>, String> {
+    /// Finds the /64 prefix that contains the given address among the ones of the project that have
+    /// been reserved through [`Product::Ipam`], and that can be used in the zone. This is the kind of
+    /// prefix that the console of Scaleway reserves.
+    pub fn find_ipam_prefix(&self, ip: Ipv6Addr) -> Result<Option<serde_json::Value>, String> {
         for page in 1.. {
             let path = format!(
                 "ips?project_id={}&zonal={}&page_size=100&page={page}",
@@ -218,9 +219,7 @@ impl Client {
             let Some(items) = response["ips"].as_array() else {
                 return Err(format!("GET {path}: unexpected response"));
             };
-            // The addresses are in the CIDR notation.
-            let address = format!("{ip}/32");
-            if let Some(item) = items.iter().find(|item| item["address"] == address) {
+            if let Some(item) = items.iter().find(|item| is_prefix_of(&item["address"], ip)) {
                 return Ok(Some(item.clone()));
             }
             if items.len() < 100 {
@@ -230,15 +229,16 @@ impl Client {
         Ok(None)
     }
 
-    /// Returns all the objects of the project that have the given tag.
+    /// Returns all the objects of the project, or only the ones that have the given tag if there is
+    /// one.
     ///
     /// `collection` is both the name of the collection in the path and in the response, such as
     /// `servers`.
-    pub fn list_with_tag_unordered(
+    pub fn list_unordered(
         &self,
         product: Product,
         collection: &str,
-        tag: &str,
+        tag: Option<&str>,
     ) -> Result<Vec<serde_json::Value>, String> {
         let (project_param, page_size_param) = match product {
             Product::Instance => ("project", "per_page"),
@@ -256,7 +256,12 @@ impl Client {
             let Some(items) = response[collection].as_array() else {
                 return Err(format!("GET {path}: unexpected response"));
             };
-            list.extend(items.iter().filter(|item| has_tag(item, tag)).cloned());
+            list.extend(
+                items
+                    .iter()
+                    .filter(|item| tag.is_none_or(|tag| has_tag(item, tag)))
+                    .cloned(),
+            );
             if items.len() < 100 {
                 break;
             }
@@ -461,4 +466,14 @@ pub fn has_tag(object: &serde_json::Value, tag: &str) -> bool {
     object["tags"]
         .as_array()
         .is_some_and(|tags| tags.iter().any(|t| t == tag))
+}
+
+/// Returns `true` if `prefix` is a string containing a /64 prefix in the CIDR notation, and if this
+/// prefix contains the given address.
+pub fn is_prefix_of(prefix: &serde_json::Value, ip: Ipv6Addr) -> bool {
+    prefix
+        .as_str()
+        .and_then(|prefix| prefix.strip_suffix("/64"))
+        .and_then(|prefix| prefix.parse::<Ipv6Addr>().ok())
+        .is_some_and(|prefix| prefix.segments()[..4] == ip.segments()[..4])
 }

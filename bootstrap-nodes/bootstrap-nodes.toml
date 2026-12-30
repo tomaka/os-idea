@@ -1,6 +1,6 @@
 # List of the bootstrap nodes. See `README.md`.
 
 [[node]]
-ip = "51.15.143.201"
+ip = "2001:bc8:711:c5ca::1"
 port = 7467
 public_key = "376c2c03e573dd6145fd3984fab8d4fe5fccacefac2a578af195d0862fa624b2"
