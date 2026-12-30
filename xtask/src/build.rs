@@ -39,7 +39,6 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cd
 interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
-interface_bindings::interface_bindings_definitions_only!("../interfaces/tcp.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/test.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/udp.cddl");
@@ -50,8 +49,8 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/vulkan.c
 ///
 /// `p2p_private_key` is the Ed25519 private key of the peer-to-peer server, and `p2p_udp_port` the
 /// UDP port that it listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
-/// contacts, and can contain the server itself. `include_graphical` indicates whether to include and
-/// start the `blitz-browser`, `compositor`, and `doom` programs, which are useless on a server.
+/// contacts, and can contain the server itself. `include_graphical` indicates whether to include the
+/// `blitz-browser`, `compositor`, and `doom` programs, which are useless on a server.
 /// Building the same code twice with the same parameters gives the same outputs.
 ///
 /// # Panic
@@ -124,10 +123,10 @@ pub fn build(
 
     // Document that describes the programs to start. It is generated, as the hashes of the programs
     // are only known after they have been built.
-    // `blitz-browser`, `doom`, `http3-test`, and `p2p-bin` also use the interfaces that WASI
-    // functions are converted to.
+    // `http3-test` and `p2p-bin` also use the interfaces that WASI functions are converted to.
     // `init` starts the programs in alphabetical order, after the ones that they depend on.
-    // `blitz-browser` is by far the longest one to compile, and delays the ones that come after it.
+    // `blitz-browser` and `doom` aren't in the list, as `compositor` starts them when the user asks for
+    // it.
     // `p2p-bin` obtains the programs that aren't on the boot disk from the peer-to-peer network, which
     // it only connects to once `p2p-server-starter` has asked it to.
     let mut startup_programs = String::from(
@@ -136,18 +135,6 @@ pub fn build(
     // For each program, its name, the interfaces that are handled by the system, and the interfaces
     // that are handled by another program alongside with the name of that program.
     for (name, system_interfaces, program_interfaces) in [
-        (
-            "blitz-browser",
-            &[
-                random::HASH,
-                realtime_clock::HASH,
-                tcp::HASH,
-                test::HASH,
-                timer::HASH,
-                udp::HASH,
-            ][..],
-            &[(input::HASH, "compositor"), (vulkan::HASH, "compositor")][..],
-        ),
         (
             "compositor",
             &[
@@ -160,11 +147,6 @@ pub fn build(
                 vulkan::HASH,
             ][..],
             &[][..],
-        ),
-        (
-            "doom",
-            &[realtime_clock::HASH, test::HASH, timer::HASH][..],
-            &[(input::HASH, "compositor"), (vulkan::HASH, "compositor")][..],
         ),
         (
             "filesystem-coordinator",
@@ -195,7 +177,7 @@ pub fn build(
         ("test", &[test::HASH][..], &[][..]),
         ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
     ] {
-        if matches!(name, "blitz-browser" | "compositor" | "doom") && !include_graphical {
+        if name == "compositor" && !include_graphical {
             continue;
         }
         let Some((hash, _)) = wasm_programs
