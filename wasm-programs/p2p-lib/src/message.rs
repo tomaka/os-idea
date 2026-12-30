@@ -76,7 +76,7 @@ pub fn provider_signature_payload(
     date_millis: u64,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(b"os-idea p2p-lib provider record\0");
+    out.extend_from_slice(b"redshirt p2p-lib provider record\0");
     out.extend_from_slice(network_id);
     out.extend_from_slice(&hash.0);
     out.extend_from_slice(&date_millis.to_be_bytes());

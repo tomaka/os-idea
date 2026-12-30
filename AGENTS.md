@@ -38,7 +38,7 @@ Compiling the Linux kernel takes a long time. Unless you are modifying the kerne
 List the artifacts of the `main` branch, most recent first. Never use an artifact that comes from a fork:
 
 ```sh
-gh api 'repos/tomaka/os-idea/actions/artifacts?name=kernel-x86_64-uefi&per_page=100' --jq '.artifacts[] | select(.expired | not) | .workflow_run as $run | select($run.head_branch == "main" and $run.head_repository_id == $run.repository_id) | "\(.id) \($run.head_sha)"'
+gh api 'repos/tomaka/redshirt2/actions/artifacts?name=kernel-x86_64-uefi&per_page=100' --jq '.artifacts[] | select(.expired | not) | .workflow_run as $run | select($run.head_branch == "main" and $run.head_repository_id == $run.repository_id) | "\(.id) \($run.head_sha)"'
 ```
 
 Pick the first one whose commit has the same kernel inputs as your working directory, meaning that this command succeeds:
@@ -50,7 +50,7 @@ git diff --quiet <head_sha> -- xtask/linux-*.tar.gz xtask/kernel-builder-Dockerf
 If there is none, the kernel has to be compiled. Otherwise, from the root of the repository:
 
 ```sh
-gh api repos/tomaka/os-idea/actions/artifacts/<id>/zip > /tmp/kernel.zip && \
+gh api repos/tomaka/redshirt2/actions/artifacts/<id>/zip > /tmp/kernel.zip && \
 rm -rf target/kernel/x86_64-uefi && \
 mkdir -p target/kernel && \
 unzip -q /tmp/kernel.zip -d target/kernel/x86_64-uefi && \

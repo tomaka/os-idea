@@ -633,7 +633,7 @@ fn fuzz_rogue_remotes() {
             )
         })
         .collect::<Vec<_>>();
-    let mut protocol = b"os-idea-p2p/1/".to_vec();
+    let mut protocol = b"redshirt/1/".to_vec();
     protocol.extend_from_slice(blake3::Hash::from_bytes(network_id).to_hex().as_bytes());
 
     let blobs = (0..3u8)
