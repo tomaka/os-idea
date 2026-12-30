@@ -117,11 +117,6 @@ pub fn run() -> ! {
     } {
         println!("Failed to mount /dev: {err}");
     }
-    // Requires `/sys` to be mounted.
-    if network::configure() {
-        clock::synchronize();
-    }
-
     // Storage devices can appear a long time after the kernel has started. As nothing works without
     // the boot partition, it is waited for without any time limit.
     let mut next_message = std::time::Instant::now() + core::time::Duration::from_secs(10);
@@ -163,6 +158,29 @@ pub fn run() -> ! {
         )
     } {
         println!("Failed to mount {boot_device:?} at /boot: {err}");
+    }
+
+    // This file only exists on machines that must always have the same address, such as servers.
+    // TODO: this file isn't a good solution; find a better way for a machine to have a stable address,
+    // for example by accepting all the addresses of the prefix that is routed to it, which requires
+    // the `udp` interface to indicate the local address of each datagram
+    let ipv6_address = match std::fs::read_to_string("/boot/ipv6-address.txt") {
+        Ok(address) => match address.trim().parse::<core::net::Ipv6Addr>() {
+            Ok(address) => Some(address),
+            Err(err) => {
+                println!("Invalid /boot/ipv6-address.txt: {err}");
+                None
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            println!("Failed to read /boot/ipv6-address.txt: {err}");
+            None
+        }
+    };
+    // Requires `/sys` and `/proc` to be mounted.
+    if network::configure(ipv6_address) {
+        clock::synchronize();
     }
 
     kernel_modules::load_gpu_modules(

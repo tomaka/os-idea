@@ -102,7 +102,7 @@ pub fn build(
                 .iter()
                 .map(|node| p2p_server_starter::BootstrapNode {
                     public_key: node.public_key,
-                    ip: IpAddr::V4(node.ip),
+                    ip: IpAddr::V6(node.ip),
                     udp_port: node.port,
                 })
                 .collect::<Vec<_>>(),

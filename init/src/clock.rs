@@ -2,7 +2,7 @@
 //!
 //! See [`synchronize`].
 
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Asks NTP servers for the current time, and sets the real-time clock of the kernel accordingly.
 ///
@@ -23,14 +23,19 @@ pub fn synchronize() {
     // client.
     // TODO: use the servers advertised by the DHCP server, if any
     let servers = [
-        Ipv4Addr::new(162, 159, 200, 1),
-        Ipv4Addr::new(162, 159, 200, 123),
-        Ipv4Addr::new(216, 239, 35, 0),
-        Ipv4Addr::new(216, 239, 35, 4),
+        // The socket supports both IPv4 and IPv6, and represents IPv4 addresses this way.
+        Ipv4Addr::new(162, 159, 200, 1).to_ipv6_mapped(),
+        Ipv4Addr::new(162, 159, 200, 123).to_ipv6_mapped(),
+        Ipv4Addr::new(216, 239, 35, 0).to_ipv6_mapped(),
+        Ipv4Addr::new(216, 239, 35, 4).to_ipv6_mapped(),
+        Ipv6Addr::new(0x2606, 0x4700, 0xf1, 0, 0, 0, 0, 1),
+        Ipv6Addr::new(0x2606, 0x4700, 0xf1, 0, 0, 0, 0, 0x123),
+        Ipv6Addr::new(0x2001, 0x4860, 0x4806, 0, 0, 0, 0, 0),
+        Ipv6Addr::new(0x2001, 0x4860, 0x4806, 4, 0, 0, 0, 0),
     ]
-    .map(|address| SocketAddr::new(IpAddr::V4(address), 123));
+    .map(|address| SocketAddr::from((address, 123)));
 
-    let socket = match std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+    let socket = match std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) {
         Ok(socket) => socket,
         Err(err) => {
             println!("Failed to create the NTP socket: {err}");
@@ -148,7 +153,7 @@ pub fn synchronize() {
         Ok(_) => println!(
             "Clock set to {} seconds after 1970 by the NTP server {}",
             unix_time.as_secs(),
-            server.ip()
+            server.ip().to_canonical()
         ),
         Err(err) => println!("Failed to set the clock: {err}"),
     }

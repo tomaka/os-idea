@@ -3,6 +3,7 @@
 //! See [`configure`].
 
 use alloc::{string::String, vec::Vec};
+use core::net::Ipv6Addr;
 use std::os::fd::AsRawFd as _;
 
 /// Mirror of the `sockaddr_in` structure of the Linux kernel.
@@ -40,6 +41,17 @@ struct IfReqAddress {
     address: SockAddrIn,
     /// Rest of the union.
     padding: [u8; 8],
+}
+
+/// Mirror of the `in6_ifreq` structure of the Linux kernel.
+#[repr(C)]
+struct In6IfReq {
+    /// The address.
+    address: [u8; 16],
+    /// Number of bits of the address that are common to all the machines of the network.
+    prefix_len: u32,
+    /// Index of the interface.
+    interface_index: i32,
 }
 
 /// Mirror of the `rtentry` structure of the Linux kernel, on 64-bit platforms.
@@ -90,11 +102,16 @@ struct DhcpClient {
 /// and are taken into account when they do. This function only gives up and returns `false` after
 /// two minutes, even if there is no Ethernet interface at all.
 ///
-/// IPv6 addresses don't need anything more than bringing the interfaces up, as the kernel
-/// configures them by itself when a router advertises itself.
+/// If `ipv6_address` is `None`, IPv6 addresses don't need anything more than bringing the interfaces
+/// up, as the kernel configures them by itself when a router advertises itself. If it is `Some`, it
+/// is assigned to all the Ethernet interfaces, and is the only IPv6 address that they have apart from
+/// the link-local ones. The routes are still the ones that the router advertises.
 ///
-/// Requires `/sys` to be mounted. Errors are printed and otherwise ignored, except for the ones
-/// concerning the loopback interface.
+/// If a public IPv6 address is usable but no DHCP server has been found ten seconds later, the
+/// network is assumed to only support IPv6, and this function returns `true` as well.
+///
+/// Requires `/sys` and `/proc` to be mounted. Errors are printed and otherwise ignored, except for
+/// the ones concerning the loopback interface.
 ///
 /// # Panic
 ///
@@ -103,7 +120,7 @@ struct DhcpClient {
 // ignored
 // TODO: do this in the background rather than delaying the start of the programs
 #[must_use]
-pub fn configure() -> bool {
+pub fn configure(ipv6_address: Option<Ipv6Addr>) -> bool {
     let mut dhcp_clients = Vec::<DhcpClient>::new();
     // Names of the interfaces that don't need to be considered again: the ones that are in
     // `dhcp_clients`, the loopback interface, and the ones that can't be used.
@@ -113,6 +130,8 @@ pub fn configure() -> bool {
 
     let deadline = std::time::Instant::now() + core::time::Duration::from_secs(120);
     let mut next_message = std::time::Instant::now() + core::time::Duration::from_secs(10);
+    // When to stop looking for a DHCP server, if a public IPv6 address is usable.
+    let mut ipv6_only_deadline = None::<std::time::Instant>;
     let mut receive_buffer = [0u8; 2048];
 
     // Exchange DHCP messages until a server acknowledges an address. `client_index` is the
@@ -126,6 +145,28 @@ pub fn configure() -> bool {
                 println!("No DHCP server found");
             }
             return false;
+        }
+        if let Some(ipv6_only_deadline) = ipv6_only_deadline {
+            if now >= ipv6_only_deadline {
+                println!("No DHCP server found, only IPv6 is available");
+                return true;
+            }
+        } else if std::fs::read_to_string("/proc/net/if_inet6").is_ok_and(|addresses| {
+            // Each line contains the address as 32 hexadecimal digits, then the index of the
+            // interface, the length of the prefix, the scope, and the flags, in hexadecimal, and
+            // the name of the interface. Public addresses are in `2000::/3`. An address has the
+            // flag `0x40` (tentative) until the link is up and the address is known to be unique,
+            // and `0x08` if it isn't.
+            addresses.lines().any(|line| {
+                line.starts_with(['2', '3'])
+                    && line
+                        .split_whitespace()
+                        .nth(4)
+                        .and_then(|flags| u32::from_str_radix(flags, 16).ok())
+                        .is_some_and(|flags| flags & (0x40 | 0x08) == 0)
+            })
+        }) {
+            ipv6_only_deadline = Some(now + core::time::Duration::from_secs(10));
         }
         if now >= next_message {
             next_message = now + core::time::Duration::from_secs(10);
@@ -183,6 +224,17 @@ pub fn configure() -> bool {
                 Err(err) => panic!("Failed to create a socket to configure `{name}`: {err}"),
             };
 
+            // The kernel must not add other addresses to the one that was asked for, as it might
+            // otherwise use them as the source of the datagrams that it sends. This is done before
+            // the interface is up, and thus before any router can advertise itself.
+            if ipv6_address.is_some()
+                && !is_loopback
+                && let Err(err) =
+                    std::fs::write(format!("/proc/sys/net/ipv6/conf/{name}/autoconf"), "0")
+            {
+                println!("Failed to disable the automatic IPv6 addresses of {name}: {err}");
+            }
+
             // Bring the interface up. Interfaces are down by default, in which case even datagrams
             // sent to `::1` or `127.0.0.1` aren't delivered.
             let mut request = IfReqFlags {
@@ -225,6 +277,51 @@ pub fn configure() -> bool {
             }
             if is_loopback {
                 continue;
+            }
+
+            if let Some(ipv6_address) = ipv6_address {
+                // SAFETY: creating a socket doesn't affect the memory of this program.
+                let outcome = unsafe {
+                    syscalls::syscall!(
+                        syscalls::Sysno::socket,
+                        10usize,            // AF_INET6
+                        2usize | 0o2000000, // SOCK_DGRAM | SOCK_CLOEXEC
+                        0usize
+                    )
+                }
+                .map_err(|err| alloc::string::ToString::to_string(&err))
+                .and_then(|fd| {
+                    let fd = i32::try_from(fd).unwrap_or_else(|_| unreachable!());
+                    // SAFETY: `fd` is a newly-created file descriptor that nothing else owns.
+                    let socket = unsafe {
+                        <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd)
+                    };
+                    let interface_index = std::fs::read_to_string(sysfs_directory.join("ifindex"))
+                        .map_err(|err| alloc::string::ToString::to_string(&err))?
+                        .trim()
+                        .parse::<i32>()
+                        .map_err(|err| alloc::string::ToString::to_string(&err))?;
+                    let request = In6IfReq {
+                        address: ipv6_address.octets(),
+                        // The other addresses of the network are reached through the router.
+                        prefix_len: 128,
+                        interface_index,
+                    };
+                    // SAFETY: `request` is a valid `in6_ifreq` structure.
+                    unsafe {
+                        syscalls::syscall!(
+                            syscalls::Sysno::ioctl,
+                            socket.as_raw_fd(),
+                            0x8916usize, // SIOCSIFADDR
+                            &raw const request
+                        )
+                    }
+                    .map_err(|err| alloc::string::ToString::to_string(&err))
+                });
+                match outcome {
+                    Ok(_) => println!("Network interface {name}: address {ipv6_address}"),
+                    Err(err) => println!("Failed to set the IPv6 address of {name}: {err}"),
+                }
             }
 
             // The file contains the MAC address in the form `01:23:45:67:89:ab`.

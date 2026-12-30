@@ -1,5 +1,5 @@
 use crate::{Architecture, BootMethod, Target};
-use core::{fmt, iter};
+use core::{fmt, iter, net::Ipv6Addr};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -22,7 +22,11 @@ pub const CACHES_VOLUME_ID: u32 = 0x9d3f_61c7;
 ///   content of `gpu_firmware_dir` in `firmware`.
 /// - Then, the base image is copied to `disk_image_path`, and the programs compiled from this
 ///   repository are added to the copy: the `initramfs.cpio.gz` containing `init`,
-///   `startup-programs.toml`, `gpu/init-gpu-helper`, and the Wasm programs at the root.
+///   `startup-programs.toml`, `gpu/init-gpu-helper`, the Wasm programs at the root, and
+///   `ipv6-address.txt` if `ipv6_address` is `Some`.
+///
+/// `ipv6_address` is the only public IPv6 address that the machine uses. If `None`, it uses the ones
+/// that are configured automatically.
 ///
 /// With UEFI, the kernel is at `EFI/BOOT/BOOTX64.EFI` or `EFI/BOOT/BOOTAA64.EFI` depending on the
 /// architecture. On the Raspberry Pis, it is at `kernel8.img`, the image also contains the
@@ -50,6 +54,7 @@ pub fn build_disk_image(
     device_trees: Vec<PathBuf>,
     init_program_path: impl AsRef<Path>,
     startup_programs: String,
+    ipv6_address: Option<Ipv6Addr>,
     gpu_helper_path: impl AsRef<Path>,
     gpu_libraries_dir: impl AsRef<Path>,
     gpu_firmware_dir: impl AsRef<Path>,
@@ -183,6 +188,12 @@ pub fn build_disk_image(
             FileContent::HostFile(gpu_helper_path.as_ref().to_path_buf()),
         ),
     ];
+    if let Some(ipv6_address) = ipv6_address {
+        programs.push((
+            String::from("ipv6-address.txt"),
+            FileContent::Memory(ipv6_address.to_string().into_bytes()),
+        ));
+    }
     if target.boot_method() == BootMethod::RaspberryPi {
         // `arm_64bit` is necessary for the models that start in 32-bit mode by default.
         // `followkernel` loads the initramfs right after the kernel in memory. `upstream_kernel`

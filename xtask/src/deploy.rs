@@ -8,10 +8,14 @@
 //! Importing an image as a snapshot requires uploading it to a bucket first. As the image contains
 //! the private key of the node, it is deleted from the bucket as soon as it has been imported.
 //!
-//! The IP addresses are neither reserved nor released.
+//! The IP addresses are neither reserved nor released. What is reserved is a /64 prefix, which is
+//! entirely routed to the Instance that it is attached to. Scaleway expects each Instance to use the
+//! address of this prefix that is derived from its MAC address, which is different for each
+//! Instance. As the address of a node must never change, the image of the node is instead
+//! responsible for configuring the address, which can be any address of the prefix.
 
-use crate::scaleway::{Client, ObjectStorageRequest, Product, has_tag};
-use core::{fmt, net::Ipv4Addr};
+use crate::scaleway::{Client, ObjectStorageRequest, Product, has_tag, is_prefix_of};
+use core::{fmt, net::Ipv6Addr};
 use serde_json::json;
 use std::{fs, path::PathBuf};
 
@@ -21,9 +25,10 @@ mod tests;
 /// Node that must be running after the deployment.
 #[derive(Debug, Clone)]
 pub struct Node {
-    /// Reserved IP address of the node.
-    pub ip: Ipv4Addr,
-    /// Path to the disk image of the node, in the qcow2 format.
+    /// IP address of the node. The /64 prefix that contains it must be reserved.
+    pub ip: Ipv6Addr,
+    /// Path to the disk image of the node, in the qcow2 format. The system that it contains must
+    /// configure `ip` by itself.
     pub image_path: PathBuf,
 }
 
@@ -43,11 +48,11 @@ pub struct Plan {
 #[derive(Debug)]
 enum Change {
     /// The Instance exists and is up to date, but isn't running.
-    Start { ip: Ipv4Addr, server_id: String },
+    Start { ip: Ipv6Addr, server_id: String },
     /// Create a node, after having deleted the Instances in `replaced_servers`.
     Create {
-        ip: Ipv4Addr,
-        /// Identifier of the IP address.
+        ip: Ipv6Addr,
+        /// Identifier of the prefix that contains the IP address.
         ip_id: String,
         image_path: PathBuf,
         /// See [`image_tag`].
@@ -98,42 +103,49 @@ impl fmt::Display for Plan {
 
 /// Compares what is running with the given nodes. Doesn't modify anything.
 ///
-/// The nodes must all have different IP addresses.
+/// The IP addresses of the nodes must all be in different /64 prefixes.
 pub fn plan(client: &Client, instance_type: &str, nodes: &[Node]) -> Result<Plan, String> {
     let servers =
-        client.list_with_tag_unordered(Product::Instance, "servers", "redshirt-bootstrap")?;
+        client.list_unordered(Product::Instance, "servers", Some("redshirt-bootstrap"))?;
+    let reserved_ips = client.list_unordered(Product::Instance, "ips", None)?;
     let mut changes = Vec::new();
     let mut remaining_servers = servers.iter().collect::<Vec<_>>();
 
     for node in nodes {
         let ip = node.ip;
-        // An address that was reserved through IPAM is absent from the API of the Instances, at least
+        // A prefix that was reserved through IPAM is absent from the API of the Instances, at least
         // until it is attached to one. Its identifier is the same in both.
-        let ip_response = client.get(Product::Instance, &format!("ips/{ip}"))?;
-        let (ip_object, attached_to) = match ip_response.map(|mut response| response["ip"].take()) {
-            Some(mut ip_object) if ip_object["project"] == client.project_id() => {
-                let attached_to = ip_object["server"].take();
-                (ip_object, attached_to)
-            }
-            _ => {
-                let Some(mut ip_object) = client.find_ipam_ip(ip)? else {
+        let reserved_ip = reserved_ips
+            .iter()
+            .find(|reserved_ip| is_prefix_of(&reserved_ip["prefix"], ip));
+        let (ip_id, attached_to) = match reserved_ip {
+            Some(ip_object) => (string_field(ip_object, "id")?, ip_object["server"].clone()),
+            None => {
+                let Some(mut ip_object) = client.find_ipam_prefix(ip)? else {
                     return Err(format!(
-                        "the IP address {ip} isn't reserved in this zone of the project"
+                        "the /64 prefix of the IP address {ip} isn't reserved in this zone of the \
+                         project"
                     ));
                 };
-                let attached_to = ip_object["resource"].take();
-                (ip_object, attached_to)
+                (
+                    string_field(&ip_object, "id")?,
+                    ip_object["resource"].take(),
+                )
             }
         };
-        // The Instances are the reference, as the format of `attached_to` depends on the API.
+        // The Instances are the reference, as the format of `attached_to` depends on the API. Their
+        // list of addresses contains the one derived from the MAC address, rather than the prefix.
         let attached_server = servers.iter().find(|server| {
             server["public_ips"]
                 .as_array()
-                .is_some_and(|ips| ips.iter().any(|i| i["address"] == ip.to_string()))
+                .into_iter()
+                .flatten()
+                .filter_map(|address| address["address"].as_str()?.parse::<Ipv6Addr>().ok())
+                .any(|address| address.segments()[..4] == ip.segments()[..4])
         });
         if !attached_to.is_null() && attached_server.is_none() {
             return Err(format!(
-                "the IP address {ip} is attached to {}, which isn't a bootstrap node",
+                "the prefix of the IP address {ip} is attached to {}, which isn't a bootstrap node",
                 attached_to["name"]
             ));
         }
@@ -164,7 +176,7 @@ pub fn plan(client: &Client, instance_type: &str, nodes: &[Node]) -> Result<Plan
             }
             _ => changes.push(Change::Create {
                 ip,
-                ip_id: string_field(&ip_object, "id")?,
+                ip_id,
                 image_path: node.image_path.clone(),
                 image_tag,
                 instance_type: String::from(instance_type),
@@ -215,7 +227,8 @@ pub fn apply(client: &Client, plan: Plan) -> Result<(), String> {
                 instance_type,
                 replaced_servers,
             } => {
-                let name = format!("redshirt-{ip}");
+                // Colons aren't valid in host names, which Scaleway derives from the names.
+                let name = format!("redshirt-{ip}").replace(':', "-");
                 let tags = json!(["redshirt-bootstrap", format!("ip={ip}"), image_tag]);
 
                 println!("{ip}: uploading the image");
@@ -324,11 +337,10 @@ fn list_leftovers(client: &Client) -> Result<(Vec<String>, Vec<String>), String>
     // The servers are listed last. Volumes that get attached in the meanwhile thus aren't
     // considered as leftovers.
     let snapshots =
-        client.list_with_tag_unordered(Product::Block, "snapshots", "redshirt-bootstrap")?;
-    let volumes =
-        client.list_with_tag_unordered(Product::Block, "volumes", "redshirt-bootstrap")?;
+        client.list_unordered(Product::Block, "snapshots", Some("redshirt-bootstrap"))?;
+    let volumes = client.list_unordered(Product::Block, "volumes", Some("redshirt-bootstrap"))?;
     let servers =
-        client.list_with_tag_unordered(Product::Instance, "servers", "redshirt-bootstrap")?;
+        client.list_unordered(Product::Instance, "servers", Some("redshirt-bootstrap"))?;
 
     let (used_volumes, unused_volumes) = volumes.iter().partition::<Vec<_>, _>(|volume| {
         servers
