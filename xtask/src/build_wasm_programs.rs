@@ -81,6 +81,7 @@ pub fn build_wasm_programs_unordered(
         "http3-test",
         "p2p-bin",
         "test",
+        "udp-denied",
         "udp-test",
     ]
     .into_iter()
