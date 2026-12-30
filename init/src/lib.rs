@@ -160,6 +160,9 @@ pub fn run() -> ! {
     }
 
     // This file only exists on machines that must always have the same address, such as servers.
+    // TODO: this file isn't a good solution; find a better way for a machine to have a stable address,
+    // for example by accepting all the addresses of the prefix that is routed to it, which requires
+    // the `udp` interface to indicate the local address of each datagram
     let ipv6_address = match std::fs::read_to_string("/boot/ipv6-address.txt") {
         Ok(address) => match address.trim().parse::<core::net::Ipv6Addr>() {
             Ok(address) => Some(address),
