@@ -30,6 +30,7 @@
 - Avoid using lazy initialization (such as `std::sync::OnceLock` or the `lazy-static` crate) as much as possible. Prefer performing the initialization actively and passing the outcome as parameter.
 - Avoid saving closures in local variables. Only use closures when passed as function parameter.
 - All parameters passed to functions must have valid invariants. An object whose internal state is invalid must never be passed as parameter to a function.
+- When the code has a known flaw, such as a bug, a missing feature, an unhandled edge case, or a temporary workaround, add a `TODO` or `FIXME` comment next to the relevant code that explains the flaw.
 
 ## Downloading the compiled kernel
 
