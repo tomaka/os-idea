@@ -36,6 +36,7 @@ Standard interfaces:
 - **TCP/IP**: Open TCP or UDP connections. Used by the core system, but shouldn't be used directly by programs unless when interacting with legacy software.
 - **Link**: Opens and maintains links to other programs identified by their public key.
 - **Cache**: Key-value store, where entries can disappear spontaneously.
+- **Persistent storage**: Files and directories that never disappear spontaneously. They are grouped in vaults, each identified by a public key and a message, and opening a vault requires a signature of the message.
 - other...
 
 Typical programs:
