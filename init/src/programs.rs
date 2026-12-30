@@ -11,15 +11,17 @@
 //! The messages that `init` exchanges with the handler of `content-address-fetch` go through an
 //! external program registered in the executor with the public key of `init`.
 //!
-//! The user is expected to call [`Programs::make_progress`] regularly, to pass
+//! The user is expected to call [`Programs::make_progress`] after calling any other function, to
+//! load and compile the programs returned by [`Programs::next_program_to_prepare`], to pass
 //! the events of the `executor` interface, to send the responses that are returned, and to call
 //! [`Programs::on_message_ready`] when the executor generates
 //! [`executor::RunOutcome::ExternalMessageReady`].
 
 use crate::{
     alloc_mmap::Mmap,
+    compiler::{PrepareProgramError, PreparedProgram, ProgramToPrepare},
     executor_interface::{
-        ExecutorInterface, InvalidMessage, LoadProgramError, Response,
+        ExecutorInterface, FetchProgramError, InvalidMessage, Response,
         bindings::executor as executor_bindings,
     },
 };
@@ -172,34 +174,18 @@ impl Programs {
         self.executor_interface.user_terminated(executor, user);
     }
 
-    /// Starts one of the programs of the document that haven't been started yet and whose handlers
+    /// Requests to start the programs of the document that haven't been started yet and whose handlers
     /// have all been started, sets the handler of the `content-address-fetch` interface if it is
     /// ready, then starts fetching the programs that have been found to be missing.
     ///
     /// Must be called after initialization and after calling the other functions, although not
-    /// necessarily immediately. Returns `true` if
-    /// it must be called again even if nothing else happens in the meantime.
-    ///
-    /// Only one program is started at a time because compiling a program can take a long time. The
-    /// programs that have already been started can be executed between two calls.
-    ///
-    /// `load_program` is called at most once, in order to obtain the Wasm code of the program that has
-    /// the given hash. If it returns [`LoadProgramError::NotFound`], the program is fetched through the
-    /// `content-address-fetch` interface, as soon as its handler is set.
+    /// necessarily immediately. Programs can then be returned by
+    /// [`Programs::next_program_to_prepare`].
     ///
     /// A program that fails to start doesn't prevent the other ones from starting, except for the
     /// ones that use it as a handler.
-    ///
-    /// # Panic
-    ///
-    /// Panics if the kernel fails to provide random bytes, which can't happen on the kernels that
-    /// this program runs on.
-    pub fn make_progress(
-        &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
-        load_program: impl FnOnce(&[u8; 32]) -> Result<Vec<u8>, LoadProgramError>,
-    ) -> bool {
-        let mut must_call_again = false;
+    pub fn make_progress(&mut self, executor: &executor::Executor<Mmap, Mmap, Mmap>) {
+        // A program is always found after its handlers.
         for index in 0..self.startup_programs.len() {
             let program = &self.startup_programs[index];
             if program.state != StartupProgramState::WaitingForHandlers {
@@ -250,7 +236,6 @@ impl Programs {
                     // `u32::MAX` programs don't fit in memory.
                     u32::try_from(index).unwrap_or_else(|_| unreachable!()),
                     &request,
-                    load_program,
                 )
                 .unwrap_or_else(|InvalidMessage| unreachable!());
             for response in responses {
@@ -259,8 +244,6 @@ impl Programs {
                     unreachable!()
                 };
             }
-            must_call_again = true;
-            break;
         }
 
         if let Some(handler) = &self.pending_fetch_handler {
@@ -310,20 +293,39 @@ impl Programs {
                 },
             );
         }
-
-        must_call_again
     }
 
-    /// Must be called when a user sends a request on the `executor` interface. See
-    /// [`ExecutorInterface::request`].
+    /// Returns a program that must be loaded and compiled, or `None` if there isn't any. See
+    /// [`ExecutorInterface::next_program_to_prepare`].
+    #[inline]
+    pub fn next_program_to_prepare(&mut self) -> Option<ProgramToPrepare> {
+        self.executor_interface.next_program_to_prepare()
+    }
+
+    /// Must be called when a program returned by [`Programs::next_program_to_prepare`] is ready to be
+    /// started, or can't be. Returns the response to a request, if any. See
+    /// [`ExecutorInterface::prepare_finished`].
     ///
-    /// If `load_program` returns [`LoadProgramError::NotFound`], the program is fetched through the
+    /// In case of [`PrepareProgramError::NotFound`], the program is fetched through the
     /// `content-address-fetch` interface, as soon as its handler is set.
     ///
     /// # Panic
     ///
-    /// Panics if the kernel fails to provide random bytes, which can't happen on the kernels that
-    /// this program runs on.
+    /// Panics if the identifier is invalid.
+    pub fn prepare_finished(
+        &mut self,
+        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        start_id: u32,
+        outcome: Result<PreparedProgram, PrepareProgramError>,
+    ) -> Option<Response> {
+        let response = self
+            .executor_interface
+            .prepare_finished(executor, start_id, outcome)?;
+        self.process_response(response)
+    }
+
+    /// Must be called when a user sends a request on the `executor` interface. See
+    /// [`ExecutorInterface::request`].
     #[inline]
     pub fn request(
         &mut self,
@@ -331,10 +333,9 @@ impl Programs {
         sender: [u8; 32],
         id: u32,
         message: &[u8],
-        load_program: impl FnOnce(&[u8; 32]) -> Result<Vec<u8>, LoadProgramError>,
     ) -> Result<Vec<Response>, InvalidMessage> {
         self.executor_interface
-            .request(executor, sender, id, message, load_program)
+            .request(executor, sender, id, message)
     }
 
     /// Processes the messages delivered to the given external program, and returns the responses to
@@ -373,7 +374,7 @@ impl Programs {
                 }
                 program_mailbox::DeliveryKind::HandlerTerminated { id } => {
                     println!("Failed to fetch a program: the program that fetches has terminated");
-                    (id, Err(LoadProgramError::NotFound))
+                    (id, Err(FetchProgramError::NotFound))
                 }
                 // No program can use `init` as a handler through the executor.
                 program_mailbox::DeliveryKind::Notification { .. }
@@ -382,10 +383,7 @@ impl Programs {
                 | program_mailbox::DeliveryKind::UserTerminated => unreachable!(),
             };
             self.fetches.remove(&id);
-            if let Some(response) = self
-                .executor_interface
-                .fetch_finished(executor, id, outcome)
-            {
+            if let Some(response) = self.executor_interface.fetch_finished(id, outcome) {
                 responses.extend(self.process_response(response));
             }
         }
@@ -429,7 +427,7 @@ impl Programs {
         executor: &executor::Executor<Mmap, Mmap, Mmap>,
         fetch_id: u32,
         response: &[u8],
-    ) -> Option<Result<Vec<u8>, LoadProgramError>> {
+    ) -> Option<Result<Vec<u8>, FetchProgramError>> {
         let Some(fetch) = self.fetches.get_mut(&fetch_id) else {
             panic!("no such fetch")
         };
@@ -451,12 +449,12 @@ impl Programs {
                         Ok(core::mem::take(&mut fetch.wasm))
                     } else {
                         println!("Failed to fetch a program: truncated payload");
-                        Err(LoadProgramError::NotFound)
+                        Err(FetchProgramError::NotFound)
                     });
                 }
                 _ => {
                     println!("Failed to fetch a program: invalid content-address-fetch response");
-                    result = Err(LoadProgramError::NotFound);
+                    result = Err(FetchProgramError::NotFound);
                 }
             }
             handler_fetch_id
@@ -468,20 +466,20 @@ impl Programs {
             }) = content_address_fetch::FetchStarted::decode(response)
             else {
                 println!("Failed to fetch a program: invalid content-address-fetch response");
-                return Some(Err(LoadProgramError::NotFound));
+                return Some(Err(FetchProgramError::NotFound));
             };
             // The programs are entirely loaded in memory before being compiled.
             match usize::try_from(payload_length) {
                 Ok(len) if fetch.wasm.try_reserve_exact(len).is_ok() => {
                     fetch.started = Some((handler_fetch_id, len));
                 }
-                _ => result = Err(LoadProgramError::OutOfMemory),
+                _ => result = Err(FetchProgramError::OutOfMemory),
             }
             handler_fetch_id
         };
 
         if self.executor_interface.is_fetch_cancelled(fetch_id) {
-            result = Err(LoadProgramError::NotFound);
+            result = Err(FetchProgramError::NotFound);
         }
 
         let mut message = Vec::new();
@@ -535,7 +533,10 @@ impl Programs {
 
 #[cfg(test)]
 mod tests {
-    use super::{LoadProgramError, Programs, StartupProgramState, executor_bindings};
+    use super::{
+        Mmap, PrepareProgramError, Programs, Response, StartupProgramState, executor_bindings,
+    };
+    use crate::compiler::prepare_program;
     use alloc::{collections::BTreeMap, format, vec::Vec};
     use startup_programs_document::{Binding, Document, Handler, Program, ProgramsFetchHandler};
 
@@ -547,6 +548,28 @@ mod tests {
     #[test]
     fn fuzz() {
         const PUBLIC_KEY: [u8; 32] = [0xff; 32];
+
+        /// Starts everything that can be started, and returns the responses to send. All the programs
+        /// that are on the disk contain `wasm` and have a hash whose first byte is `0xdd`.
+        fn start_all(
+            programs: &mut Programs,
+            executor: &executor::Executor<Mmap, Mmap, Mmap>,
+            wasm: &[u8],
+        ) -> Vec<Response> {
+            let mut responses = Vec::new();
+            loop {
+                programs.make_progress(executor);
+                let Some(program) = programs.next_program_to_prepare() else {
+                    break responses;
+                };
+                let start_id = program.id;
+                let outcome = prepare_program(program, |hash| match hash[0] {
+                    0xdd => Ok(wasm.to_vec()),
+                    _ => Err(PrepareProgramError::NotFound),
+                });
+                responses.extend(programs.prepare_finished(executor, start_id, outcome));
+            }
+        }
 
         /// Program of the document.
         struct Startup {
@@ -818,10 +841,7 @@ mod tests {
             );
             let executor = executor_builder.build();
             let mut programs = Programs::new(PUBLIC_KEY, &document);
-            while programs.make_progress(&executor, |hash| match hash[0] {
-                0xdd => Ok(handler_wasm.to_vec()),
-                _ => Err(LoadProgramError::NotFound),
-            }) {}
+            assert!(start_all(&mut programs, &executor, &handler_wasm).is_empty());
             assert_eq!(programs.fetch_handler_set, fetch_handler_set);
             assert!(programs.pending_fetch_handler.is_none() || !fetch_handler_set);
             for program in &programs.startup_programs {
@@ -864,14 +884,11 @@ mod tests {
                             )])),
                         }
                         .encode_into(|bytes| request.extend_from_slice(bytes));
-                        let Ok(responses) =
-                            programs.request(&executor, user, id, &request, |hash| {
-                                assert_eq!(*hash, [0xdd; 32]);
-                                Ok(handler_wasm.to_vec())
-                            })
-                        else {
+                        let Ok(responses) = programs.request(&executor, user, id, &request) else {
                             panic!()
                         };
+                        assert!(responses.is_empty());
+                        let responses = start_all(&mut programs, &executor, &handler_wasm);
                         assert_eq!(responses.len(), 1);
                         assert_eq!((responses[0].requester, responses[0].id), (user, id));
                         assert!(
@@ -892,14 +909,11 @@ mod tests {
                             interfaces: executor_bindings::Interfaces(BTreeMap::new()),
                         }
                         .encode_into(|bytes| request.extend_from_slice(bytes));
-                        let Ok(responses) =
-                            programs.request(&executor, user, id, &request, |hash| {
-                                assert_eq!(*hash, [behavior; 32]);
-                                Err(LoadProgramError::NotFound)
-                            })
-                        else {
+                        let Ok(responses) = programs.request(&executor, user, id, &request) else {
                             panic!()
                         };
+                        assert!(responses.is_empty());
+                        let responses = start_all(&mut programs, &executor, &handler_wasm);
                         assert!(responses.is_empty());
                         if fetch_handler_set {
                             missing.push((Some(user), id, behavior));
@@ -928,9 +942,7 @@ mod tests {
                             )])),
                         }
                         .encode_into(|bytes| request.extend_from_slice(bytes));
-                        let Ok(responses) =
-                            programs.request(&executor, user, id, &request, |_| panic!())
-                        else {
+                        let Ok(responses) = programs.request(&executor, user, id, &request) else {
                             panic!()
                         };
                         assert_eq!(responses.len(), 1);
@@ -950,9 +962,7 @@ mod tests {
                             interfaces: executor_bindings::Interfaces(BTreeMap::new()),
                         }
                         .encode_into(|bytes| request.extend_from_slice(bytes));
-                        let Ok(responses) =
-                            programs.request(&executor, user, id, &request, |_| panic!())
-                        else {
+                        let Ok(responses) = programs.request(&executor, user, id, &request) else {
                             panic!()
                         };
                         assert_eq!(responses.len(), 1);
@@ -964,7 +974,7 @@ mod tests {
                         assert!(!response.success);
                         assert!(
                             programs
-                                .request(&executor, user, id, &request[1..], |_| panic!())
+                                .request(&executor, user, id, &request[1..])
                                 .is_err()
                         );
                     }
@@ -980,7 +990,8 @@ mod tests {
                 }
 
                 // Everything that can be started has already been started.
-                assert!(!programs.make_progress(&executor, |_| panic!()));
+                programs.make_progress(&executor);
+                assert!(programs.next_program_to_prepare().is_none());
 
                 // The events of the executor are often processed late.
                 if random[4] >= 56 {
@@ -993,10 +1004,11 @@ mod tests {
                 loop {
                     // The programs that are fetched terminate as soon as they are executed, and the
                     // ones that use them must have been started before that.
-                    while programs.make_progress(&executor, |hash| match hash[0] {
-                        0xdd => Ok(handler_wasm.to_vec()),
-                        _ => Err(LoadProgramError::NotFound),
-                    }) {}
+                    for response in start_all(&mut programs, &executor, &handler_wasm) {
+                        let previous =
+                            responses.insert((response.requester, response.id), response.message);
+                        assert!(previous.is_none());
+                    }
                     match executor.run() {
                         executor::RunOutcome::Idle => break,
                         executor::RunOutcome::ExternalMessageReady { program } => {

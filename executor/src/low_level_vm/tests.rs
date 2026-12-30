@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use super::{Builder, Error, Instance, Module, RunOutcome, Trap, Value};
+use super::{Builder, CompilationBuffers, Error, Instance, Module, RunOutcome, Trap, Value};
 use crate::test_alloc_mmap::Mmap;
 
 #[test]
@@ -1425,4 +1425,141 @@ fn random_atomic_operations() {
             }
         }
     }
+}
+
+/// Compiles random modules on multiple CPU cores at once, and checks that the outcome is the same as
+/// when compiling them on a single core.
+#[test]
+fn random_parallel_compilation() {
+    // State of the xorshift random number generator.
+    let mut rng = 0x2545_f491_4f6c_dd1du64;
+    let mut num_errors = 0;
+    // The buffers are reused between modules, including after an error.
+    let mut buffers = [const { None::<CompilationBuffers> }; 8];
+
+    for _ in 0..30 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let num_functions = 1 + usize::try_from(rng % 60).unwrap_or_else(|_| unreachable!());
+        // Function whose body is invalid, if any.
+        let invalid = usize::try_from((rng >> 8) % 100).unwrap_or_else(|_| unreachable!());
+        let num_threads = 1 + usize::try_from((rng >> 32) % 8).unwrap_or_else(|_| unreachable!());
+
+        // Each function adds multiple small constants, then optionally adds the value returned by one
+        // of the functions that follow it. Generated from the last to the first.
+        let mut bodies = Vec::<Vec<u8>>::new();
+        let mut values = Vec::<i32>::new();
+        for index in (0..num_functions).rev() {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let random = rng.to_le_bytes();
+            let constant = random[0] % 64;
+            let num_adds = usize::from(random[1] % 64) >> (random[2] % 6);
+            let mut value = i32::from(constant);
+            // No local, then `i32.const`.
+            let mut body = Vec::from([0, 0x41, constant]);
+            for _ in 0..num_adds {
+                body.extend([0x41, 1, 0x6a]); // `i32.const 1`, `i32.add`
+                value += 1;
+            }
+            if !values.is_empty() && random[3] % 4 != 0 {
+                let callee = usize::from(random[4]) % values.len();
+                value = value.wrapping_add(values[callee]);
+                let callee =
+                    u8::try_from(num_functions - 1 - callee).unwrap_or_else(|_| unreachable!());
+                body.extend([0x10, callee, 0x6a]); // `call`, `i32.add`
+            }
+            if index == invalid {
+                body.push(0x1a); // `drop`
+            }
+            body.push(0x0b);
+            bodies.push(body);
+            values.push(value);
+        }
+        bodies.reverse();
+
+        // Encodes a length in LEB128, always in three bytes.
+        fn encode_len(len: usize) -> [u8; 3] {
+            [0, 7, 14].map(|shift| {
+                let bits = u8::try_from((len >> shift) & 0x7f).unwrap_or_else(|_| unreachable!());
+                if shift == 14 { bits } else { bits | 0x80 }
+            })
+        }
+        let mut code = encode_len(num_functions).to_vec();
+        for body in &bodies {
+            code.extend(encode_len(body.len()));
+            code.extend(body);
+        }
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.extend([1, 5, 1, 0x60, 0, 1, 0x7f]); // Type `() -> i32`.
+        wasm.push(3);
+        wasm.extend(encode_len(3 + num_functions));
+        wasm.extend(encode_len(num_functions));
+        wasm.extend(core::iter::repeat_n(0, num_functions));
+        wasm.extend([7, 5, 1, 1, b'f', 0, 0]);
+        wasm.push(10);
+        wasm.extend(encode_len(code.len()));
+        wasm.extend(code);
+
+        let expected = Mmap::read_write_exec()
+            .with_jit_write_access(|alloc| Builder::new(&wasm, alloc).build());
+        let compilation = Builder::new(&wasm, Mmap::read_write_exec())
+            .prepare()
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            compilation.functions_size(),
+            bodies.iter().map(|body| body.len()).sum::<usize>()
+        );
+        std::thread::scope(|scope| {
+            for buffers in &mut buffers[..num_threads] {
+                let compilation = &compilation;
+                scope.spawn(move || {
+                    let buffers = buffers.get_or_insert_with(CompilationBuffers::new);
+                    // Some threads sometimes stop early.
+                    for _ in 0..20 {
+                        if !compilation.compile_next(buffers) {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let module = Mmap::read_write_exec().with_jit_write_access(|_| compilation.finish());
+
+        let (expected, module) = match (expected, module) {
+            (Ok(expected), Ok(module)) => (expected, module),
+            (Err(Error::Parse(_)), Err(Error::Parse(_))) => {
+                assert!(invalid < num_functions);
+                num_errors += 1;
+                continue;
+            }
+            _ => panic!(),
+        };
+        assert!(invalid >= num_functions);
+        assert_eq!(module.code_layout, expected.code_layout);
+        assert_eq!(module.exports, expected.exports);
+        // SAFETY: both allocations have this size and are entirely initialized.
+        let [code, expected_code] = [&module, &expected].map(|module| unsafe {
+            core::slice::from_raw_parts(module.code.as_ptr(), module.code_layout.size())
+        });
+        // The compiled code only contains relative addresses.
+        assert!(code == expected_code);
+
+        let mut instance = Instance::new(
+            &module,
+            Box::new_in([0u64; 16384], Mmap::read_write()),
+            Mmap::read_write(),
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            instance
+                .call("f", &[])
+                .unwrap_or_else(|err| panic!("{err}")),
+            RunOutcome::Return(vec![Value::I32(values[num_functions - 1])])
+        );
+    }
+
+    assert!((5..25).contains(&num_errors), "{num_errors}");
 }
