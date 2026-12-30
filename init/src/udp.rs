@@ -60,6 +60,53 @@ struct SockAddrIn6 {
     scope_id: u32,
 }
 
+/// Mirror of the `iovec` structure of the Linux kernel.
+#[repr(C)]
+struct IoVec {
+    /// Pointer to the buffer.
+    base: *mut u8,
+    /// Length of the buffer in bytes.
+    len: usize,
+}
+
+/// Mirror of the `user_msghdr` structure of the Linux kernel, on 64-bit platforms.
+#[repr(C)]
+struct MsgHdr {
+    /// Pointer to the source address of the datagram.
+    name: *mut SockAddrIn6,
+    /// Size of what `name` points to, in bytes.
+    name_len: usize,
+    /// Pointer to the list of buffers to write the datagram to.
+    buffers: *mut IoVec,
+    /// Number of elements in `buffers`.
+    num_buffers: usize,
+    /// Pointer to the additional information about the datagram.
+    control: *mut PacketInfo,
+    /// Size of what `control` points to, in bytes. The kernel replaces it with what it has written.
+    control_len: usize,
+    /// Flags written by the kernel.
+    flags: usize,
+}
+
+/// Mirror of a `cmsghdr` structure of the Linux kernel followed with an `in6_pktinfo` structure, on
+/// 64-bit platforms.
+#[repr(C)]
+#[derive(Default)]
+struct PacketInfo {
+    /// Size of the two structures, in bytes.
+    len: usize,
+    /// Always `IPPROTO_IPV6`.
+    level: i32,
+    /// Always `IPV6_PKTINFO`.
+    ty: i32,
+    /// Destination address of the datagram.
+    address: [u8; 16],
+    /// Index of the network interface that the datagram has been received on.
+    interface_index: u32,
+    /// Alignment of the structures.
+    padding: u32,
+}
+
 /// Mirror of the `ipv6_mreq` structure of the Linux kernel.
 #[repr(C)]
 struct Ipv6Mreq {
@@ -277,6 +324,7 @@ impl Udp {
         } else {
             vec![network]
         };
+        // The kernel ignores the scope of the addresses that aren't specific to a network.
         for scope_id in networks {
             let remote = SockAddrIn6 {
                 family: AF_INET6,
@@ -339,18 +387,28 @@ impl Udp {
         }
 
         let mut remote = SockAddrIn6::default();
-        let mut remote_len = size_of::<SockAddrIn6>();
-        // SAFETY: `receive_buffer`, `remote`, and `remote_len` are valid writable buffers of the
-        // given lengths.
+        let mut packet_info = PacketInfo::default();
+        let mut buffer = IoVec {
+            base: self.receive_buffer.as_mut_ptr(),
+            len: self.receive_buffer.len(),
+        };
+        let mut header = MsgHdr {
+            name: &raw mut remote,
+            name_len: size_of::<SockAddrIn6>(),
+            buffers: &raw mut buffer,
+            num_buffers: 1,
+            control: &raw mut packet_info,
+            control_len: size_of::<PacketInfo>(),
+            flags: 0,
+        };
+        // SAFETY: `header` is valid and contains pointers to valid writable buffers of the given
+        // lengths.
         let Ok(payload_len) = (unsafe {
             syscalls::syscall!(
-                syscalls::Sysno::recvfrom,
+                syscalls::Sysno::recvmsg,
                 port.socket.as_raw_fd(),
-                self.receive_buffer.as_mut_ptr(),
-                self.receive_buffer.len(),
-                0x40usize, // MSG_DONTWAIT
-                &raw mut remote,
-                &raw mut remote_len
+                &raw mut header,
+                0x40usize // MSG_DONTWAIT
             )
         }) else {
             // Most likely `EAGAIN`, if no datagram is available. Other errors, such as pending
@@ -381,7 +439,7 @@ impl Udp {
                 tag: (),
                 local_port: u64::from(local_port),
                 remote_address,
-                remote_network: u64::from(remote.scope_id),
+                remote_network: u64::from(packet_info.interface_index),
                 remote_port,
                 payload,
             }
@@ -451,6 +509,23 @@ impl Udp {
             )
         } {
             println!("Failed to restrict the multicast groups of a UDP socket: {err}");
+            return None;
+        }
+
+        // Receive the network interface of each datagram, see `PacketInfo`.
+        let receive_packet_info = 1i32;
+        // SAFETY: `receive_packet_info` is a valid buffer of the given length.
+        if let Err(err) = unsafe {
+            syscalls::syscall!(
+                syscalls::Sysno::setsockopt,
+                socket.as_raw_fd(),
+                41usize, // IPPROTO_IPV6
+                49usize, // IPV6_RECVPKTINFO
+                &raw const receive_packet_info,
+                size_of::<i32>()
+            )
+        } {
+            println!("Failed to configure a UDP socket: {err}");
             return None;
         }
 
@@ -720,7 +795,12 @@ mod tests {
                                 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
                                 |group| [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x4d, 0, 0, group],
                             ),
-                            remote_network: 0,
+                            // Only a hint if the address isn't specific to a network.
+                            remote_network: if group.is_none() {
+                                (random >> 57) % 4
+                            } else {
+                                0
+                            },
                             remote_port: u64::from(remote_port),
                             payload: &payload,
                         }
@@ -895,16 +975,14 @@ mod tests {
                             (payload, ipv4, u16::try_from(remote_port).ok()),
                             (expected.0, expected.1, Some(expected.2))
                         );
+                        assert_eq!(network == 0, ipv4);
                         if expected.3 {
                             // The source is the address of the machine on its network. It must be
                             // possible to answer.
                             assert!(remote_address.starts_with(&[0xfe, 0x80]));
-                            assert_ne!(network, 0);
                         } else if ipv4 {
-                            assert_eq!(network, 0);
                             assert_eq!(remote_address, [127, 0, 0, 1]);
                         } else {
-                            assert_eq!(network, 0);
                             assert_eq!(
                                 remote_address,
                                 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]

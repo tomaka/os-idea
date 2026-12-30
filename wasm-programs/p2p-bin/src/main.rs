@@ -803,9 +803,16 @@ fn main() {
                                 u16::try_from(datagram.remote_port)
                                     .unwrap_or_else(|_| unreachable!()),
                                 0,
-                                // At most `u32::MAX`, as otherwise the decoding fails.
-                                u32::try_from(datagram.remote_network)
-                                    .unwrap_or_else(|_| unreachable!()),
+                                // The network is only part of the address if it is a link-local
+                                // one. The nodes would otherwise consider that the same remote has
+                                // multiple addresses.
+                                if Ipv6Addr::from(datagram.remote_address).is_unicast_link_local() {
+                                    // At most `u32::MAX`, as otherwise the decoding fails.
+                                    u32::try_from(datagram.remote_network)
+                                        .unwrap_or_else(|_| unreachable!())
+                                } else {
+                                    0
+                                },
                             )),
                             datagram.payload,
                         ),
