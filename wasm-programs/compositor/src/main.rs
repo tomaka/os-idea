@@ -30,7 +30,7 @@ mod windows;
 
 interface_bindings::interface_bindings!("../../interfaces/executor.cddl");
 interface_bindings::interface_bindings!("../../interfaces/input.cddl");
-interface_bindings::interface_bindings!("../../interfaces/random.cddl");
+interface_bindings::interface_bindings_definitions_only!("../../interfaces/random.cddl");
 interface_bindings::interface_bindings!("../../interfaces/realtime-clock.cddl");
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/tcp.cddl");
 interface_bindings::interface_bindings!("../../interfaces/test.cddl");
@@ -62,12 +62,8 @@ enum PendingRequest {
     CurrentTime,
     /// Answered when the clock must be updated.
     ClockTimer,
-    /// Registers the external program of the [`launcher`] module.
-    RegisterHandler,
-    /// Request for the next message sent to the external program of the [`launcher`] module.
-    NextMessage,
-    /// Sends a message on behalf of the external program of the [`launcher`] module.
-    SendMessage,
+    /// Request of the [`launcher`] module whose response is sent by the system.
+    SystemPublicKey,
     /// Starts the program that has this index in the menu.
     StartProgram(usize),
 }
@@ -134,13 +130,7 @@ fn main() {
     );
 
     loop {
-        let mut message = kernel_bindings::next_message();
-        if let DeliveryKind::Response { id } = message.kind
-            && let Some(PendingRequest::NextMessage) = requests.requests.get(&id)
-        {
-            requests.requests.remove(&id);
-            message = launcher.on_next_message(&message.content, &mut requests);
-        }
+        let message = kernel_bindings::next_message();
         match message.kind {
             DeliveryKind::Request { interface, id } if interface == vulkan::HASH => {
                 clients.on_request(
@@ -246,14 +236,9 @@ fn main() {
                         &realtime_clock::RealtimeNowRequest { tag: () },
                     );
                 }
-                Some(PendingRequest::RegisterHandler) => launcher.on_handler_registered(
-                    message.sender_public_key,
-                    &message.content,
-                    &mut requests,
-                ),
-                // Processed above.
-                Some(PendingRequest::NextMessage) => unreachable!(),
-                Some(PendingRequest::SendMessage) => {}
+                Some(PendingRequest::SystemPublicKey) => {
+                    launcher.on_system_public_key(message.sender_public_key);
+                }
                 Some(PendingRequest::StartProgram(program)) => {
                     match launcher.on_program_started(program, &message.content) {
                         Ok(client) => {
@@ -276,12 +261,7 @@ fn main() {
         }
 
         for response in clients.take_responses() {
-            launcher.respond(
-                &response.requester,
-                response.id,
-                &response.message,
-                &mut requests,
-            );
+            kernel_bindings::respond(&response.requester, response.id, &response.message);
         }
 
         // It isn't possible to draw while all the images are being shown. Drawing as late as
@@ -318,7 +298,7 @@ fn main() {
             response
                 .to_message()
                 .encode_into(|bytes| encoded.extend_from_slice(bytes));
-            launcher.respond(&response.requester, response.id, &encoded, &mut requests);
+            kernel_bindings::respond(&response.requester, response.id, &encoded);
         }
     }
 }

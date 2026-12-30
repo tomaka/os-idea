@@ -8,38 +8,21 @@
 //! - `random`, `realtime-clock`, `tcp`, `test`, `timer`, and `udp`, which are handled by the system.
 //!
 //! Starting a program that uses any other interface fails.
-//!
-//! The handler of an interface must be either the system, or a program that belongs to the
-//! compositor, which excludes the compositor itself. For this reason, the compositor registers an
-//! external program, and uses it as the handler of `input` and `vulkan`. The messages sent to this
-//! external program are obtained with [`Launcher::on_next_message`], and the responses to the
-//! programs that have sent them must be sent with [`Launcher::respond`].
 
 use crate::{
-    PendingRequest, PendingRequests, executor, fatal_error, input, next_response, random,
-    realtime_clock, tcp, test, timer, udp, vulkan,
+    PendingRequest, PendingRequests, executor, fatal_error, input, random, realtime_clock, tcp,
+    test, timer, udp, vulkan,
 };
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    format,
-    string::String,
-    vec::Vec,
-};
-use kernel_bindings::{DeliveryKind, Message};
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
 /// See the documentation of the module.
 pub struct Launcher {
     /// Programs that can be started.
     programs: Vec<Program>,
-    /// Public key of the external program that handles the interfaces of the compositor.
-    handler: [u8; 32],
     /// Public key of the system. `None` until it is known.
     system: Option<[u8; 32]>,
     /// Programs to start, and number of the frame that must be drawn beforehand.
     waiting: Vec<(usize, u64)>,
-    /// Programs that have sent a message to [`Launcher::handler`]. They stay in this list after they
-    /// have terminated, as the requests that they have sent are still answered.
-    started: BTreeSet<[u8; 32]>,
 }
 
 /// See [`Launcher::programs`].
@@ -74,36 +57,20 @@ impl Launcher {
             })
             .collect::<Vec<_>>();
 
-        // Any public key that isn't already in use is suitable.
-        random::emit_generate_request_with_id(
-            0,
-            &random::GenerateRequest {
+        // The public key of the system is the one of the sender of the response. This request doesn't
+        // do anything, as the compositor hasn't registered any external program.
+        executor::emit_program_terminated_request_with_id(
+            requests.insert(PendingRequest::SystemPublicKey),
+            &executor::ProgramTerminatedRequest {
                 tag: (),
-                length: 32,
-            },
-        );
-        let Some(handler) = random::GenerateResponse::decode(&next_response())
-            .ok()
-            .and_then(|response| <[u8; 32]>::try_from(response.data).ok())
-        else {
-            // The system always sends valid responses.
-            unreachable!()
-        };
-        executor::emit_new_program_request_with_id(
-            requests.insert(PendingRequest::RegisterHandler),
-            &executor::NewProgramRequest {
-                tag: (),
-                program: handler,
-                interfaces: executor::Interfaces(BTreeMap::new()),
+                program: [0; 32],
             },
         );
 
         Launcher {
             programs,
-            handler,
             system: None,
             waiting: Vec::new(),
-            started: BTreeSet::new(),
         }
     }
 
@@ -115,43 +82,11 @@ impl Launcher {
             .collect::<Vec<_>>()
     }
 
-    /// Must be called with the response to [`PendingRequest::RegisterHandler`]. `system` is the
-    /// public key of the sender of the response.
-    pub fn on_handler_registered(
-        &mut self,
-        system: [u8; 32],
-        response: &[u8],
-        requests: &mut PendingRequests,
-    ) {
-        if !executor::NewProgramResponse::decode(response).is_ok_and(|response| response.success) {
-            fatal_error("failed to register the handler of the interfaces")
-        }
+    /// Must be called with the public key of the sender of the response to
+    /// [`PendingRequest::SystemPublicKey`].
+    #[inline]
+    pub fn on_system_public_key(&mut self, system: [u8; 32]) {
         self.system = Some(system);
-        self.request_next_message(requests);
-    }
-
-    /// Must be called with the response to [`PendingRequest::NextMessage`]. Returns the message that
-    /// a program has sent. It must be processed as if the compositor had received it directly.
-    pub fn on_next_message(&mut self, response: &[u8], requests: &mut PendingRequests) -> Message {
-        // There is only one such request at a time, so that the messages stay in order.
-        self.request_next_message(requests);
-        let Ok(executor::NextMessageResponse::NextMessage(executor::NextMessage {
-            message, ..
-        })) = executor::NextMessageResponse::decode(response)
-        else {
-            // The external program is never unregistered.
-            unreachable!()
-        };
-        let Ok(delivery) = program_mailbox::decode(message) else {
-            // The system always sends valid messages.
-            unreachable!()
-        };
-        self.started.insert(*delivery.sender_public_key);
-        Message {
-            sender_public_key: *delivery.sender_public_key,
-            kind: delivery.kind,
-            content: delivery.message.to_vec(),
-        }
     }
 
     /// Returns `true` if a program passed to [`Launcher::start_after_frame`] hasn't been started yet.
@@ -184,14 +119,15 @@ impl Launcher {
                     tag: (),
                     hash: self.programs[program].hash,
                     interfaces: executor::Interfaces(BTreeMap::from([
-                        (input::HASH, self.handler),
-                        (random::HASH, system),
-                        (realtime_clock::HASH, system),
-                        (tcp::HASH, system),
-                        (test::HASH, system),
-                        (timer::HASH, system),
-                        (udp::HASH, system),
-                        (vulkan::HASH, self.handler),
+                        // `nil` designates the compositor.
+                        (input::HASH, None),
+                        (random::HASH, Some(system)),
+                        (realtime_clock::HASH, Some(system)),
+                        (tcp::HASH, Some(system)),
+                        (test::HASH, Some(system)),
+                        (timer::HASH, Some(system)),
+                        (udp::HASH, Some(system)),
+                        (vulkan::HASH, None),
                     ])),
                 },
             );
@@ -217,45 +153,5 @@ impl Launcher {
             "{} can't start: {reason}",
             self.programs[program].name
         ))
-    }
-
-    /// Sends a response to a client, no matter whether it has been started by this module.
-    pub fn respond(
-        &self,
-        requester: &[u8; 32],
-        id: u32,
-        response: &[u8],
-        requests: &mut PendingRequests,
-    ) {
-        if !self.started.contains(requester) {
-            kernel_bindings::respond(requester, id, response);
-            return;
-        }
-        let mut message = Vec::new();
-        program_mailbox::Delivery {
-            sender_public_key: &self.handler,
-            kind: DeliveryKind::Response { id },
-            message: response,
-        }
-        .encode_into(|bytes| message.extend_from_slice(bytes));
-        executor::emit_send_message_request_with_id(
-            requests.insert(PendingRequest::SendMessage),
-            &executor::SendMessageRequest {
-                tag: (),
-                message: &message,
-                requester: Some(*requester),
-            },
-        );
-    }
-
-    /// Asks for the next message sent to [`Launcher::handler`].
-    fn request_next_message(&self, requests: &mut PendingRequests) {
-        executor::emit_next_message_request_with_id(
-            requests.insert(PendingRequest::NextMessage),
-            &executor::NextMessageRequest {
-                tag: (),
-                program: self.handler,
-            },
-        );
     }
 }

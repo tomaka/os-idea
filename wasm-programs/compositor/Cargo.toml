@@ -7,7 +7,6 @@ publish = false
 [dependencies]
 interface-bindings = { path = "../../interface-bindings" }
 kernel-bindings = { path = "../../kernel-bindings" }
-program-mailbox = { path = "../../program-mailbox" }
 
 [build-dependencies]
 fontdue = "0.9.5"

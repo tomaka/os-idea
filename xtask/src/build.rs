@@ -140,7 +140,6 @@ pub fn build(
             &[
                 executor::HASH,
                 input::HASH,
-                random::HASH,
                 realtime_clock::HASH,
                 test::HASH,
                 timer::HASH,

@@ -220,7 +220,7 @@ impl Programs {
                         StartupProgramState::WaitingForHandlers | StartupProgramState::Starting,
                     ) => continue,
                 };
-                interfaces.insert(*interface, public_key);
+                interfaces.insert(*interface, Some(public_key));
             }
             if handler_failed {
                 println!(
@@ -859,7 +859,8 @@ mod tests {
                             tag: (),
                             hash: [0xdd; 32],
                             interfaces: executor_bindings::Interfaces(BTreeMap::from([(
-                                [1; 32], PUBLIC_KEY,
+                                [1; 32],
+                                Some(PUBLIC_KEY),
                             )])),
                         }
                         .encode_into(|bytes| request.extend_from_slice(bytes));
@@ -922,7 +923,8 @@ mod tests {
                             tag: (),
                             hash: [0xdd; 32],
                             interfaces: executor_bindings::Interfaces(BTreeMap::from([(
-                                [2; 32], public_key,
+                                [2; 32],
+                                Some(public_key),
                             )])),
                         }
                         .encode_into(|bytes| request.extend_from_slice(bytes));

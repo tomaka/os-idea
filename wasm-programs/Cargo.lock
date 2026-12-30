@@ -487,7 +487,6 @@ dependencies = [
  "interface-bindings",
  "kernel-bindings",
  "naga",
- "program-mailbox",
 ]
 
 [[package]]
