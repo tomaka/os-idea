@@ -9,6 +9,7 @@ members = [
     "p2p-lib",
     "p2p-lib-quic",
     "test",
+    "udp-denied",
     "udp-test"
 ]
 
