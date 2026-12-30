@@ -26,7 +26,7 @@ use crate::{
     gpu::Gpu,
     renderer::{Content, create_semaphore, entire_color_image},
     request, vulkan,
-    windows::TITLE_BAR_HEIGHT,
+    windows::{BAR_HEIGHT, TITLE_BAR_HEIGHT},
 };
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -59,6 +59,18 @@ pub struct Clients {
     changed: bool,
     /// Images that are no longer shown, from the oldest to the newest.
     replaced_images: VecDeque<ReplacedImage>,
+    /// See [`Clients::take_responses`].
+    responses: Vec<Response>,
+}
+
+/// Response to a request of a client.
+pub struct Response {
+    /// Public key of the client that has sent the request.
+    pub requester: [u8; 32],
+    /// Identifier of the request.
+    pub id: u32,
+    /// The response, already encoded.
+    pub message: Vec<u8>,
 }
 
 /// See [`Clients::clients`].
@@ -193,7 +205,7 @@ impl Clients {
         .into_iter()
         .filter(|(width, height)| {
             f32::from(*width) <= screen_width
-                && f32::from(*height) + TITLE_BAR_HEIGHT <= screen_height
+                && f32::from(*height) + TITLE_BAR_HEIGHT + BAR_HEIGHT <= screen_height
         })
         .collect::<Vec<_>>();
         // The preferred mode is the largest one that leaves some space around the window.
@@ -221,7 +233,15 @@ impl Clients {
             next_virtual_id: FIRST_VIRTUAL_ID,
             changed: false,
             replaced_images: VecDeque::new(),
+            responses: Vec::new(),
         }
+    }
+
+    /// Returns the responses that must be sent to the clients, in the order in which they must be
+    /// sent.
+    #[inline]
+    pub fn take_responses(&mut self) -> Vec<Response> {
+        core::mem::take(&mut self.responses)
     }
 
     /// Returns `true` if [`Clients::next_contents`] would return something different from the last
@@ -287,7 +307,12 @@ impl Clients {
                 .and_then(|client| client.swapchains.get_mut(&replaced.swapchain))
             {
                 swapchain.images[replaced.image].state = ImageState::Available;
-                swapchain.answer_acquire_requests(&replaced.client, &self.gpu, requests);
+                swapchain.answer_acquire_requests(
+                    &replaced.client,
+                    &self.gpu,
+                    requests,
+                    &mut self.responses,
+                );
             }
         }
     }
@@ -324,7 +349,8 @@ impl Clients {
                 .extract_if(.., |_, swapchain| swapchain.device == id)
             {
                 for request in &swapchain.waiting {
-                    respond_error(client_key, request.id, OUT_OF_DATE);
+                    self.responses
+                        .push(error_response(client_key, request.id, OUT_OF_DATE));
                 }
                 swapchain.destroy();
             }
@@ -342,7 +368,8 @@ impl Clients {
             self.changed = true;
         } else if let Some(swapchain) = client.swapchains.remove(&id) {
             for request in &swapchain.waiting {
-                respond_error(client_key, request.id, OUT_OF_DATE);
+                self.responses
+                    .push(error_response(client_key, request.id, OUT_OF_DATE));
             }
             client.objects.retain(|_, object| object.parent != Some(id));
             swapchain.destroy();
@@ -361,7 +388,7 @@ impl Clients {
     }
 
     /// Must be called when a client sends a request. The request is always answered, either
-    /// immediately or later.
+    /// immediately or later. See [`Clients::take_responses`].
     pub fn on_request(
         &mut self,
         client: [u8; 32],
@@ -370,9 +397,13 @@ impl Clients {
         requests: &mut PendingRequests,
     ) {
         match self.execute(client, id, message, requests) {
-            Ok(Some(response)) => kernel_bindings::respond(&client, id, &response),
+            Ok(Some(message)) => self.responses.push(Response {
+                requester: client,
+                id,
+                message,
+            }),
             Ok(None) => {}
-            Err(err) => respond_error(&client, id, err),
+            Err(err) => self.responses.push(error_response(&client, id, err)),
         }
     }
 
@@ -407,7 +438,11 @@ impl Clients {
                         }
                     }
                 }
-                kernel_bindings::respond(&client_key, id, response);
+                self.responses.push(Response {
+                    requester: client_key,
+                    id,
+                    message: response.to_vec(),
+                });
             }
             PendingRequest::ImageReady {
                 client,
@@ -581,7 +616,12 @@ impl Clients {
                 semaphore: request.semaphore,
                 fence: request.fence,
             });
-            swapchain.answer_acquire_requests(&client_key, &self.gpu, requests);
+            swapchain.answer_acquire_requests(
+                &client_key,
+                &self.gpu,
+                requests,
+                &mut self.responses,
+            );
             return Ok(None);
         }
 
@@ -1040,7 +1080,8 @@ impl Clients {
                     .ok_or(VALIDATION_FAILED)?;
                 old_swapchain.retired = true;
                 for request in old_swapchain.waiting.drain(..) {
-                    respond_error(&client_key, request.id, OUT_OF_DATE);
+                    self.responses
+                        .push(error_response(&client_key, request.id, OUT_OF_DATE));
                 }
             }
 
@@ -1345,12 +1386,13 @@ impl Swapchain {
         }
     }
 
-    /// Answers the requests for which an image is available.
+    /// Answers the requests for which an image is available, by adding responses to `responses`.
     fn answer_acquire_requests(
         &mut self,
         client: &[u8; 32],
         gpu: &Gpu,
         requests: &mut PendingRequests,
+        responses: &mut Vec<Response>,
     ) {
         while let Some((image_index, image)) = (0u32..)
             .zip(&mut self.images)
@@ -1388,22 +1430,30 @@ impl Swapchain {
                     },
                 );
             }
-            let mut response = Vec::new();
+            let mut message = Vec::new();
             vulkan::NextImageAcquired {
                 tag: (),
                 image_index,
             }
-            .encode_into(|bytes| response.extend_from_slice(bytes));
-            kernel_bindings::respond(client, request.id, &response);
+            .encode_into(|bytes| message.extend_from_slice(bytes));
+            responses.push(Response {
+                requester: *client,
+                id: request.id,
+                message,
+            });
         }
     }
 }
 
-/// Answers the request of a client with an error.
-fn respond_error(client: &[u8; 32], id: u32, result: i64) {
-    let mut response = Vec::new();
-    vulkan::Error { tag: (), result }.encode_into(|bytes| response.extend_from_slice(bytes));
-    kernel_bindings::respond(client, id, &response);
+/// Returns a response that contains an error.
+fn error_response(client: &[u8; 32], id: u32, result: i64) -> Response {
+    let mut message = Vec::new();
+    vulkan::Error { tag: (), result }.encode_into(|bytes| message.extend_from_slice(bytes));
+    Response {
+        requester: *client,
+        id,
+        message,
+    }
 }
 
 /// Adds to `objects` the identifiers of all the objects that a command uses.

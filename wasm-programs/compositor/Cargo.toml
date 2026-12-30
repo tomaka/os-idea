@@ -9,4 +9,5 @@ interface-bindings = { path = "../../interface-bindings" }
 kernel-bindings = { path = "../../kernel-bindings" }
 
 [build-dependencies]
+fontdue = "0.9.5"
 naga = { version = "31.0.1", default-features = false, features = ["spv-out", "wgsl-in"] }

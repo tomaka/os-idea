@@ -159,12 +159,14 @@ send-message-response = [
 ]
 
 interfaces = {
-    ; For each interface hash, the public key of the program that handles it. The only valid handlers
-    ; are:
+    ; For each interface hash, the public key of the program that handles it, or `nil` if it is the
+    ; sender of the request. The only valid handlers are:
     ;
+    ; - The sender of the request itself. It then receives the messages of the program directly, and
+    ;   not through `next-message-request`.
     ; - The programs whose public key has been returned to the sender in a `program-started`.
     ; - The external programs that the sender has registered with `new-program-request`.
     ; - The handler of the `executor` interface itself, for the interfaces that are implemented by the
     ;   local system.
-    * bytes .size 32 => bytes .size 32
+    * bytes .size 32 => bytes .size 32 / nil
 }

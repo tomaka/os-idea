@@ -179,6 +179,10 @@ impl ExecutorInterface {
             interfaces: executor_bindings::Interfaces(interfaces),
         }) = executor_bindings::StartRequest::decode(message)
         {
+            let interfaces = interfaces
+                .into_iter()
+                .map(|(interface, handler)| (interface, handler.unwrap_or(sender)))
+                .collect::<BTreeMap<_, _>>();
             let Some(start_response) =
                 self.start(executor, &sender, &hash, &interfaces, load_program)
             else {
@@ -208,6 +212,10 @@ impl ExecutorInterface {
             interfaces: executor_bindings::Interfaces(interfaces),
         }) = executor_bindings::NewProgramRequest::decode(message)
         {
+            let interfaces = interfaces
+                .into_iter()
+                .map(|(interface, handler)| (interface, handler.unwrap_or(sender)))
+                .collect::<BTreeMap<_, _>>();
             // The executor lets the native implementation be registered as an external program.
             let success = program != self.native_public_key
                 && self
@@ -490,8 +498,8 @@ impl ExecutorInterface {
         })
     }
 
-    /// Returns one of the interfaces whose handler is neither the native implementation nor a
-    /// program that belongs to `user`, or `None` if there isn't any.
+    /// Returns one of the interfaces whose handler is neither the native implementation, nor `user`
+    /// itself, nor a program that belongs to `user`, or `None` if there isn't any.
     ///
     /// Doesn't check whether the handlers are still alive.
     fn find_inaccessible_handler(
@@ -503,6 +511,7 @@ impl ExecutorInterface {
             .iter()
             .find(|(_, handler)| {
                 **handler != self.native_public_key
+                    && *handler != user
                     && self
                         .programs
                         .get(*handler)
@@ -685,6 +694,16 @@ mod tests {
         }
         let executor = executor_builder.build();
         let mut interface_state = ExecutorInterface::new(NATIVE_PUBLIC_KEY);
+        // The users must exist in the executor in order to be handlers.
+        for user in 0x10..0x13 {
+            assert!(
+                executor
+                    .register_external_program([user; 32], BTreeMap::new())
+                    .is_ok()
+            );
+        }
+        // Number of interfaces of successfully-started programs that are handled by the user itself.
+        let mut num_handled_by_user = 0usize;
 
         // Public key of each program known to the interface, its owner, whether it is external, and
         // whether it is alive.
@@ -837,6 +856,7 @@ mod tests {
                         [0xee; 32]
                     }
                     4 if !native => NATIVE_PUBLIC_KEY,
+                    5..15 => user,
                     pick if native && pick % 2 == 0 => NATIVE_PUBLIC_KEY,
                     pick => match candidates.get(usize::from(pick) % candidates.len().max(1)) {
                         Some((handler, owner, _, alive)) => {
@@ -854,6 +874,15 @@ mod tests {
                 };
                 interfaces.insert([interface; 32], handler);
             }
+            // The user can either use its own public key or `nil`.
+            let encoded_interfaces = interfaces
+                .iter()
+                .map(|(interface, handler)| {
+                    let handler =
+                        Some(*handler).filter(|handler| *handler != user || random[5] >= 128);
+                    (*interface, handler)
+                })
+                .collect::<BTreeMap<_, _>>();
 
             // Register an external program.
             if random[6] < 80 {
@@ -876,7 +905,7 @@ mod tests {
                 executor_bindings::NewProgramRequest {
                     tag: (),
                     program,
-                    interfaces: executor_bindings::Interfaces(interfaces),
+                    interfaces: executor_bindings::Interfaces(encoded_interfaces),
                 }
                 .encode_into(|bytes| request.extend_from_slice(bytes));
                 let Ok(responses) =
@@ -950,7 +979,7 @@ mod tests {
             executor_bindings::StartRequest {
                 tag: (),
                 hash,
-                interfaces: executor_bindings::Interfaces(interfaces.clone()),
+                interfaces: executor_bindings::Interfaces(encoded_interfaces),
             }
             .encode_into(|bytes| request.extend_from_slice(bytes));
             assert_eq!(
@@ -1006,6 +1035,27 @@ mod tests {
                             .any(|(key, _, _, _)| *key == response.program)
                     );
                     programs.push((response.program, user, false, true));
+                    // The user is told about the programs whose interfaces it handles.
+                    let mut connections = Vec::new();
+                    while let Some(message) = executor.next_external_message(&user) {
+                        let Ok(message) = program_mailbox::decode(&message) else {
+                            panic!()
+                        };
+                        if message.kind == DeliveryKind::UserConnected
+                            && *message.sender_public_key == response.program
+                        {
+                            connections.push(message.message[0]);
+                        }
+                    }
+                    connections.sort_unstable();
+                    assert_eq!(
+                        connections,
+                        used.iter()
+                            .copied()
+                            .filter(|interface| interfaces[&[*interface; 32]] == user)
+                            .collect::<Vec<_>>()
+                    );
+                    num_handled_by_user += connections.len();
                     num_started += 1;
                     if sends_request {
                         expected_requests.push(response.program);
@@ -1024,6 +1074,7 @@ mod tests {
         }
 
         assert!(num_outcomes.iter().all(|n| *n != 0), "{num_outcomes:?}");
+        assert!(num_handled_by_user > 10);
     }
 
     /// Performs random operations on a [`ExecutorInterface`], with external programs that
@@ -1127,7 +1178,7 @@ mod tests {
                     let mut handlers = BTreeMap::new();
                     let native = pick[4] < 128;
                     if native {
-                        interfaces.insert(NATIVE, [0xff; 32]);
+                        interfaces.insert(NATIVE, Some([0xff; 32]));
                     }
                     let mut success = !alive.iter().any(|i| models[*i].public_key == public_key);
                     let owned = alive
@@ -1144,21 +1195,23 @@ mod tests {
                                 else {
                                     unreachable!()
                                 };
-                                interfaces.insert([interface; 32], models[*handler].public_key);
+                                interfaces
+                                    .insert([interface; 32], Some(models[*handler].public_key));
                                 success = false;
                                 num_foreign_handlers += 1;
                             }
                             Some(handler) if pick >= 8 => {
-                                interfaces.insert([interface; 32], models[*handler].public_key);
+                                interfaces
+                                    .insert([interface; 32], Some(models[*handler].public_key));
                                 handlers.insert([interface; 32], *handler);
                             }
                             Some(handler) if pick >= 4 => {
                                 // Not the native implementation, but nevertheless valid.
-                                interfaces.insert(OTHER_NATIVE, models[*handler].public_key);
+                                interfaces.insert(OTHER_NATIVE, Some(models[*handler].public_key));
                                 handlers.insert(OTHER_NATIVE, *handler);
                             }
                             _ => {
-                                interfaces.insert([interface; 32], [0x99; 32]);
+                                interfaces.insert([interface; 32], Some([0x99; 32]));
                                 success = false;
                             }
                         }

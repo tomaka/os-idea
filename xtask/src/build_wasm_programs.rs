@@ -51,7 +51,6 @@ pub fn build_wasm_programs_unordered(
     // TODO: list the members of the workspace instead of hardcoding them?
     let programs = [
         "blitz-browser",
-        "compositor",
         "doom",
         "filesystem-coordinator",
         "http3-test",
@@ -60,9 +59,13 @@ pub fn build_wasm_programs_unordered(
         "test",
         "udp-denied",
         "udp-test",
-    ]
-    .into_iter()
-    .map(|program_name| {
+        // Must be after all the programs that its menu contains.
+        "compositor",
+    ];
+    let mut built = Vec::with_capacity(programs.len());
+    // Arguments of `compositor`: the name of each program of the menu, and its hash.
+    let mut menu = Vec::new();
+    for program_name in programs {
         let wasi_path = workspace_dir
             .join("target")
             .join("wasm32-wasip1")
@@ -73,20 +76,32 @@ pub fn build_wasm_programs_unordered(
         bar.set_message(format!("converting {program_name} from WASI"));
         let args = if program_name == "filesystem-coordinator" {
             // Uses the `/storage` directory of the `storage` partition. The cache uses at most 128 MiB.
-            &[program_name, &*storage_volume_id, "storage", "134217728"][..]
+            vec![program_name, &*storage_volume_id, "storage", "134217728"]
+        } else if program_name == "compositor" {
+            core::iter::once(program_name)
+                .chain(menu.iter().map(String::as_str))
+                .collect::<Vec<_>>()
         } else {
-            &[program_name][..]
+            vec![program_name]
         };
-        let wasm = wasi_to_redshirt::rewrite(&wasi_wasm, args, &[]).unwrap_or_else(|err| {
+        let wasm = wasi_to_redshirt::rewrite(&wasi_wasm, &args, &[]).unwrap_or_else(|err| {
             panic!("failed to convert {} from WASI: {err}", wasi_path.display())
         });
         let path = output_dir.join(format!("{program_name}.wasm"));
         fs::write(&path, &wasm)
             .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
-        (*blob_hash::Tree::new(&wasm).hash(), path)
-    })
-    .collect::<Vec<_>>();
+        let hash = *blob_hash::Tree::new(&wasm).hash();
+        let menu_name = match program_name {
+            "blitz-browser" => Some("Browser"),
+            "doom" => Some("DOOM"),
+            _ => None,
+        };
+        if let Some(menu_name) = menu_name {
+            menu.push(format!("{menu_name}={}", blake3::Hash::from_bytes(hash)));
+        }
+        built.push((hash, path));
+    }
 
     bar.finish_with_message("done");
-    programs
+    built
 }

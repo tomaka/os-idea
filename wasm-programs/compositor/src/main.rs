@@ -13,6 +13,8 @@
 //! - The [`windows`] module contains the positions of the windows, and determines which client
 //!   receives which events of the `input` interface.
 //! - The [`renderer`] module draws the windows and the images of the clients on the screen.
+//! - The [`launcher`] module starts the programs that the user chooses in the menu. It takes the list
+//!   of these programs from the arguments of the compositor.
 //!
 //! The GPU can't share an image between two devices. For this reason, there is a single device,
 //! that the compositor and all the clients use.
@@ -21,15 +23,25 @@ extern crate alloc;
 
 mod clients;
 mod gpu;
+mod launcher;
 mod renderer;
+mod text;
 mod windows;
 
+interface_bindings::interface_bindings!("../../interfaces/executor.cddl");
 interface_bindings::interface_bindings!("../../interfaces/input.cddl");
+interface_bindings::interface_bindings_definitions_only!("../../interfaces/random.cddl");
+interface_bindings::interface_bindings!("../../interfaces/realtime-clock.cddl");
+interface_bindings::interface_bindings_definitions_only!("../../interfaces/tcp.cddl");
 interface_bindings::interface_bindings!("../../interfaces/test.cddl");
+interface_bindings::interface_bindings!("../../interfaces/timer.cddl");
+interface_bindings::interface_bindings_definitions_only!("../../interfaces/udp.cddl");
 interface_bindings::interface_bindings!("../../interfaces/vulkan.cddl");
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
     vec::Vec,
 };
 use kernel_bindings::DeliveryKind;
@@ -46,6 +58,14 @@ enum PendingRequest {
     Draw,
     /// Request sent by the [`clients`] module.
     Client(clients::PendingRequest),
+    /// Request for the current time.
+    CurrentTime,
+    /// Answered when the clock must be updated.
+    ClockTimer,
+    /// Request of the [`launcher`] module whose response is sent by the system.
+    SystemPublicKey,
+    /// Starts the program that has this index in the menu.
+    StartProgram(usize),
 }
 
 /// List of all the requests that are waiting for a response.
@@ -94,13 +114,19 @@ fn main() {
         requests: BTreeMap::new(),
     };
     let mut renderer = renderer::Renderer::new(&gpu, &mut requests);
-    let mut windows = windows::Windows::new(gpu.screen_size);
+    let mut launcher = launcher::Launcher::new(&mut requests);
+    let program_names = launcher.program_names_by_index();
+    let mut windows = windows::Windows::new(gpu.screen_size, program_names.clone());
     let mut clients = clients::Clients::new(gpu, renderer.content_layout());
     let mut pointer_locked = false;
 
     input::emit_next_events_request_with_id(
         requests.insert(PendingRequest::InputEvents),
         &input::NextEventsRequest { tag: () },
+    );
+    realtime_clock::emit_realtime_now_request_with_id(
+        requests.insert(PendingRequest::CurrentTime),
+        &realtime_clock::RealtimeNowRequest { tag: () },
     );
 
     loop {
@@ -135,6 +161,7 @@ fn main() {
             DeliveryKind::UserTerminated => {
                 if message.content == vulkan::HASH {
                     clients.client_terminated(&message.sender_public_key);
+                    windows.set_name(message.sender_public_key, None);
                 } else {
                     windows.user_terminated(&message.sender_public_key);
                 }
@@ -167,6 +194,7 @@ fn main() {
                         fatal_error("the GPU has failed")
                     }
                     clients.on_frame_finished(frame, &mut requests);
+                    launcher.on_frame_finished(frame, &mut requests);
                 }
                 Some(PendingRequest::Draw) => {
                     if let Ok(error) = vulkan::Error::decode(&message.content) {
@@ -176,6 +204,50 @@ fn main() {
                 Some(PendingRequest::Client(request)) => {
                     clients.on_response(request, &message.content);
                 }
+                Some(PendingRequest::CurrentTime) => {
+                    let Ok(realtime_clock::RealtimeNowResponse { nanoseconds, .. }) =
+                        realtime_clock::RealtimeNowResponse::decode(&message.content)
+                    else {
+                        // The system always sends valid responses.
+                        unreachable!()
+                    };
+                    // Difference between TAI and UTC.
+                    // TODO: this value changes whenever there is a leap second
+                    let seconds = (nanoseconds / 1_000_000_000).saturating_sub(37);
+                    // TODO: use the time zone of the user
+                    windows.set_clock(format!(
+                        "{:02}:{:02} UTC",
+                        seconds / 3600 % 24,
+                        seconds / 60 % 60
+                    ));
+                    // Wait for the next minute, but not for too long, as the system can adjust its
+                    // clock at any time.
+                    timer::emit_wake_up_in_request_with_id(
+                        requests.insert(PendingRequest::ClockTimer),
+                        &timer::WakeUpInRequest {
+                            tag: (),
+                            nanoseconds: (60 - seconds % 60).min(10) * 1_000_000_000,
+                        },
+                    );
+                }
+                Some(PendingRequest::ClockTimer) => {
+                    realtime_clock::emit_realtime_now_request_with_id(
+                        requests.insert(PendingRequest::CurrentTime),
+                        &realtime_clock::RealtimeNowRequest { tag: () },
+                    );
+                }
+                Some(PendingRequest::SystemPublicKey) => {
+                    launcher.on_system_public_key(message.sender_public_key);
+                }
+                Some(PendingRequest::StartProgram(program)) => {
+                    match launcher.on_program_started(program, &message.content) {
+                        Ok(client) => {
+                            windows.set_name(client, Some(program_names[program].clone()));
+                            windows.set_notice(String::new());
+                        }
+                        Err(error) => windows.set_notice(error),
+                    }
+                }
                 // The system only answers requests that have been sent.
                 None => unreachable!(),
             },
@@ -183,9 +255,20 @@ fn main() {
             DeliveryKind::HandlerTerminated { .. } => unreachable!(),
         }
 
+        if let Some(program) = windows.take_program_to_start() {
+            windows.set_notice(format!("Starting {}...", program_names[program]));
+            launcher.start_after_frame(program, renderer.next_frame_visible_after());
+        }
+
+        for response in clients.take_responses() {
+            kernel_bindings::respond(&response.requester, response.id, &response.message);
+        }
+
         // It isn't possible to draw while all the images are being shown. Drawing as late as
         // possible also avoids drawing things that are never visible.
-        if renderer.can_draw() && (clients.has_changed() || windows.has_changed()) {
+        if renderer.can_draw()
+            && (clients.has_changed() || windows.has_changed() || launcher.is_waiting())
+        {
             let contents = clients.next_contents(renderer.next_frame());
             for client in windows
                 .windows_from_lowest()
