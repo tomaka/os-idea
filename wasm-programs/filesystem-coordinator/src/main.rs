@@ -17,8 +17,8 @@
 //! - The maximum size in bytes of all the files of the cache together.
 //!
 //! The filesystem can be connected and disconnected at any time. As long as it isn't connected, the
-//! cache doesn't store anything, and the requests that open a vault wait. Disconnecting it closes all
-//! the vaults.
+//! cache doesn't store anything, and the requests that unlock a vault wait. Disconnecting it closes all
+//! the unlocked vaults.
 //!
 //! The requests on the `files-disks` interface are sent one by one, as they are about the same disk
 //! and are thus not processed in parallel.
@@ -40,7 +40,6 @@ interface_bindings::interface_bindings!("../../interfaces/timer.cddl");
 use alloc::{format, string::String, vec::Vec};
 use filesystem::FilesDisks;
 use kernel_bindings::DeliveryKind;
-use vaults::VaultKey;
 
 /// Identifier of the `list-disks-request` that is waiting for an answer. The other requests all use
 /// the identifier 0, as their response is received immediately.
@@ -60,9 +59,10 @@ fn main() {
     let mut vaults = vaults::Vaults::new(directory);
     // Identifier of the filesystem that `storage` and `vaults` use.
     let mut filesystem_id = None;
-    // Requests to open a vault that are waiting for the filesystem to be connected. Contains the
-    // sender and the identifier of the request. Always empty if `filesystem_id` is `Some`.
-    let mut pending_opens = Vec::<([u8; 32], u32, VaultKey)>::new();
+    // Requests to unlock a vault that are waiting for the filesystem to be connected. Contains the
+    // sender and the identifier of the request, and the vault. Always empty if `filesystem_id` is
+    // `Some`.
+    let mut pending_unlocks = Vec::<([u8; 32], u32, u64)>::new();
 
     files_disks::emit_list_disks_request_with_id(
         LIST_DISKS_REQUEST_ID,
@@ -121,8 +121,9 @@ fn main() {
                         storage.set_filesystem(new_id.map(|id| FilesDisks { filesystem: id }));
                         vaults.set_filesystem(new_id.map(|id| FilesDisks { filesystem: id }));
                         if new_id.is_some() {
-                            for (user, id, key) in pending_opens.drain(..) {
-                                respond_open_vault(&user, id, vaults.open_vault(&user, &key));
+                            for (user, id, vault) in pending_unlocks.drain(..) {
+                                let outcome = vaults.finish_unlock_vault(&user, vault);
+                                respond_unlock_vault(&user, id, outcome);
                             }
                         }
                     }
@@ -138,7 +139,7 @@ fn main() {
                 storage.user_terminated(&user);
             }
             DeliveryKind::UserTerminated => {
-                pending_opens.retain(|(sender, ..)| *sender != user);
+                pending_unlocks.retain(|(sender, ..)| *sender != user);
                 vaults.user_terminated(&user);
             }
             DeliveryKind::Request { id, interface } if interface == cache::HASH => {
@@ -171,41 +172,32 @@ fn main() {
                 let mut out = |bytes: &[u8]| response.extend_from_slice(bytes);
                 let content = &*message.content;
                 // If `Err`, the request is answered with `failure`. Otherwise, `out` has been called.
-                let outcome = if let Ok(persistent_storage::ChallengeRequest { tag: () }) =
-                    persistent_storage::ChallengeRequest::decode(content)
+                let outcome = if let Ok(request) =
+                    persistent_storage::OpenVaultRequest::decode(content)
                 {
                     let challenge = random_challenge();
-                    vaults.add_challenge(&user, challenge);
-                    persistent_storage::ChallengeResponse {
+                    let vault = vaults.open_vault(
+                        &user,
+                        request.public_key,
+                        request.message.to_vec(),
+                        challenge,
+                    );
+                    persistent_storage::OpenVaultResponse {
                         tag: (),
-                        challenge: persistent_storage::Challenge(challenge),
+                        vault: persistent_storage::Vault(vault),
+                        challenge,
                     }
                     .encode_into(&mut out);
                     Ok(())
-                } else if let Ok(request) = persistent_storage::OpenVaultRequest::decode(content) {
-                    match vaults.verify(
-                        &user,
-                        &request.public_key,
-                        request.message,
-                        &request.challenge.0,
-                        &request.signature,
-                    ) {
-                        Ok(key) => {
-                            if filesystem_id.is_some() {
-                                respond_open_vault(&user, id, vaults.open_vault(&user, &key));
-                            } else {
-                                pending_opens.push((user, id, key));
-                            }
-                            continue;
+                } else if let Ok(request) = persistent_storage::UnlockVaultRequest::decode(content)
+                {
+                    match vaults.unlock_vault(&user, request.vault.0, &request.signature) {
+                        Err(vaults::UnlockVaultError::WaitingForFilesystem) => {
+                            pending_unlocks.push((user, id, request.vault.0));
                         }
-                        Err(vaults::VerifyError::InvalidChallenge) => {
-                            persistent_storage::InvalidChallenge { tag: () }.encode_into(&mut out);
-                        }
-                        Err(vaults::VerifyError::InvalidSignature) => {
-                            persistent_storage::InvalidSignature { tag: () }.encode_into(&mut out);
-                        }
+                        outcome => respond_unlock_vault(&user, id, outcome),
                     }
-                    Ok(())
+                    continue;
                 } else if let Ok(request) =
                     persistent_storage::ListDirectoryRequest::decode(content)
                 {
@@ -285,6 +277,14 @@ fn main() {
                     persistent_storage::CloseVaultNotification::decode(&message.content)
                 {
                     vaults.close_vault(&user, notification.vault.0);
+                    // There is at most one, as the other ones have already been refused.
+                    if let Some(index) = pending_unlocks
+                        .iter()
+                        .position(|(u, _, vault)| *u == user && *vault == notification.vault.0)
+                    {
+                        let (_, id, _) = pending_unlocks.remove(index);
+                        respond_unlock_vault(&user, id, Err(vaults::UnlockVaultError::NotOpen));
+                    }
                 } else if let Ok(notification) =
                     persistent_storage::CloseWriterNotification::decode(&message.content)
                 {
@@ -297,19 +297,40 @@ fn main() {
     }
 }
 
-/// Answers a request to open a vault.
-fn respond_open_vault(user: &[u8; 32], id: u32, outcome: Result<u64, vaults::OpenVaultError>) {
+/// Answers a request to unlock a vault.
+///
+/// # Panic
+///
+/// Panics if `outcome` is [`vaults::UnlockVaultError::WaitingForFilesystem`].
+fn respond_unlock_vault(user: &[u8; 32], id: u32, outcome: Result<(), vaults::UnlockVaultError>) {
     let mut response = Vec::new();
     match outcome {
-        Ok(vault) => {
-            persistent_storage::OpenVaultResponse::VaultOpened(persistent_storage::VaultOpened {
-                tag: (),
-                vault: persistent_storage::Vault(vault),
-            })
-        }
-        Err(vaults::OpenVaultError) => persistent_storage::OpenVaultResponse::OpenVaultFailure(
-            persistent_storage::OpenVaultFailure { tag: () },
+        Ok(()) => persistent_storage::UnlockVaultResponse::VaultUnlocked(
+            persistent_storage::VaultUnlocked { tag: () },
         ),
+        Err(vaults::UnlockVaultError::NotOpen) => {
+            persistent_storage::UnlockVaultResponse::VaultNotOpen(
+                persistent_storage::VaultNotOpen { tag: () },
+            )
+        }
+        Err(vaults::UnlockVaultError::AlreadyUnlocked) => {
+            persistent_storage::UnlockVaultResponse::VaultAlreadyUnlocked(
+                persistent_storage::VaultAlreadyUnlocked { tag: () },
+            )
+        }
+        Err(vaults::UnlockVaultError::InvalidSignature) => {
+            persistent_storage::UnlockVaultResponse::InvalidSignature(
+                persistent_storage::InvalidSignature { tag: () },
+            )
+        }
+        Err(vaults::UnlockVaultError::LoadFailed) => {
+            persistent_storage::UnlockVaultResponse::UnlockVaultFailure(
+                persistent_storage::UnlockVaultFailure { tag: () },
+            )
+        }
+        Err(vaults::UnlockVaultError::WaitingForFilesystem) => {
+            panic!("the request can't be answered yet")
+        }
     }
     .encode_into(|bytes| response.extend_from_slice(bytes));
     kernel_bindings::respond(user, id, &response);

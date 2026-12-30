@@ -3,7 +3,7 @@
 //! Implementation of the `persistent-storage` interface.
 //!
 //! Each vault has its own directory, named `vault-` followed with the hash of the public key and
-//! message. See [`VaultKey`]. It is created the first time that the vault is opened, and is never
+//! message. It is created the first time that the vault is unlocked, and is never
 //! destroyed.
 //!
 //! The names chosen by the users of the interface are never used on the filesystem, as many
@@ -15,7 +15,7 @@
 //!   of each file. See [`encode_entry`].
 //!
 //! Every modification of the tree writes the entire new index to one of the two index files. The
-//! most recent valid one is used when opening the vault. As the previous index is always physically
+//! most recent valid one is used when unlocking the vault. As the previous index is always physically
 //! written before starting to overwrite the one before it, there is a valid index no matter when the
 //! machine loses power, and all modifications of the tree are atomic even if the filesystem doesn't
 //! provide any such guarantee. Similarly, a file that is no longer in the tree is only removed once
@@ -30,7 +30,7 @@ use crate::{
 };
 use alloc::{
     borrow::ToOwned as _,
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     format,
     string::{String, ToString as _},
     vec::Vec,
@@ -39,20 +39,11 @@ use core::mem;
 
 mod tests;
 
-/// Identifies a vault. Only returned by [`Vaults::verify`], and thus proves that the signature is valid.
+/// Identifies a vault.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct VaultKey {
+struct VaultKey {
     /// Name of the directory of the vault.
     directory: String,
-}
-
-/// Returned by [`Vaults::verify`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VerifyError {
-    /// The challenge isn't one of the unused challenges of the user.
-    InvalidChallenge,
-    /// The signature doesn't match the public key, the message, and the challenge.
-    InvalidSignature,
 }
 
 /// State of the implementation of the `persistent-storage` interface.
@@ -60,30 +51,44 @@ pub struct Vaults<TFs> {
     /// Path of the directory that contains the directories of the vaults.
     directory: Vec<String>,
     /// Where to store the files. `None` if the filesystem isn't available, in which case no vault is
-    /// open.
+    /// unlocked.
     filesystem: Option<TFs>,
     /// All the users that are currently connected. The keys are their public keys.
     users: BTreeMap<[u8; 32], User>,
-    /// All the vaults that are open at least once.
+    /// All the vaults that are unlocked at least once.
     vaults: BTreeMap<VaultKey, Vault>,
 }
 
 /// See [`Vaults::users`].
 struct User {
-    /// Challenges that have been given to the user and that haven't been used yet, from the oldest to
-    /// the most recent.
-    challenges: VecDeque<[u8; 32]>,
     /// Vaults that the user has opened. The keys are the identifiers used in the interface.
-    vaults: BTreeMap<u64, VaultKey>,
+    vaults: BTreeMap<u64, UserVault>,
     /// Writers that the user has opened. The keys are the identifiers used in the interface.
     writers: BTreeMap<u64, Writer>,
     /// Next key to insert in [`User::vaults`] or [`User::writers`].
     next_id: u64,
 }
 
+/// See [`User::vaults`].
+enum UserVault {
+    /// The content of the vault can't be accessed.
+    Locked {
+        /// Public key that identifies the vault.
+        public_key: [u8; 32],
+        /// Message that identifies the vault.
+        message: Vec<u8>,
+        challenge: [u8; 32],
+        /// `true` if a valid signature has been provided, and the vault is only waiting for the
+        /// filesystem.
+        is_signed: bool,
+    },
+    /// Contains the key in [`Vaults::vaults`].
+    Unlocked(VaultKey),
+}
+
 /// See [`User::writers`].
 struct Writer {
-    /// Key in [`User::vaults`].
+    /// Key in [`User::vaults`]. The vault is always unlocked.
     vault: u64,
     /// Path of the file. Can't change, as a file that has a writer can't be moved.
     path: Vec<String>,
@@ -93,8 +98,8 @@ struct Writer {
 struct Vault {
     /// Path of the directory of the vault.
     directory: Vec<String>,
-    /// Number of times that the vault is open.
-    num_open: usize,
+    /// Number of [`UserVault::Unlocked`] that refer to this vault.
+    num_unlocked: usize,
     /// Always a [`Entry::Directory`].
     root: Entry,
     /// Number of the next file. Never reused, as removing a file can fail.
@@ -107,7 +112,7 @@ struct Vault {
     /// `true` if the index in [`Vault::current_index`] is known to be physically written.
     is_index_flushed: bool,
     /// `true` if writing the other index file than [`Vault::current_index`] has failed. It might
-    /// nonetheless be valid, and would then be used the next time that the vault is opened.
+    /// nonetheless be valid, and would then be used the next time that the vault is unlocked.
     is_other_index_invalid: bool,
     /// Numbers of the files that are no longer in the tree, and that must be removed once the index is
     /// physically written.
@@ -128,9 +133,24 @@ enum Entry {
     Directory(BTreeMap<String, Entry>),
 }
 
-/// The vault couldn't be read, or the filesystem isn't available.
+/// Returned by [`Vaults::unlock_vault`] and [`Vaults::finish_unlock_vault`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OpenVaultError;
+pub enum UnlockVaultError {
+    /// The user hasn't opened this vault.
+    NotOpen,
+    /// The vault is already unlocked, or is waiting for the filesystem.
+    AlreadyUnlocked,
+    /// The signature doesn't match the public key, the message, and the challenge.
+    InvalidSignature,
+    /// The signature is valid, but the filesystem isn't available. [`Vaults::finish_unlock_vault`] must
+    /// be called once it is.
+    WaitingForFilesystem,
+    /// The signature is valid, but the content of the vault couldn't be read.
+    LoadFailed,
+}
+
+/// The content of a vault couldn't be read.
+struct LoadError;
 
 /// Returned by [`Vaults::open_writer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,7 +176,7 @@ impl<TFs: Filesystem> Vaults<TFs> {
 
     /// Changes the filesystem where the files are stored. `None` if it isn't available.
     ///
-    /// All the vaults and writers are closed.
+    /// All the unlocked vaults and all the writers are closed. The locked vaults remain open.
     pub fn set_filesystem(&mut self, mut filesystem: Option<TFs>) {
         if let Some(filesystem) = &mut filesystem {
             let directory = self
@@ -173,7 +193,8 @@ impl<TFs: Filesystem> Vaults<TFs> {
         self.filesystem = filesystem;
         self.vaults.clear();
         for user in self.users.values_mut() {
-            user.vaults.clear();
+            user.vaults
+                .retain(|_, vault| matches!(vault, UserVault::Locked { .. }));
             user.writers.clear();
         }
     }
@@ -183,7 +204,6 @@ impl<TFs: Filesystem> Vaults<TFs> {
         self.users.insert(
             public_key,
             User {
-                challenges: VecDeque::new(),
                 vaults: BTreeMap::new(),
                 writers: BTreeMap::new(),
                 next_id: 0,
@@ -203,72 +223,122 @@ impl<TFs: Filesystem> Vaults<TFs> {
         self.users.remove(public_key);
     }
 
-    /// Registers a challenge that is about to be given to a user. It must be randomly generated.
-    pub fn add_challenge(&mut self, public_key: &[u8; 32], challenge: [u8; 32]) {
-        let Some(user) = self.users.get_mut(public_key) else {
-            return;
-        };
-        // Limit defined by the interface.
-        if user.challenges.len() == 64 {
-            user.challenges.pop_front();
-        }
-        user.challenges.push_back(challenge);
-    }
-
-    /// Verifies that `challenge` is one of the unused challenges of the user, and that `signature` is
-    /// a signature of the concatenation of `message` and `challenge` made with the private key that
-    /// corresponds to `vault_public_key`. The challenge can't be used anymore afterwards.
-    pub fn verify(
+    /// Opens a vault, and returns its identifier. It is locked until [`Vaults::unlock_vault`] is called.
+    ///
+    /// `challenge` must be generated for this call by a cryptographically secure random number
+    /// generator.
+    ///
+    /// # Panic
+    ///
+    /// Panics if the user isn't connected.
+    pub fn open_vault(
         &mut self,
         public_key: &[u8; 32],
-        vault_public_key: &[u8; 32],
-        message: &[u8],
-        challenge: &[u8; 32],
-        signature: &[u8; 64],
-    ) -> Result<VaultKey, VerifyError> {
-        self.users
-            .get_mut(public_key)
-            .and_then(|user| {
-                let index = user.challenges.iter().position(|c| c == challenge)?;
-                user.challenges.remove(index)
-            })
-            .ok_or(VerifyError::InvalidChallenge)?;
+        vault_public_key: [u8; 32],
+        message: Vec<u8>,
+        challenge: [u8; 32],
+    ) -> u64 {
+        let Some(user) = self.users.get_mut(public_key) else {
+            panic!("the user isn't connected")
+        };
+        let id = user.next_id;
+        user.next_id += 1;
+        user.vaults.insert(
+            id,
+            UserVault::Locked {
+                public_key: vault_public_key,
+                message,
+                challenge,
+                is_signed: false,
+            },
+        );
+        id
+    }
 
-        // The strict verification refuses the few public keys for which anyone can create valid
-        // signatures.
-        // As the challenge has a fixed length, there is only one way to split what is signed.
-        ed25519_dalek::VerifyingKey::from_bytes(vault_public_key)
-            .and_then(|key| {
-                key.verify_strict(
-                    &[message, challenge].concat(),
-                    &ed25519_dalek::Signature::from_bytes(signature),
-                )
-            })
-            .map_err(|_| VerifyError::InvalidSignature)?;
+    /// Unlocks a vault if `signature` is a signature of the concatenation of its message and its
+    /// challenge, made with the private key that corresponds to its public key.
+    pub fn unlock_vault(
+        &mut self,
+        public_key: &[u8; 32],
+        vault: u64,
+        signature: &[u8; 64],
+    ) -> Result<(), UnlockVaultError> {
+        match self
+            .users
+            .get_mut(public_key)
+            .and_then(|user| user.vaults.get_mut(&vault))
+        {
+            None => return Err(UnlockVaultError::NotOpen),
+            Some(
+                UserVault::Unlocked(_)
+                | UserVault::Locked {
+                    is_signed: true, ..
+                },
+            ) => return Err(UnlockVaultError::AlreadyUnlocked),
+            Some(UserVault::Locked {
+                public_key,
+                message,
+                challenge,
+                is_signed,
+            }) => {
+                // The strict verification refuses the few public keys for which anyone can create
+                // valid signatures.
+                // As the challenge has a fixed length, there is only one way to split what is signed.
+                ed25519_dalek::VerifyingKey::from_bytes(public_key)
+                    .and_then(|key| {
+                        key.verify_strict(
+                            &[&**message, &*challenge].concat(),
+                            &ed25519_dalek::Signature::from_bytes(signature),
+                        )
+                    })
+                    .map_err(|_| UnlockVaultError::InvalidSignature)?;
+                *is_signed = true;
+            }
+        }
+        self.finish_unlock_vault(public_key, vault)
+    }
+
+    /// Unlocks a vault for which [`Vaults::unlock_vault`] has returned
+    /// [`UnlockVaultError::WaitingForFilesystem`].
+    pub fn finish_unlock_vault(
+        &mut self,
+        public_key: &[u8; 32],
+        vault: u64,
+    ) -> Result<(), UnlockVaultError> {
+        let Some(user_vault) = self
+            .users
+            .get_mut(public_key)
+            .and_then(|user| user.vaults.get_mut(&vault))
+        else {
+            return Err(UnlockVaultError::NotOpen);
+        };
+        let UserVault::Locked {
+            public_key,
+            message,
+            is_signed,
+            ..
+        } = user_vault
+        else {
+            return Err(UnlockVaultError::AlreadyUnlocked);
+        };
+        if !*is_signed {
+            return Err(UnlockVaultError::InvalidSignature);
+        }
+        let Some(filesystem) = &mut self.filesystem else {
+            return Err(UnlockVaultError::WaitingForFilesystem);
+        };
 
         // The public key has a fixed length, and two different vaults thus never have the same
         // input.
         let hash = blake3::Hasher::new()
-            .update(vault_public_key)
+            .update(public_key)
             .update(message)
             .finalize();
-        Ok(VaultKey {
+        let key = VaultKey {
             directory: format!("vault-{hash}"),
-        })
-    }
-
-    /// Opens a vault, and returns its identifier.
-    pub fn open_vault(
-        &mut self,
-        public_key: &[u8; 32],
-        key: &VaultKey,
-    ) -> Result<u64, OpenVaultError> {
-        let (Some(filesystem), Some(user)) = (&mut self.filesystem, self.users.get_mut(public_key))
-        else {
-            return Err(OpenVaultError);
         };
-        if let Some(vault) = self.vaults.get_mut(key) {
-            vault.num_open += 1;
+        if let Some(vault) = self.vaults.get_mut(&key) {
+            vault.num_unlocked += 1;
         } else {
             let directory = self
                 .directory
@@ -276,16 +346,17 @@ impl<TFs: Filesystem> Vaults<TFs> {
                 .chain([&key.directory])
                 .cloned()
                 .collect::<Vec<_>>();
-            self.vaults
-                .insert(key.clone(), Vault::load(filesystem, directory)?);
+            let Ok(vault) = Vault::load(filesystem, directory) else {
+                *is_signed = false;
+                return Err(UnlockVaultError::LoadFailed);
+            };
+            self.vaults.insert(key.clone(), vault);
         }
-        let id = user.next_id;
-        user.next_id += 1;
-        user.vaults.insert(id, key.clone());
-        Ok(id)
+        *user_vault = UserVault::Unlocked(key);
+        Ok(())
     }
 
-    /// Closes a vault and all the writers opened through it. Does nothing if it isn't open.
+    /// Closes a vault, locked or not, and all the writers opened through it. Does nothing if it isn't open.
     pub fn close_vault(&mut self, public_key: &[u8; 32], vault: u64) {
         let Some(user) = self.users.get_mut(public_key) else {
             return;
@@ -300,7 +371,7 @@ impl<TFs: Filesystem> Vaults<TFs> {
             self.close_writer(public_key, writer);
         }
 
-        let Some(key) = self
+        let Some(UserVault::Unlocked(key)) = self
             .users
             .get_mut(public_key)
             .and_then(|user| user.vaults.remove(&vault))
@@ -309,11 +380,11 @@ impl<TFs: Filesystem> Vaults<TFs> {
         };
         let (Some(filesystem), Some(vault)) = (&mut self.filesystem, self.vaults.get_mut(&key))
         else {
-            // No vault is open if there is no filesystem.
+            // No vault is unlocked if there is no filesystem.
             unreachable!()
         };
-        vault.num_open -= 1;
-        if vault.num_open == 0 {
+        vault.num_unlocked -= 1;
+        if vault.num_unlocked == 0 {
             if !vault.obsolete_files.is_empty() || vault.is_other_index_invalid {
                 // In case of failure, the obsolete files are found again the next time that the vault
                 // is opened.
@@ -725,24 +796,32 @@ impl<TFs: Filesystem> Vaults<TFs> {
         outcome.map(|_| ()).map_err(to_failure)
     }
 
-    /// Finds a vault that a user has opened.
+    /// Finds a vault that a user has opened and unlocked.
     fn vault(
         &mut self,
         public_key: &[u8; 32],
         vault: u64,
     ) -> Result<(&mut Vault, &mut TFs), FailureReason> {
-        let Some(key) = self
+        let key = match self
             .users
             .get(public_key)
             .and_then(|user| user.vaults.get(&vault))
-        else {
-            return Err(FailureReason::VaultNotOpen(
-                persistent_storage::VaultNotOpen { tag: () },
-            ));
+        {
+            Some(UserVault::Unlocked(key)) => key,
+            Some(UserVault::Locked { .. }) => {
+                return Err(FailureReason::VaultLocked(
+                    persistent_storage::VaultLocked { tag: () },
+                ));
+            }
+            None => {
+                return Err(FailureReason::VaultNotOpen(
+                    persistent_storage::VaultNotOpen { tag: () },
+                ));
+            }
         };
         let (Some(vault), Some(filesystem)) = (self.vaults.get_mut(key), &mut self.filesystem)
         else {
-            // No vault is open if there is no filesystem.
+            // No vault is unlocked if there is no filesystem.
             unreachable!()
         };
         Ok((vault, filesystem))
@@ -751,20 +830,15 @@ impl<TFs: Filesystem> Vaults<TFs> {
 
 impl Vault {
     /// Reads the tree of a vault, or creates the directory of the vault if it doesn't exist.
-    fn load(
-        filesystem: &mut impl Filesystem,
-        directory: Vec<String>,
-    ) -> Result<Self, OpenVaultError> {
+    fn load(filesystem: &mut impl Filesystem, directory: Vec<String>) -> Result<Self, LoadError> {
         let path = directory.iter().map(String::as_str).collect::<Vec<_>>();
         let files = match filesystem.list_files_unordered(&path) {
             Ok(files) => files,
             Err(Error::NotFound) => {
-                filesystem
-                    .create_directory(&path)
-                    .map_err(|_| OpenVaultError)?;
+                filesystem.create_directory(&path).map_err(|_| LoadError)?;
                 Vec::new()
             }
-            Err(_) => return Err(OpenVaultError),
+            Err(_) => return Err(LoadError),
         };
 
         // Size of each of the files that contain the content of the files of the vault.
@@ -787,9 +861,7 @@ impl Vault {
             num_index_files += 1;
             let path = path.iter().copied().chain([name]).collect::<Vec<_>>();
             // If the disk fails, don't use the other index, as it might be older.
-            let content = filesystem
-                .read_file(&path, *size)
-                .map_err(|_| OpenVaultError)?;
+            let content = filesystem.read_file(&path, *size).map_err(|_| LoadError)?;
             if let Some((version, tree)) = decode_index(&content)
                 && newest
                     .as_ref()
@@ -805,18 +877,18 @@ impl Vault {
                 let Some(Some(root @ Entry::Directory(_))) =
                     decode_entry(&mut tree, &mut sizes, &mut next_file)
                 else {
-                    return Err(OpenVaultError);
+                    return Err(LoadError);
                 };
                 (root, Some(index), version)
             }
             // The second index is only created once the first one is physically written. If it doesn't
             // exist, the machine has lost power before anything has been stored in the vault.
             None if num_index_files < 2 => (Entry::Directory(BTreeMap::new()), None, 0),
-            None => return Err(OpenVaultError),
+            None => return Err(LoadError),
         };
 
         Ok(Vault {
-            num_open: 1,
+            num_unlocked: 1,
             root,
             next_file,
             // Nothing needs to be physically written if there is no index.

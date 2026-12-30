@@ -2,7 +2,7 @@
 
 #![cfg(test)]
 
-use super::{OpenVaultError, Vaults, VerifyError};
+use super::{UnlockVaultError, Vaults};
 use crate::{
     filesystem::{Error, Filesystem},
     persistent_storage::{self, EntryKind, FailureReason},
@@ -306,25 +306,32 @@ fn fuzz() {
     let no_space_left = FailureReason::NoSpaceLeft(persistent_storage::NoSpaceLeft { tag: () });
     let other_failure = FailureReason::OtherFailure(persistent_storage::OtherFailure { tag: () });
 
-    let mut verifier = Vaults::<TestFilesystem>::new(Vec::new());
-    verifier.user_connected([0; 32]);
-    let keys = [([1; 32], &b"foo"[..]), ([1; 32], b"bar"), ([2; 32], b"foo")].map(
-        |(private_key, message)| {
-            let private_key = ed25519_dalek::SigningKey::from_bytes(&private_key);
-            let signature =
-                ed25519_dalek::Signer::sign(&private_key, &[message, &[5; 32]].concat());
-            verifier.add_challenge(&[0; 32], [5; 32]);
-            verifier
-                .verify(
-                    &[0; 32],
-                    private_key.verifying_key().as_bytes(),
-                    message,
-                    &[5; 32],
-                    &signature.to_bytes(),
-                )
-                .unwrap()
-        },
-    );
+    /// Opens and unlocks a vault. Closes it in case of failure.
+    fn open_and_unlock(
+        vaults: &mut Vaults<TestFilesystem>,
+        user: &[u8; 32],
+        (private_key, message): &([u8; 32], &[u8]),
+    ) -> Result<u64, UnlockVaultError> {
+        let private_key = ed25519_dalek::SigningKey::from_bytes(private_key);
+        let vault = vaults.open_vault(
+            user,
+            private_key.verifying_key().to_bytes(),
+            message.to_vec(),
+            [5; 32],
+        );
+        let signature =
+            ed25519_dalek::Signer::sign(&private_key, &[*message, &[5; 32]].concat()).to_bytes();
+        match vaults.unlock_vault(user, vault, &signature) {
+            Ok(()) => Ok(vault),
+            Err(err) => {
+                vaults.close_vault(user, vault);
+                Err(err)
+            }
+        }
+    }
+
+    // Private key and message of each vault.
+    let keys = [([1; 32], &b"foo"[..]), ([1; 32], b"bar"), ([2; 32], b"foo")];
 
     let mut num_per_outcome = BTreeMap::<String, u32>::new();
     let mut num_power_losses = 0;
@@ -390,7 +397,10 @@ fn fuzz() {
                     state.borrow_mut().lose_power();
                     num_power_losses += 1;
                     vaults.set_filesystem(None);
-                    assert_eq!(vaults.open_vault(&[0; 32], &keys[0]), Err(OpenVaultError));
+                    assert_eq!(
+                        open_and_unlock(&mut vaults, &[0; 32], &keys[0]),
+                        Err(UnlockVaultError::WaitingForFilesystem)
+                    );
                     vaults.set_filesystem(Some(TestFilesystem(state.clone())));
                 } else {
                     for user in 0..3 {
@@ -426,9 +436,10 @@ fn fuzz() {
             if handles.is_empty() || operation < 4 {
                 let index = random() % 3;
                 let user = [u8::try_from(random() % 3).unwrap(); 32];
-                let handle = match vaults.open_vault(&user, &keys[index]) {
+                let handle = match open_and_unlock(&mut vaults, &user, &keys[index]) {
                     Ok(handle) => handle,
-                    Err(OpenVaultError) => {
+                    Err(err) => {
+                        assert_eq!(err, UnlockVaultError::LoadFailed);
                         assert_ne!(failure_rate, 0);
                         continue;
                     }
@@ -825,12 +836,13 @@ fn fuzz() {
         }
         vaults.user_connected([0; 32]);
         for key in &keys {
-            let vault = vaults.open_vault(&[0; 32], key).unwrap();
-            if vaults.flush(&[0; 32], vault).is_err() {
+            let handle = open_and_unlock(&mut vaults, &[0; 32], key).unwrap();
+            if vaults.flush(&[0; 32], handle).is_err() {
                 panic!()
             }
-            let vault = &mut vaults.vaults.get_mut(key).unwrap();
-            let prefix = format!("dir/{}/", key.directory);
+            // This is the only vault that is unlocked.
+            let vault = vaults.vaults.values().next().unwrap();
+            let prefix = format!("{}/", vault.directory.join("/"));
             let mut num_files = 0;
             let mut stack = vec![&vault.root];
             while let Some(entry) = stack.pop() {
@@ -857,6 +869,8 @@ fn fuzz() {
                     .count(),
                 num_files
             );
+            vaults.close_vault(&[0; 32], handle);
+            assert!(vaults.vaults.is_empty());
         }
     }
 
@@ -899,10 +913,10 @@ fn fuzz() {
     assert!(num_lost_modifications > 20);
 }
 
-/// Checks that challenges and signatures are verified, that each combination of public key and message
-/// has a different key, and that the maximum depth can't be exceeded by moving a directory.
+/// Checks that only the right signature unlocks a vault, that each combination of public key and message
+/// has its own directory, and that the maximum depth can't be exceeded by moving a directory.
 #[test]
-fn challenges_signatures_and_depth() {
+fn unlocking_and_depth() {
     /// Filesystem that never fails and whose content is never read.
     struct WriteOnly;
 
@@ -942,8 +956,19 @@ fn challenges_signatures_and_depth() {
         }
     }
 
+    /// Vault that is expected to be open.
+    struct Model<'a> {
+        user: [u8; 32],
+        id: u64,
+        private_key: &'a ed25519_dalek::SigningKey,
+        message: &'static [u8],
+        challenge: [u8; 32],
+        /// `true` if a valid signature has been provided.
+        is_signed: bool,
+        is_unlocked: bool,
+    }
+
     let mut vaults = Vaults::new(vec![String::from("dir")]);
-    vaults.set_filesystem(Some(WriteOnly));
     for user in 0..2 {
         vaults.user_connected([user; 32]);
     }
@@ -958,85 +983,154 @@ fn challenges_signatures_and_depth() {
     };
     let private_keys = [[1; 32], [2; 32]].map(|key| ed25519_dalek::SigningKey::from_bytes(&key));
     let messages = [&b""[..], b"foo", b"fop", b"foo\0"];
-    // For each user, the challenges that can be used.
-    let mut challenges = [Vec::<[u8; 32]>::new(), Vec::new()];
-    // Challenges that have been used, that have been forgotten, or that have never existed.
-    let mut invalid_challenges = vec![[0xff; 32]];
-    let mut keys = BTreeMap::new();
-    let mut num_successes = 0;
-    let mut num_replays = 0;
-    let mut num_wrong_user = 0;
-    let mut num_invalid_signatures = 0;
-    for step in 0..3000u32 {
-        let user = random(2);
-        let public_key = [u8::try_from(user).unwrap(); 32];
-        if random(100) < 52 {
+    let mut is_available = false;
+    let mut models = Vec::<Model>::new();
+    // Signatures that have been valid at some point.
+    let mut old_signatures = vec![[0; 64]];
+    let mut directories = BTreeMap::new();
+    let mut num_unlocked = 0;
+    let mut num_delayed = 0;
+    let mut num_invalid = 0;
+    for step in 0..5000u32 {
+        let operation = random(100);
+        if operation < 3 {
+            is_available = !is_available;
+            vaults.set_filesystem(is_available.then_some(WriteOnly));
+            // The vaults that are locked remain open.
+            models.retain(|model| {
+                assert!(!is_available || !model.is_unlocked);
+                let is_open = !model.is_unlocked;
+                if !is_open {
+                    assert_eq!(
+                        vaults.entry(&model.user, model.id, &[]),
+                        Err(FailureReason::VaultNotOpen(
+                            persistent_storage::VaultNotOpen { tag: () }
+                        ))
+                    );
+                }
+                is_open
+            });
+            for model in &mut models {
+                if is_available && model.is_signed {
+                    assert_eq!(vaults.finish_unlock_vault(&model.user, model.id), Ok(()));
+                    model.is_unlocked = true;
+                    num_delayed += 1;
+                } else {
+                    assert_eq!(
+                        vaults.finish_unlock_vault(&model.user, model.id),
+                        Err(if model.is_signed {
+                            UnlockVaultError::WaitingForFilesystem
+                        } else {
+                            UnlockVaultError::InvalidSignature
+                        })
+                    );
+                }
+            }
+        } else if models.is_empty() || (operation < 30 && models.len() < 20) {
+            let user = [u8::try_from(random(2)).unwrap(); 32];
+            let private_key = &private_keys[random(2)];
+            let message = messages[random(4)];
             let mut challenge = [0; 32];
             challenge[..4].copy_from_slice(&step.to_le_bytes());
-            vaults.add_challenge(&public_key, challenge);
-            challenges[user].push(challenge);
-            if challenges[user].len() > 64 {
-                invalid_challenges.push(challenges[user].remove(0));
-            }
-            continue;
-        }
-
-        let source = [
-            &challenges[user],
-            &challenges[1 - user],
-            &invalid_challenges,
-        ][[0, 0, 0, 1, 2][random(5)]];
-        if source.is_empty() {
-            continue;
-        }
-        let challenge = source[random(source.len())];
-        let private_key = &private_keys[random(2)];
-        let vault_key = private_key.verifying_key().to_bytes();
-        let message = messages[random(4)];
-        let mut signed = (private_key, [message, &challenge].concat());
-        let mut flipped_bit = None;
-        match random(8) {
-            0 => signed.0 = &private_keys[random(2)],
-            1 => signed.1 = [messages[random(4)], &challenge].concat(),
-            2 => signed.1 = [message, &invalid_challenges[0]].concat(),
-            3 => signed.1 = message.to_vec(),
-            4 => flipped_bit = Some(random(512)),
-            _ => {}
-        }
-        let mut signature = ed25519_dalek::Signer::sign(signed.0, &signed.1).to_bytes();
-        if let Some(bit) = flipped_bit {
-            signature[bit / 8] ^= 1 << (bit % 8);
-        }
-
-        let outcome = vaults.verify(&public_key, &vault_key, message, &challenge, &signature);
-        if let Some(index) = challenges[user].iter().position(|c| *c == challenge) {
-            // Can't be used again, even if the signature is invalid.
-            challenges[user].remove(index);
-            invalid_challenges.push(challenge);
-            if signed == (private_key, [message, &challenge].concat()) && flipped_bit.is_none() {
-                // The same vault always has the same key.
-                let key = outcome.unwrap();
-                let expected = keys.entry((vault_key, message)).or_insert(key.clone());
-                assert_eq!(*expected, key);
-                num_successes += 1;
-            } else {
-                assert_eq!(outcome, Err(VerifyError::InvalidSignature));
-                num_invalid_signatures += 1;
-            }
+            let id = vaults.open_vault(
+                &user,
+                private_key.verifying_key().to_bytes(),
+                message.to_vec(),
+                challenge,
+            );
+            assert!(!models.iter().any(|m| (m.user, m.id) == (user, id)));
+            models.push(Model {
+                user,
+                id,
+                private_key,
+                message,
+                challenge,
+                is_signed: false,
+                is_unlocked: false,
+            });
+        } else if operation < 45 {
+            // Close a vault, no matter its state.
+            let model = models.swap_remove(random(models.len()));
+            vaults.close_vault(&model.user, model.id);
+            assert_eq!(
+                vaults.unlock_vault(&model.user, model.id, &old_signatures[0]),
+                Err(UnlockVaultError::NotOpen)
+            );
         } else {
-            assert_eq!(outcome, Err(VerifyError::InvalidChallenge));
-            if challenges[1 - user].contains(&challenge) {
-                num_wrong_user += 1;
+            let index = random(models.len());
+            let other_challenge = models[random(models.len())].challenge;
+            let model = &mut models[index];
+            let sign = |private_key: &ed25519_dalek::SigningKey, parts: [&[u8]; 2]| {
+                ed25519_dalek::Signer::sign(private_key, &parts.concat()).to_bytes()
+            };
+            let valid = sign(model.private_key, [model.message, &model.challenge]);
+            let signature = match random(12) {
+                0 => sign(&private_keys[random(2)], [model.message, &model.challenge]),
+                1 => sign(model.private_key, [messages[random(4)], &model.challenge]),
+                2 => sign(model.private_key, [model.message, &other_challenge]),
+                3 => sign(model.private_key, [model.message, &[]]),
+                4 | 5 => old_signatures[random(old_signatures.len())],
+                6 => {
+                    let mut signature = valid;
+                    let bit = random(512);
+                    signature[bit / 8] ^= 1 << (bit % 8);
+                    signature
+                }
+                _ => valid,
+            };
+            let outcome = vaults.unlock_vault(&model.user, model.id, &signature);
+            if model.is_signed {
+                assert_eq!(outcome, Err(UnlockVaultError::AlreadyUnlocked));
+            } else if signature != valid {
+                assert_eq!(outcome, Err(UnlockVaultError::InvalidSignature));
+                num_invalid += 1;
             } else {
-                num_replays += 1;
+                model.is_signed = true;
+                old_signatures.push(valid);
+                if is_available {
+                    assert_eq!(outcome, Ok(()));
+                    model.is_unlocked = true;
+                    num_unlocked += 1;
+                } else {
+                    assert_eq!(outcome, Err(UnlockVaultError::WaitingForFilesystem));
+                }
             }
         }
+
+        for model in &models {
+            match vaults.vault(&model.user, model.id) {
+                Ok((vault, _)) => {
+                    assert!(model.is_unlocked);
+                    // The same vault always has the same directory.
+                    let expected = directories
+                        .entry((model.private_key.to_bytes(), model.message))
+                        .or_insert(vault.directory.clone());
+                    assert_eq!(*expected, vault.directory);
+                }
+                Err(err) => {
+                    assert!(!model.is_unlocked);
+                    assert_eq!(
+                        err,
+                        FailureReason::VaultLocked(persistent_storage::VaultLocked { tag: () })
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            vaults
+                .vaults
+                .values()
+                .map(|vault| vault.num_unlocked)
+                .sum::<usize>(),
+            models.iter().filter(|model| model.is_unlocked).count()
+        );
     }
-    assert!(num_successes > 100);
-    assert!(num_replays > 100);
-    assert!(num_wrong_user > 100);
-    assert!(num_invalid_signatures > 100);
-    assert_eq!(keys.values().collect::<BTreeSet<_>>().len(), 8);
+    assert!(num_unlocked > 100);
+    assert!(num_delayed > 100);
+    assert!(num_invalid > 100);
+    assert_eq!(directories.values().collect::<BTreeSet<_>>().len(), 8);
+
+    vaults.set_filesystem(Some(WriteOnly));
 
     // With this public key, which is the neutral element of the curve, this signature is valid for
     // everything according to the least strict definition of Ed25519.
@@ -1044,14 +1138,22 @@ fn challenges_signatures_and_depth() {
     neutral[0] = 1;
     let mut signature = [0; 64];
     signature[0] = 1;
-    vaults.add_challenge(&[0; 32], [5; 32]);
+    let vault = vaults.open_vault(&[0; 32], neutral, b"foo".to_vec(), [5; 32]);
     assert_eq!(
-        vaults.verify(&[0; 32], &neutral, b"foo", &[5; 32], &signature),
-        Err(VerifyError::InvalidSignature)
+        vaults.unlock_vault(&[0; 32], vault, &signature),
+        Err(UnlockVaultError::InvalidSignature)
     );
 
-    let vault = vaults
-        .open_vault(&[0; 32], keys.values().next().unwrap())
+    let vault = vaults.open_vault(
+        &[0; 32],
+        private_keys[0].verifying_key().to_bytes(),
+        b"foo".to_vec(),
+        [5; 32],
+    );
+    let signature =
+        ed25519_dalek::Signer::sign(&private_keys[0], &[&b"foo"[..], &[5; 32]].concat());
+    vaults
+        .unlock_vault(&[0; 32], vault, &signature.to_bytes())
         .unwrap();
     for len in 1..=16 {
         for name in ["a", "b"] {
