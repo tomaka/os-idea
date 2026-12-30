@@ -10,6 +10,7 @@ mod input;
 mod kernel_modules;
 mod network;
 mod programs;
+mod tcp;
 pub mod udp;
 mod vulkan;
 
@@ -271,6 +272,12 @@ pub fn run() -> ! {
             .unwrap_or_else(|_| unreachable!());
         executor_builder
             .register_native_interface(
+                tcp::bindings::tcp::HASH,
+                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+            )
+            .unwrap_or_else(|_| unreachable!());
+        executor_builder
+            .register_native_interface(
                 udp::bindings::udp::HASH,
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
@@ -323,6 +330,7 @@ pub fn run() -> ! {
         alloc::collections::BTreeMap::<(std::time::Instant, u64), ([u8; 32], u32)>::new();
     let mut next_timer_key = 0u64;
 
+    let mut tcp = tcp::Tcp::new();
     let mut udp = udp::Udp::new();
     let mut files_disks = files_disks::FilesDisks::new(
         // It is built from a `String`.
@@ -387,11 +395,12 @@ pub fn run() -> ! {
         match outcome {
             outcome @ (executor::RunOutcome::Ran | executor::RunOutcome::Idle) => {
                 // If the executor is idle, sleep until the next timer deadline, until a UDP socket
-                // that a request is waiting for has received a datagram, until a GPU helper has
-                // answered a request, until a monitor shows a new image, until the user uses the
-                // keyboard or the mouse, or until something has happened on a disk. Otherwise, check
-                // for the same events without waiting, as the executor might never be idle. Same if
-                // there are still programs to start.
+                // that a request is waiting for has received a datagram, until a TCP connection that a
+                // request is waiting for is ready, until a GPU helper has answered a request, until a
+                // monitor shows a new image, until the user uses the keyboard or the mouse, or until
+                // something has happened on a disk. Otherwise, check for the same events without
+                // waiting, as the executor might never be idle. Same if there are still programs to
+                // start.
                 // Mirror of the `timespec` structure: seconds and nanoseconds.
                 let timeout = if starting_programs || matches!(outcome, executor::RunOutcome::Ran) {
                     Some([0, 0])
@@ -408,6 +417,7 @@ pub fn run() -> ! {
                     .sockets_to_poll_unordered()
                     .map(|(port, _)| port)
                     .collect::<Vec<_>>();
+                let tcp_sockets = tcp.sockets_to_poll_unordered().collect::<Vec<_>>();
                 let vulkan_fds = vulkan.fds_to_poll_unordered().collect::<Vec<_>>();
                 let input_fds = input_devices.fds_to_poll_unordered().collect::<Vec<_>>();
                 let files_disks_fds = files_disks.fds_to_poll_unordered().collect::<Vec<_>>();
@@ -418,6 +428,13 @@ pub fn run() -> ! {
                         events: 0x1, // POLLIN
                         revents: 0,
                     })
+                    .chain(tcp_sockets.iter().map(|socket| PollFd {
+                        fd: socket.fd,
+                        // POLLIN and POLLOUT
+                        events: if socket.readable { 0x1 } else { 0 }
+                            | if socket.writable { 0x4 } else { 0 },
+                        revents: 0,
+                    }))
                     .chain(vulkan_fds.iter().map(|fd| PollFd {
                         fd: fd.fd,
                         events: if fd.writable { 0x5 } else { 0x1 }, // POLLIN and POLLOUT
@@ -459,9 +476,11 @@ pub fn run() -> ! {
                     println!("ppoll failed: {err}");
                 }
                 // The UDP sockets are at the start of `poll_fds`, in the same order as
-                // `udp_ports`, and are followed with the file descriptors of the `vulkan` interface,
-                // then the ones of the `input` interface, then the ones of the `files-disks` interface.
+                // `udp_ports`, and are followed with the TCP sockets, then the file descriptors of the
+                // `vulkan` interface, then the ones of the `input` interface, then the ones of the
+                // `files-disks` interface.
                 let (udp_poll_fds, poll_fds) = poll_fds.split_at(udp_ports.len());
+                let (tcp_poll_fds, poll_fds) = poll_fds.split_at(tcp_sockets.len());
                 let (vulkan_poll_fds, poll_fds) = poll_fds.split_at(vulkan_fds.len());
                 let (input_poll_fds, files_disks_poll_fds) = poll_fds.split_at(input_fds.len());
                 for (port, poll_fd) in udp_ports.into_iter().zip(udp_poll_fds) {
@@ -471,6 +490,19 @@ pub fn run() -> ! {
                     if let Some(response) = udp.on_readable(port) {
                         executor.respond_native(
                             &udp::bindings::udp::HASH,
+                            &response.requester,
+                            response.id,
+                            response.message,
+                        );
+                    }
+                }
+                for (socket, poll_fd) in tcp_sockets.into_iter().zip(tcp_poll_fds) {
+                    if poll_fd.revents == 0 {
+                        continue;
+                    }
+                    for response in tcp.on_ready(&socket.source) {
+                        executor.respond_native(
+                            &tcp::bindings::tcp::HASH,
                             &response.requester,
                             response.id,
                             response.message,
@@ -562,6 +594,46 @@ pub fn run() -> ! {
                         response.message,
                     );
                 }
+            }
+            executor::RunOutcome::NativeRequest {
+                interface,
+                sender,
+                id,
+                message,
+            } if interface == tcp::bindings::tcp::HASH => {
+                match tcp.request(sender, id, &message) {
+                    Ok(Some(response)) => {
+                        executor.respond_native(&tcp::bindings::tcp::HASH, &sender, id, response);
+                    }
+                    Ok(None) => {}
+                    // TODO: kill the sender?
+                    Err(tcp::InvalidMessage) => println!("Invalid tcp request"),
+                }
+            }
+            executor::RunOutcome::NativeNotification {
+                interface,
+                sender,
+                message,
+            } if interface == tcp::bindings::tcp::HASH => {
+                match tcp.notification(sender, &message) {
+                    Ok(responses) => {
+                        for response in responses {
+                            executor.respond_native(
+                                &tcp::bindings::tcp::HASH,
+                                &response.requester,
+                                response.id,
+                                response.message,
+                            );
+                        }
+                    }
+                    // TODO: kill the sender?
+                    Err(tcp::InvalidMessage) => println!("Invalid tcp notification"),
+                }
+            }
+            executor::RunOutcome::NativeUserTerminated { interface, user }
+                if interface == tcp::bindings::tcp::HASH =>
+            {
+                tcp.user_terminated(&user);
             }
             executor::RunOutcome::NativeRequest {
                 interface,
@@ -905,8 +977,8 @@ pub fn run() -> ! {
                 println!("Invalid notification on the random interface");
             }
             // None of the `test`, `realtime-clock`, and `random` interfaces needs to track its users,
-            // and the `executor`, `timer`, `vulkan`, `input`, and `files-disks` interfaces don't need
-            // to know when a user connects.
+            // and the `executor`, `timer`, `tcp`, `vulkan`, `input`, and `files-disks` interfaces don't
+            // need to know when a user connects.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
             // Can't happen, as only the interfaces above are registered as native.
