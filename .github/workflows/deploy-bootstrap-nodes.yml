@@ -1,91 +1,34 @@
-# Deploys the bootstrap nodes on Scaleway.
+# Deploys the bootstrap nodes on Scaleway, every time that a commit is pushed to `main`. Nodes whose
+# image hasn't changed are left untouched.
 #
-# The `plan` job shows what would change, then the `deploy` job makes exactly these changes once they
-# have been approved. This requires two environments in the settings of the repository. Both of them
-# must only allow the `main` branch, and must contain these secrets:
+# This requires an environment named `bootstrap-nodes` in the settings of the repository. It must
+# only allow the `main` branch, must not have any required reviewer, and must contain these secrets:
 #
-# - `SCALEWAY_CREDENTIALS`: Content of the file to pass to `--scaleway-credentials-path`. The API key
-#   of `bootstrap-nodes-plan` only needs to be able to read.
+# - `SCALEWAY_CREDENTIALS`: Content of the file to pass to `--scaleway-credentials-path`.
 # - `P2P_PRIVATE_KEYS`: Content of the file to pass to `--p2p-private-keys-path`.
-#
-# The `bootstrap-nodes` environment must additionally have a required reviewer.
 #
 # The disk images and everything that is built here contain the private keys, and must never be
 # uploaded as artifacts or saved in the cache.
 name: Deploy bootstrap nodes
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      instance_type:
-        description: Type of the Instances. Changing it replaces all the nodes.
-        default: DEV1-S
-        required: true
 
 permissions:
   contents: read
 
-# Two deployments must never happen at the same time, and must never be interrupted.
+# Two deployments must never happen at the same time, and must never be interrupted. If several
+# commits are pushed during a deployment, only the latest one is deployed afterwards.
 concurrency:
   group: deploy-bootstrap-nodes
   cancel-in-progress: false
 
 jobs:
-  plan:
-    name: Show the changes
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    environment: bootstrap-nodes-plan
-    timeout-minutes: 180
-    outputs:
-      has-changes: ${{ steps.summary.outputs.has-changes }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Prepare the build
-        uses: ./.github/actions/restore-build-caches
-
-      - name: Build the images and find the changes
-        env:
-          SCALEWAY_CREDENTIALS: ${{ secrets.SCALEWAY_CREDENTIALS }}
-          P2P_PRIVATE_KEYS: ${{ secrets.P2P_PRIVATE_KEYS }}
-          INSTANCE_TYPE: ${{ inputs.instance_type }}
-        run: |
-          umask 077
-          printf '%s\n' "$SCALEWAY_CREDENTIALS" > "$RUNNER_TEMP/scaleway-credentials"
-          printf '%s\n' "$P2P_PRIVATE_KEYS" > "$RUNNER_TEMP/p2p-private-keys"
-          unset SCALEWAY_CREDENTIALS P2P_PRIVATE_KEYS
-          cargo run --locked --package xtask -- bootnodes-deploy-scaleway \
-            --scaleway-credentials-path "$RUNNER_TEMP/scaleway-credentials" \
-            --p2p-private-keys-path "$RUNNER_TEMP/p2p-private-keys" \
-            --scaleway-instance-type "$INSTANCE_TYPE" \
-            --save-changes-path "$RUNNER_TEMP/changes.md"
-
-      - name: Show the changes in the summary
-        id: summary
-        run: |
-          if [ -s "$RUNNER_TEMP/changes.md" ]; then
-            echo "has-changes=true" >> "$GITHUB_OUTPUT"
-            cat "$RUNNER_TEMP/changes.md" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "has-changes=false" >> "$GITHUB_OUTPUT"
-            echo "Everything is already up to date." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Upload the list of changes
-        if: steps.summary.outputs.has-changes == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: changes
-          path: ${{ runner.temp }}/changes.md
-          if-no-files-found: error
-
   deploy:
     name: Deploy
-    needs: plan
-    if: needs.plan.outputs.has-changes == 'true'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: bootstrap-nodes
     timeout-minutes: 360
@@ -97,19 +40,10 @@ jobs:
       - name: Prepare the build
         uses: ./.github/actions/restore-build-caches
 
-      - name: Download the list of changes
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: changes
-          path: ${{ runner.temp }}
-
-      # This fails without changing anything if the changes are no longer the ones that have been
-      # approved.
       - name: Build the images and make the changes
         env:
           SCALEWAY_CREDENTIALS: ${{ secrets.SCALEWAY_CREDENTIALS }}
           P2P_PRIVATE_KEYS: ${{ secrets.P2P_PRIVATE_KEYS }}
-          INSTANCE_TYPE: ${{ inputs.instance_type }}
         run: |
           umask 077
           printf '%s\n' "$SCALEWAY_CREDENTIALS" > "$RUNNER_TEMP/scaleway-credentials"
@@ -118,5 +52,4 @@ jobs:
           cargo run --locked --package xtask -- bootnodes-deploy-scaleway \
             --scaleway-credentials-path "$RUNNER_TEMP/scaleway-credentials" \
             --p2p-private-keys-path "$RUNNER_TEMP/p2p-private-keys" \
-            --scaleway-instance-type "$INSTANCE_TYPE" \
-            --approved-changes-path "$RUNNER_TEMP/changes.md"
+            --yes
