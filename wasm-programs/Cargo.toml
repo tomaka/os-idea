@@ -11,7 +11,8 @@ members = [
     "tcp-denied",
     "test",
     "udp-denied",
-    "udp-test"
+    "udp-test",
+    "web-browser"
 ]
 
 # The executor compiles the programs when the system starts, which takes a time that grows with

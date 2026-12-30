@@ -59,6 +59,7 @@ pub fn build_wasm_programs_unordered(
         "test",
         "udp-denied",
         "udp-test",
+        "web-browser",
     ]
     .into_iter()
     .map(|program_name| {
