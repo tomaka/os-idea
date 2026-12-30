@@ -10,7 +10,6 @@ members = [
     "p2p-server-starter",
     "program-mailbox",
     "startup-programs-document",
-    "startup-programs-document-exec",
     "wasi-to-redshirt",
     "wat-to-wasm",
     "xtask"

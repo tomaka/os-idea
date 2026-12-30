@@ -1,7 +1,6 @@
 use crate::{
     Target, bootstrap_nodes, build_init, build_init_gpu_helper, build_kernel, build_wasm_programs,
 };
-use alloc::collections::BTreeSet;
 use core::{net::IpAddr, num::NonZero};
 use std::{
     ffi::OsStr,
@@ -19,9 +18,9 @@ pub struct BuildOutput {
     pub device_trees: Vec<PathBuf>,
     /// Path to the init ramdisk.
     pub init: PathBuf,
-    /// Wasm program that starts the other Wasm programs. See
-    /// [`startup_programs_document_exec::build_init2`].
-    pub init2: Vec<u8>,
+    /// Document that describes the Wasm programs that `init` starts. See the documentation of the
+    /// [`startup_programs_document`] crate for its format. Always valid.
+    pub startup_programs: String,
     /// Path to the `init-gpu-helper` executable.
     pub gpu_helper: PathBuf,
     /// Path to the directory containing the shared libraries of `init-gpu-helper`. See
@@ -35,7 +34,6 @@ pub struct BuildOutput {
 }
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/files-disks.cddl");
-interface_bindings::interface_bindings_definitions_only!("../interfaces/init-startup.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
@@ -200,33 +198,19 @@ pub fn build(
         startup_programs.push('\n');
     }
 
-    // All the interfaces built in the system are implemented by `init`. This list must match the
-    // interfaces that `init` registers.
-    let system_interfaces = [
-        files_disks::HASH,
-        init_startup::HASH,
-        input::HASH,
-        random::HASH,
-        realtime_clock::HASH,
-        test::HASH,
-        timer::HASH,
-        udp::HASH,
-        vulkan::HASH,
-    ]
-    .into_iter()
-    .collect::<BTreeSet<_>>();
-
-    let init2 = startup_programs_document_exec::build_init2(&startup_programs, &system_interfaces)
-        .unwrap_or_else(|err| {
-            panic!(
-                "invalid list of startup programs: {}",
-                startup_programs_document::Diagnostic {
-                    source: &startup_programs,
-                    span: err.span(),
-                    message: &err,
-                }
-            )
-        });
+    // `init` panics if the document is invalid.
+    if let Err(err) =
+        startup_programs_document::parse(&startup_programs).and_then(|document| document.validate())
+    {
+        panic!(
+            "invalid list of startup programs: {}",
+            startup_programs_document::Diagnostic {
+                source: &startup_programs,
+                span: err.span.clone(),
+                message: &err,
+            }
+        );
+    }
 
     let init = build_init::build_init(multi, target.architecture());
     overall.inc(1);
@@ -237,7 +221,7 @@ pub fn build(
         kernel_modules,
         device_trees,
         init,
-        init2,
+        startup_programs,
         gpu_helper,
         gpu_libraries,
         firmware,
