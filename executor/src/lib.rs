@@ -28,7 +28,7 @@ mod tests;
 use alloc::{
     borrow::Cow,
     boxed::Box,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     string::String,
     sync::{Arc, Weak},
     vec::Vec,
@@ -36,8 +36,9 @@ use alloc::{
 use core::{
     alloc::Allocator,
     fmt,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     task::Waker,
+    time::Duration,
 };
 use program_mailbox::{Delivery, DeliveryKind};
 
@@ -56,12 +57,26 @@ pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
     host_events: crossbeam_queue::SegQueue<RunOutcome>,
     /// See [`ExecutorBuilder::set_events_waker`].
     events_waker: Waker,
+    /// See [`ExecutorBuilder::set_clock`].
+    clock: Box<dyn Fn() -> Duration + Send + Sync>,
+    /// Mailbox containing each [`AtomicWaiter`] whose [`AtomicWaiter::timeout`] is `Some`, indexed
+    /// by the value of this field. Entries are inserted while the lock of this mailbox is held. An
+    /// entry can be missing for a short time while its [`AtomicWaiter`] is being woken up, and can
+    /// remain for a short time after the mailbox has been destroyed.
+    ///
+    /// This lock can be locked while the one of a [`Mailbox`] is held, but not the other way
+    /// around.
+    // TODO: do better than a spin::Mutex
+    timeouts:
+        spin::Mutex<BTreeMap<(Duration, u64), Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>>,
+    /// Value that makes the next key of [`Executor::timeouts`] unique.
+    next_timeout_id: AtomicU64,
     /// Mailbox of each instance that hasn't been destroyed yet and of each external program,
     /// indexed by public key.
     ///
     /// If both this lock and the one of [`Executor::external_programs`] are held at the same
-    /// time, this one must be locked first. The lock of a [`Mailbox`] must always be locked last,
-    /// and the locks of two different [`Mailbox`]es must never be held at the same time.
+    /// time, this one must be locked first. The lock of a [`Mailbox`] must always be locked after
+    /// these two, and the locks of two different [`Mailbox`]es must never be held at the same time.
     // TODO: do better than a spin::Mutex
     mailboxes: spin::Mutex<
         hashbrown::HashMap<
@@ -89,16 +104,20 @@ pub struct ExecutorBuilder {
     threads_waker: Waker,
     /// See [`ExecutorBuilder::set_events_waker`].
     events_waker: Waker,
+    /// See [`ExecutorBuilder::set_clock`].
+    clock: Box<dyn Fn() -> Duration + Send + Sync>,
 }
 
 impl ExecutorBuilder {
-    /// Initializes a new builder. Initially, no interface is implemented natively.
+    /// Initializes a new builder. Initially, no interface is implemented natively, and the clock
+    /// always returns zero.
     #[inline]
     pub fn new() -> Self {
         ExecutorBuilder {
             native_interfaces: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
             threads_waker: Waker::noop().clone(),
             events_waker: Waker::noop().clone(),
+            clock: Box::new(|| Duration::ZERO),
         }
     }
 
@@ -113,11 +132,23 @@ impl ExecutorBuilder {
     }
 
     /// Sets the [`Waker`] that is woken up every time an event is ready to be returned by
-    /// [`Executor::next_event`]. The restrictions are the same as for
+    /// [`Executor::next_event`], and every time the duration that [`Executor::wake_timed_out`] has
+    /// returned might have become too long. The restrictions are the same as for
     /// [`ExecutorBuilder::set_threads_waker`].
     #[inline]
     pub fn set_events_waker(&mut self, waker: Waker) {
         self.events_waker = waker;
+    }
+
+    /// Sets the function that returns the current time, used for the timeouts of the
+    /// `memory.atomic.wait32` and `memory.atomic.wait64` instructions. The origin is arbitrary, but
+    /// the value must never decrease, including between two CPU cores.
+    ///
+    /// The restrictions are the same as for [`ExecutorBuilder::set_threads_waker`]. If no clock is
+    /// set, only timeouts of zero elapse.
+    #[inline]
+    pub fn set_clock(&mut self, clock: Box<dyn Fn() -> Duration + Send + Sync>) {
+        self.clock = clock;
     }
 
     /// Registers the given interface as being implemented natively by the host, for all the
@@ -153,6 +184,9 @@ impl ExecutorBuilder {
             native_interfaces: self.native_interfaces,
             host_events: crossbeam_queue::SegQueue::new(),
             events_waker: self.events_waker,
+            clock: self.clock,
+            timeouts: spin::Mutex::new(BTreeMap::new()),
+            next_timeout_id: AtomicU64::new(0),
             mailboxes: spin::Mutex::new(hashbrown::HashMap::with_hasher(
                 fnv::FnvBuildHasher::default(),
             )),
@@ -203,8 +237,9 @@ enum ReadyStatus {
     /// return.
     MessageDelivered,
     /// The thread is suspended in a `memory.atomic.wait32` or `memory.atomic.wait64` instruction,
-    /// and has been woken up by a `memory.atomic.notify` instruction.
-    Notified,
+    /// which must return the given value: 0 if the thread has been woken up by a
+    /// `memory.atomic.notify` instruction, or 2 if the timeout has elapsed.
+    AtomicWaitEnded { result: i32 },
     /// The thread is suspended in a call to an imported function of type
     /// [`ModuleImport::WaitForMessage`], [`ModuleImport::WaitForResponse`], or
     /// [`ModuleImport::WaitForInterfaceMessage`], and must check whether [`MailboxState::queue`]
@@ -281,9 +316,9 @@ enum MailboxOwner<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allo
         /// these threads, except for messages that didn't fit in the buffer of another thread.
         message_waiters: VecDeque<(Thread<TCodeAlloc, TStackAlloc, TMemAlloc>, MessageWait)>,
         /// Threads suspended in a `memory.atomic.wait32` or `memory.atomic.wait64` instruction,
-        /// alongside with the address, ordered by when they have started waiting.
+        /// ordered by when they have started waiting.
         // TODO: finding the threads to notify is `O(n)`; this only matters if there are many cores
-        atomic_waiters: VecDeque<(Thread<TCodeAlloc, TStackAlloc, TMemAlloc>, u32)>,
+        atomic_waiters: VecDeque<AtomicWaiter<TCodeAlloc, TStackAlloc, TMemAlloc>>,
     },
     /// The mailbox is owned by an external program.
     External {
@@ -295,6 +330,17 @@ enum MailboxOwner<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allo
     /// whose remaining threads must be destroyed instead of being run. Messages sent to it must be
     /// discarded, and requests must fail. This state is final.
     Destroyed,
+}
+
+/// Thread suspended in a `memory.atomic.wait32` or `memory.atomic.wait64` instruction.
+struct AtomicWaiter<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
+    /// The suspended thread.
+    thread: Thread<TCodeAlloc, TStackAlloc, TMemAlloc>,
+    /// Address that the thread is waiting on.
+    address: u32,
+    /// Key in [`Executor::timeouts`], or `None` if the thread waits forever. Contains the value of
+    /// the clock when the timeout elapses, and a unique identifier.
+    timeout: Option<(Duration, u64)>,
 }
 
 /// Entry in [`MailboxState::queue`].
@@ -434,6 +480,48 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         self.host_events.pop()
     }
 
+    /// Marks as ready the threads that are suspended in a `memory.atomic.wait32` or
+    /// `memory.atomic.wait64` instruction whose timeout has elapsed.
+    ///
+    /// Returns the duration after which this function must be called again, or `None` if no thread
+    /// is waiting with a timeout. If a thread starts waiting with a shorter timeout in the
+    /// meantime, the waker passed to [`ExecutorBuilder::set_events_waker`] is woken up, and this
+    /// function must be called again as well.
+    pub fn wake_timed_out(&self) -> Option<Duration> {
+        let now = (self.clock)();
+        loop {
+            // The lock is released at the end of the block, before locking the mailbox.
+            let (timeout, mailbox) = {
+                let mut timeouts = self.timeouts.lock();
+                let entry = timeouts.first_entry()?;
+                if entry.key().0 > now {
+                    return Some(entry.key().0 - now);
+                }
+                entry.remove_entry()
+            };
+
+            let Some(mailbox) = mailbox.upgrade() else {
+                continue;
+            };
+            // The thread might have been notified or its instance terminated since the lock has been
+            // released, in which case there is nothing to do.
+            if let MailboxOwner::Instance { atomic_waiters, .. } = &mut mailbox.state.lock().owner
+                && let Some(index) = atomic_waiters
+                    .iter()
+                    .position(|waiter| waiter.timeout == Some(timeout))
+            {
+                let Some(waiter) = atomic_waiters.remove(index) else {
+                    unreachable!()
+                };
+                self.ready.push(ReadyThread {
+                    thread: waiter.thread,
+                    status: ReadyStatus::AtomicWaitEnded { result: 2 },
+                });
+                self.threads_waker.wake_by_ref();
+            }
+        }
+    }
+
     /// Pops a thread from the queue of threads that are ready, and runs it until it parks itself,
     /// sends a message, returns from its `main` function, or fails.
     ///
@@ -446,8 +534,8 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// being run.
     ///
     /// Returns `false` if no thread is ready. Threads become ready again when a message is
-    /// delivered to them, which includes calls to [`Executor::respond_native`], or when another
-    /// thread notifies them. See [`ExecutorBuilder::set_threads_waker`].
+    /// delivered to them, which includes calls to [`Executor::respond_native`], when another
+    /// thread notifies them, or when [`Executor::wake_timed_out`] is called. See [`ExecutorBuilder::set_threads_waker`].
     ///
     /// This function can be called by multiple CPU cores at the same time, in which case they run
     /// different threads. [`low_level_vm::Builder::build`] describes what is necessary in order for
@@ -474,7 +562,9 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 .vm
                 .call("main", &[low_level_vm::Value::I32(thread_id.cast_signed())]),
             ReadyStatus::MessageDelivered => thread.vm.resume(None),
-            ReadyStatus::Notified => thread.vm.resume(Some(low_level_vm::Value::I32(0))),
+            ReadyStatus::AtomicWaitEnded { result } => {
+                thread.vm.resume(Some(low_level_vm::Value::I32(result)))
+            }
             ReadyStatus::WaitingForMessage(wait) => {
                 let Some((unparked, message_len)) = self.receive(thread, wait) else {
                     return true;
@@ -509,15 +599,6 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     expected,
                     timeout,
                 }) => {
-                    // The executor has no notion of time. Programs that need a timeout must use an
-                    // interface that provides one.
-                    // TODO: support timeouts? this would let programs measure time without having
-                    // access to any interface
-                    // TODO: report the error somehow
-                    if timeout >= 0 {
-                        break;
-                    }
-
                     let instance = Arc::clone(&thread.instance);
                     let mut state = instance.mailbox.state.lock();
                     // The value must be read while the lock is held, as otherwise another thread
@@ -527,17 +608,40 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     let Some(value) = thread.vm.atomic_load(address, expected) else {
                         unreachable!()
                     };
-                    if value == expected {
-                        if let MailboxOwner::Instance { atomic_waiters, .. } = &mut state.owner {
-                            atomic_waiters.push_back((thread, address));
-                        } else {
-                            drop(state);
-                            self.destroy_thread(thread);
-                        }
-                        return true;
+                    if value != expected || timeout == 0 {
+                        drop(state);
+                        let result = if value != expected { 1 } else { 2 };
+                        outcome = thread.vm.resume(Some(low_level_vm::Value::I32(result)));
+                        continue;
                     }
-                    drop(state);
-                    outcome = thread.vm.resume(Some(low_level_vm::Value::I32(1)));
+                    let MailboxOwner::Instance { atomic_waiters, .. } = &mut state.owner else {
+                        drop(state);
+                        self.destroy_thread(thread);
+                        return true;
+                    };
+                    // A negative timeout means that the thread waits forever.
+                    let timeout = u64::try_from(timeout).ok().map(|timeout| {
+                        (
+                            (self.clock)().saturating_add(Duration::from_nanos(timeout)),
+                            self.next_timeout_id.fetch_add(1, Ordering::Relaxed),
+                        )
+                    });
+                    atomic_waiters.push_back(AtomicWaiter {
+                        thread,
+                        address,
+                        timeout,
+                    });
+                    if let Some(timeout) = timeout {
+                        let mut timeouts = self.timeouts.lock();
+                        timeouts.insert(timeout, Arc::downgrade(&instance.mailbox));
+                        if timeouts
+                            .first_key_value()
+                            .is_some_and(|(first, _)| *first == timeout)
+                        {
+                            self.events_waker.wake_by_ref();
+                        }
+                    }
+                    return true;
                 }
                 Ok(low_level_vm::RunOutcome::AtomicNotify { address, count }) => {
                     let mut num_notified = 0u32;
@@ -547,14 +651,17 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         while num_notified < count
                             && let Some(index) = atomic_waiters
                                 .iter()
-                                .position(|(_, waited)| *waited == address)
+                                .position(|waiter| waiter.address == address)
                         {
-                            let Some((notified, _)) = atomic_waiters.remove(index) else {
+                            let Some(waiter) = atomic_waiters.remove(index) else {
                                 unreachable!()
                             };
+                            if let Some(timeout) = waiter.timeout {
+                                self.timeouts.lock().remove(&timeout);
+                            }
                             self.ready.push(ReadyThread {
-                                thread: notified,
-                                status: ReadyStatus::Notified,
+                                thread: waiter.thread,
+                                status: ReadyStatus::AtomicWaitEnded { result: 0 },
                             });
                             self.threads_waker.wake_by_ref();
                             num_notified += 1;
@@ -1039,10 +1146,13 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             atomic_waiters,
         } = owner
         {
+            for timeout in atomic_waiters.iter().filter_map(|waiter| waiter.timeout) {
+                self.timeouts.lock().remove(&timeout);
+            }
             for thread in message_waiters
                 .into_iter()
                 .map(|(thread, _)| thread)
-                .chain(atomic_waiters.into_iter().map(|(thread, _)| thread))
+                .chain(atomic_waiters.into_iter().map(|waiter| waiter.thread))
             {
                 self.ready.push(ReadyThread {
                     thread,
@@ -1642,8 +1752,7 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     ///
     /// The threads of an instance are never interrupted. A thread that has nothing to do must either
     /// wait for a message or use the `memory.atomic.wait32` or `memory.atomic.wait64` instruction.
-    /// The timeout of these two instructions must be negative, meaning infinite, otherwise the
-    /// instance is destroyed. All the functions below only suspend the thread that calls them.
+    /// All the functions below only suspend the thread that calls them.
     ///
     /// The parameters of `notification` are a pointer and a length of a buffer containing the
     /// message. The parameters of `request` are the same, preceded with an identifier of the

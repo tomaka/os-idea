@@ -272,6 +272,7 @@ pub fn run() -> ! {
         let mut executor_builder = executor::ExecutorBuilder::new();
         executor_builder.set_threads_waker(Arc::clone(&threads_waker).into());
         executor_builder.set_events_waker(Arc::clone(&events_waker).into());
+        executor_builder.set_clock(Box::new(move || monotonic_origin.elapsed()));
         executor_builder
             .register_native_interface(
                 executor_interface::bindings::executor::HASH,
@@ -410,6 +411,11 @@ pub fn run() -> ! {
             executor.respond_native(&timer_interface::timer::HASH, &requester, id, response);
         }
 
+        // Moment when `wake_timed_out` must be called again, if any.
+        let next_timed_out = executor
+            .wake_timed_out()
+            .and_then(|duration| std::time::Instant::now().checked_add(duration));
+
         // The visible windows might have changed during the previous iteration.
         for response in input.set_visible_programs(
             u64::try_from(monotonic_origin.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -439,7 +445,8 @@ pub fn run() -> ! {
         match event.unwrap_or(executor::RunOutcome::Idle) {
             // `Ran` is never returned by `next_event`.
             executor::RunOutcome::Ran | executor::RunOutcome::Idle => {
-                // Sleep until the executor has an event, until the next timer deadline, until a UDP socket
+                // Sleep until the executor has an event, until the next timer deadline or the end of
+                // the timeout of a thread of a program, until a UDP socket
                 // that a request is waiting for has received a datagram, until a TCP connection that a
                 // request is waiting for is ready, until a GPU helper has answered a request, until a
                 // monitor shows a new image, until the user uses the keyboard or the mouse, or until
@@ -449,13 +456,21 @@ pub fn run() -> ! {
                 let timeout = if starting_programs {
                     Some([0, 0])
                 } else {
-                    timers.first_key_value().map(|((deadline, _), _)| {
-                        let duration = deadline.saturating_duration_since(now);
-                        [
-                            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
-                            i64::from(duration.subsec_nanos()),
-                        ]
-                    })
+                    timers
+                        .first_key_value()
+                        .map(|((deadline, _), _)| *deadline)
+                        .into_iter()
+                        .chain(next_timed_out)
+                        .min()
+                        .map(|deadline| {
+                            // Starting programs might have taken a long time since `now`.
+                            let duration =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            [
+                                i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+                                i64::from(duration.subsec_nanos()),
+                            ]
+                        })
                 };
                 let udp_ports = udp
                     .sockets_to_poll_unordered()
