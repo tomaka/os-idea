@@ -11,7 +11,7 @@
 //! The messages that `init` exchanges with the handler of `content-address-fetch` go through an
 //! external program registered in the executor with the public key of `init`.
 //!
-//! The user is expected to call [`Programs::make_progress`] before every run of the executor, to pass
+//! The user is expected to call [`Programs::make_progress`] regularly, to pass
 //! the events of the `executor` interface, to send the responses that are returned, and to call
 //! [`Programs::on_message_ready`] when the executor generates
 //! [`executor::RunOutcome::ExternalMessageReady`].
@@ -176,7 +176,8 @@ impl Programs {
     /// have all been started, sets the handler of the `content-address-fetch` interface if it is
     /// ready, then starts fetching the programs that have been found to be missing.
     ///
-    /// Must be called after initialization and after every call to another function. Returns `true` if
+    /// Must be called after initialization and after calling the other functions, although not
+    /// necessarily immediately. Returns `true` if
     /// it must be called again even if nothing else happens in the meantime.
     ///
     /// Only one program is started at a time because compiling a program can take a long time. The

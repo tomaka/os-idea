@@ -198,7 +198,7 @@ pub fn build(
         startup_programs.push('\n');
     }
 
-    // `init` ignores the document if it is invalid, in which case nothing would start.
+    // `init` panics if the document is invalid.
     if let Err(err) =
         startup_programs_document::parse(&startup_programs).and_then(|document| document.validate())
     {

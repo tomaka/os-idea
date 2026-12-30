@@ -61,6 +61,10 @@ struct Timex {
 /// See the documentation of the `startup_programs_document` crate for the format of this file.
 ///
 /// The public key of the init program is different every time it starts.
+///
+/// # Panic
+///
+/// Panics if `startup-programs.toml` can't be read or is invalid.
 pub fn run() -> ! {
     // The programs are stored on the boot partition, which is mounted read-only at `/boot`.
     // In order to find it, mount `sysfs` and `devtmpfs`, then look for the block device whose
@@ -293,30 +297,21 @@ pub fn run() -> ! {
         executor_builder.build()
     };
 
-    // If the document can't be used, the system is left without any program.
-    let startup_programs = match std::fs::read_to_string("/boot/startup-programs.toml") {
-        Ok(source) => startup_programs_document::parse(&source)
-            .and_then(|document| document.validate().map(|()| document))
-            .map_err(|err| {
-                println!(
-                    "Invalid /boot/startup-programs.toml: {}",
-                    startup_programs_document::Diagnostic {
-                        source: &source,
-                        span: err.span.clone(),
-                        message: &err,
-                    }
-                );
-            })
-            .ok(),
-        Err(err) => {
-            println!("Failed to read /boot/startup-programs.toml: {err}");
-            None
-        }
-    }
-    .unwrap_or_else(|| startup_programs_document::Document {
-        programs: alloc::collections::BTreeMap::new(),
-        programs_fetch_handler: None,
-    });
+    // Nothing useful can be done without a valid document.
+    let startup_programs = std::fs::read_to_string("/boot/startup-programs.toml")
+        .unwrap_or_else(|err| panic!("failed to read /boot/startup-programs.toml: {err}"));
+    let startup_programs = startup_programs_document::parse(&startup_programs)
+        .and_then(|document| document.validate().map(|()| document))
+        .unwrap_or_else(|err| {
+            panic!(
+                "invalid /boot/startup-programs.toml: {}",
+                startup_programs_document::Diagnostic {
+                    source: &startup_programs,
+                    span: err.span.clone(),
+                    message: &err,
+                }
+            )
+        });
     let mut programs = programs::Programs::new(
         x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
         &startup_programs,
@@ -341,6 +336,11 @@ pub fn run() -> ! {
             .collect::<Vec<_>>(),
     );
     let mut vulkan = vulkan::Vulkan::new(gpus, displays);
+
+    // `true` if no program was ready to run during the previous iteration of the loop.
+    let mut executor_idle = true;
+    // Moment when the next program is started even if the executor isn't idle.
+    let mut next_program_start = std::time::Instant::now();
 
     // Event loop. Runs the instances that are ready, answers the requests sent on the
     // interfaces implemented natively, and sleeps when nothing is ready.
@@ -370,10 +370,21 @@ pub fn run() -> ! {
             );
         }
 
-        // `true` if some programs can still be started, in which case the loop must not sleep.
-        let starting_programs = programs.make_progress(&executor, load_program_from_disk);
+        // Compiling a program blocks everything else. The programs that have already been started are
+        // thus executed until they have nothing left to do, or for a short time if they are busy,
+        // before starting the next one.
+        // `true` if some programs might still be started, in which case the loop must not sleep.
+        let starting_programs = if executor_idle || now >= next_program_start {
+            let starting_programs = programs.make_progress(&executor, load_program_from_disk);
+            next_program_start = std::time::Instant::now() + core::time::Duration::from_millis(100);
+            starting_programs
+        } else {
+            true
+        };
 
-        match executor.run() {
+        let outcome = executor.run();
+        executor_idle = matches!(outcome, executor::RunOutcome::Idle);
+        match outcome {
             outcome @ (executor::RunOutcome::Ran | executor::RunOutcome::Idle) => {
                 // If the executor is idle, sleep until the next timer deadline, until a UDP socket
                 // that a request is waiting for has received a datagram, until a GPU helper has
