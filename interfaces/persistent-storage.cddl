@@ -1,0 +1,415 @@
+; Stores files that persist after the program that has written them terminates, and after the
+; machine restarts.
+;
+; The files are found in vaults. A vault is identified by an ed25519 public key and a message. The
+; public key typically identifies a user, and the message indicates what the vault is for, for
+; example "awesome browser cookies" or "my game save files".
+;
+; Opening a vault is done in two steps. The program first sends the public key and the message, and
+; the handler answers with the vault, which is locked, and a challenge, which is a random value. The
+; program must then unlock the vault by sending a signature of the message followed with the
+; challenge, made with the private key that corresponds to the public key. By signing, the user thus
+; gives access to one specific kind of data, to one specific program, and only once. A signature
+; can't be used again later, or by another program that has obtained it.
+;
+; The handler of this interface must:
+;
+; - Generate a new challenge every time a vault is opened, with a cryptographically secure random
+;   number generator. The challenge is only valid for this vault, and thus for this program, this
+;   public key, and this message.
+; - Verify the signature, and refuse all access to the content of a vault that is locked.
+; - Store each combination of public key and message separately. Two vaults that have the same
+;   public key but different messages, or the same message but different public keys, have nothing
+;   in common, and a program can never access the content of a vault that it hasn't opened.
+; - Never remove or modify the content of a vault by itself, contrary to the `cache` interface.
+;
+; Any number of programs can use this interface, and the same vault can be opened multiple times
+; simultaneously, by the same program or by different ones. All of them see the same files. However,
+; a file can only have one writer at any given time. See `open-writer-request`.
+;
+; The messages that a program sends about the same vault, including the ones about its writers, are
+; processed in the order in which they are sent.
+;
+; Every message and every response starts with a tag that identifies its type. This tag is the
+; xxHash64, with a seed of 0, of its name in this document.
+
+message =
+    [ open-vault-request, open-vault-response ] /
+    [ unlock-vault-request, unlock-vault-response ] /
+    close-vault-notification /
+    [ flush-request, flush-response ] /
+    [ list-directory-request, list-directory-response ] /
+    [ get-entry-request, get-entry-response ] /
+    [ create-directory-request, create-directory-response ] /
+    [ remove-request, remove-response ] /
+    [ rename-request, rename-response ] /
+    [ read-file-request, read-file-response ] /
+    [ open-writer-request, open-writer-response ] /
+    [ write-request, write-response ] /
+    [ resize-request, resize-response ] /
+    close-writer-notification
+
+; Identifies an open vault, either locked or unlocked, in the other messages. Only valid for the
+; program that has opened it. Never reused.
+vault = uint
+
+; Identifies a writer in the other messages. Only valid for the program that has opened it. Never
+; reused.
+writer = uint
+
+; Response to a request that has succeeded and that doesn't return anything.
+success = [
+    tag: 0x6d28ab33201fe964,
+]
+
+; Response to a request that has failed.
+failure = [
+    tag: 0x7808f6ccf4921d07,
+    reason: failure-reason,
+]
+
+failure-reason =
+    vault-not-open /
+    vault-locked /
+    writer-not-open /
+    not-found /
+    already-exists /
+    not-a-file /
+    not-a-directory /
+    directory-not-empty /
+    invalid-path /
+    has-writer /
+    no-space-left /
+    file-too-large /
+    other-failure
+
+; The vault has been closed, or has never been opened by the sender of the request. The handler
+; closes all the unlocked vaults by itself if the disk where they are stored is disconnected.
+vault-not-open = [
+    tag: 0xfe37a52348acb42c,
+]
+
+; The vault is open, but no valid signature has been provided. See `unlock-vault-request`.
+vault-locked = [
+    tag: 0xb2f062bf29848160,
+]
+
+; The writer has been closed, possibly at the same time as its vault, or has never been opened by
+; the sender of the request.
+writer-not-open = [
+    tag: 0xf64672059319a12b,
+]
+
+; There is nothing at the given path, or one of its parent directories doesn't exist.
+not-found = [
+    tag: 0x8b2061de6b095911,
+]
+
+; There is already something at the given path.
+already-exists = [
+    tag: 0x23ee5ee4036caff0,
+]
+
+; The path designates a directory.
+not-a-file = [
+    tag: 0x2abc2f1886a2e9ba,
+]
+
+; The path, or one of its parents, designates a file.
+not-a-directory = [
+    tag: 0x9cca0df417d21764,
+]
+
+; The directory can't be removed or replaced, as it isn't empty.
+directory-not-empty = [
+    tag: 0xd518d4d5d87b94d2,
+]
+
+; The path doesn't respect the rules described in `path`, or can't be used for this request.
+invalid-path = [
+    tag: 0x17ecb881d0ff58fd,
+]
+
+; The file, or one of the files that the directory directly or indirectly contains, has a writer.
+; This writer might belong to a different program.
+has-writer = [
+    tag: 0xde7319c8c71b4165,
+]
+
+no-space-left = [
+    tag: 0xfc102e09b0c46877,
+]
+
+; The handler doesn't support files of this size.
+file-too-large = [
+    tag: 0x8941aaba464822a2,
+]
+
+; Any other reason, for example a hardware failure or a lack of memory.
+other-failure = [
+    tag: 0x241baeb393870ae3,
+]
+
+
+; # Vaults
+
+; Starts opening a vault. The vault is locked, and its content can't be accessed, until
+; `unlock-vault-request` has succeeded.
+open-vault-request = [
+    tag: 0xae5b969bd25e41d8,
+    ; Ed25519 public key.
+    public-key: bytes .size 32,
+    ; Compared byte by byte. Can be empty.
+    message: bytes,
+]
+
+; Doesn't indicate whether the public key is valid, or whether the vault contains anything.
+open-vault-response = [
+    tag: 0x2b7f4c11b28e7b03,
+    ; Uses resources until `close-vault-notification` is sent, even if it is never unlocked.
+    vault: vault,
+    ; Must be signed in order to unlock this vault. Different every time.
+    challenge: bytes .size 32,
+]
+
+; Unlocks a vault. If it has never been unlocked before, it is empty.
+;
+; If the signature is valid but the disk where the vaults are stored isn't connected, for example
+; because the system has just started, the request is answered once it is, which might never happen.
+; It is answered with `vault-not-open` if the vault is closed in the meantime.
+unlock-vault-request = [
+    tag: 0x577b40aaa064d1ef,
+    vault: vault,
+    ; Ed25519 signature, as defined in RFC 8032, of the concatenation of the message and the
+    ; challenge of this vault. This is the variant without any context or prior hashing.
+    signature: bytes .size 64,
+]
+
+; In case of `invalid-signature` or `unlock-vault-failure`, the vault remains locked. It is possible
+; to try again with the same challenge, and the vault must still be closed.
+unlock-vault-response =
+    vault-unlocked /
+    vault-already-unlocked /
+    invalid-signature /
+    unlock-vault-failure /
+    vault-not-open
+
+vault-unlocked = [
+    tag: 0x78d2302537824f85,
+]
+
+; The vault is already unlocked, or a previous request with a valid signature is waiting for the
+; disk. The signature hasn't been verified.
+vault-already-unlocked = [
+    tag: 0xed2e9ba7504a4fd5,
+]
+
+; The signature doesn't match the public key, the message, and the challenge, or the public key is
+; invalid. Doesn't indicate whether the vault contains anything.
+invalid-signature = [
+    tag: 0x1906ec647bc01699,
+]
+
+; The signature is valid, but the content of the vault can't be accessed, for example because the
+; disk has failed.
+unlock-vault-failure = [
+    tag: 0xda8468521797700d,
+]
+
+; Closes a vault, either locked or unlocked, alongside with all the writers that have been opened
+; through it. The content of the vault isn't affected. Does nothing if the vault isn't open.
+;
+; All the vaults that a program has opened are automatically closed when it terminates.
+close-vault-notification = [
+    tag: 0x3577f9e8f09baae6,
+    vault: vault,
+]
+
+; Waits until all the modifications that have already been made to a vault are physically stored,
+; and thus can't be lost if the machine loses power. This otherwise happens automatically after a
+; short time.
+flush-request = [
+    tag: 0xb1757865de360a79,
+    vault: vault,
+]
+
+flush-response = success / failure
+
+
+; # Files and directories
+
+; Path of a file or directory within its vault. Contains the name of each of the parent directories,
+; starting from the root, then the name of the file or directory itself. Empty for the root
+; directory, which always exists and can't be removed or renamed.
+;
+; A name contains between 1 and 255 bytes, can't be `.` or `..`, and can't contain any `/` or null
+; character. All the other names are allowed, no matter how the handler stores the files. Names are
+; compared byte by byte, and two names that only differ by their casing are thus different.
+;
+; The handler can refuse paths that contain more than 32 names.
+path = [ * tstr ]
+
+; Asks for everything that a directory contains.
+list-directory-request = [
+    tag: 0xcbf7451bab6b1014,
+    vault: vault,
+    path: path,
+]
+
+list-directory-response = directory-content / failure
+
+directory-content = [
+    tag: 0x6927583037647271,
+    ; In no particular order.
+    entries: [ * directory-entry ],
+]
+
+directory-entry = [
+    name: tstr,
+    kind: entry-kind,
+]
+
+entry-kind = file / directory
+
+file = [
+    tag: 0x6d51284275156668,
+    ; In bytes.
+    size: uint,
+]
+
+directory = [
+    tag: 0x3640fa3e17d843a1,
+]
+
+; Asks for what is found at the given path.
+get-entry-request = [
+    tag: 0x572bad7ea5bea854,
+    vault: vault,
+    path: path,
+]
+
+get-entry-response = file / directory / failure
+
+; Creates an empty directory. Fails if there is already something at this path. The parent directory
+; must exist.
+create-directory-request = [
+    tag: 0xcf01d9e608edb64b,
+    vault: vault,
+    path: path,
+]
+
+create-directory-response = success / failure
+
+; Removes a file or an empty directory. Fails if it is a file that has a writer.
+remove-request = [
+    tag: 0x6b375bdf65f0667d,
+    vault: vault,
+    path: path,
+]
+
+remove-response = success / failure
+
+; Changes the name of a file or directory, or moves it to another directory of the same vault.
+; Moving a directory inside of itself fails with `invalid-path`.
+;
+; Fails if one of the files that would be moved or replaced has a writer.
+;
+; If the machine loses power, either all or nothing of this operation has been done.
+rename-request = [
+    tag: 0x06ed60167c664caa,
+    vault: vault,
+    old-path: path,
+    new-path: path,
+    ; What to do if there is already something at the new path. If `false`, the request fails. If
+    ; `true`, it is replaced. A file can only replace a file, and a directory can only replace an
+    ; empty directory.
+    replace: bool,
+]
+
+rename-response = success / failure
+
+; Reads a part of a file.
+;
+; It is possible to read a file that has a writer. If a file is modified or replaced between two
+; requests, the data that is read can be a mix of the old and new contents.
+read-file-request = [
+    tag: 0xaeb456747018be0f,
+    vault: vault,
+    path: path,
+    ; In bytes, from the start of the file.
+    offset: uint,
+    ; In bytes. At most 16 MiB.
+    length: 0..16777216,
+]
+
+read-file-response = file-content / failure
+
+file-content = [
+    tag: 0x07cd490e058b54ea,
+    ; Only shorter than what was requested if the end of the file has been reached.
+    data: bytes,
+]
+
+
+; # Writing files
+
+; Opens a writer, which is the only way to modify the content of a file. If there is nothing at the
+; given path, an empty file is created. The parent directory must exist. If the file already exists,
+; its content is left untouched.
+;
+; A file can only have one writer at any given time, amongst all the programs that have opened the
+; vault. If the file already has a writer, even one that belongs to the sender of the request, the
+; request immediately fails with `has-writer`.
+;
+; In order to replace the content of a file without any risk of losing the previous content, write
+; the new content to a different file, close the writer, use `flush-request`, then use
+; `rename-request`.
+open-writer-request = [
+    tag: 0x3c170da03e73242b,
+    vault: vault,
+    path: path,
+]
+
+open-writer-response = writer-opened / failure
+
+; The writer exists until `close-writer-notification` is sent, or until the vault through which it
+; has been opened is closed.
+writer-opened = [
+    tag: 0xa2466470ddcffbd7,
+    writer: writer,
+    ; Current size of the file, in bytes. Can only be modified through this writer.
+    size: uint,
+]
+
+; Writes data to a file, and makes the file larger if necessary. If `offset` is past the end of the
+; file, the gap is filled with zeros.
+;
+; In case of failure, a part of the data might have been written.
+write-request = [
+    tag: 0x22664e0a47e5a262,
+    writer: writer,
+    ; In bytes, from the start of the file.
+    offset: uint,
+    data: bytes,
+]
+
+; The data is immediately visible to all the programs that have opened the vault. See
+; `flush-request` for when it is physically stored.
+write-response = success / failure
+
+; Changes the size of a file, either by removing its end or by adding zeros.
+resize-request = [
+    tag: 0xd99e2f59b3e232b4,
+    writer: writer,
+    ; In bytes.
+    size: uint,
+]
+
+resize-response = success / failure
+
+; Closes a writer, after which it is possible to open another one for the same file. The requests
+; that have been sent before are still processed. Does nothing if the writer isn't open.
+close-writer-notification = [
+    tag: 0xa78e78bb90599851,
+    writer: writer,
+]

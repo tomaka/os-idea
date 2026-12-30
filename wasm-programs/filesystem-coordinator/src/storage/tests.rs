@@ -156,6 +156,26 @@ fn fuzz() {
                 .map(|_| ())
                 .ok_or(Error::NotFound)
         }
+
+        // The operations below aren't used by the cache.
+        fn list_files_unordered(&mut self, _: &[&str]) -> Result<Vec<(String, u64)>, Error> {
+            unreachable!()
+        }
+        fn file_size(&mut self, _: &[&str]) -> Result<u64, Error> {
+            unreachable!()
+        }
+        fn read_file_part(&mut self, _: &[&str], _: u64, _: u64) -> Result<Vec<u8>, Error> {
+            unreachable!()
+        }
+        fn write_file(&mut self, _: &[&str], _: u64, _: &[u8]) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn resize_file(&mut self, _: &[&str], _: u64) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            unreachable!()
+        }
     }
 
     // Number of times that each interesting situation has happened.
@@ -339,6 +359,26 @@ fn eviction_order() {
                 .remove(&path.join("/"))
                 .map(|_| ())
                 .ok_or(Error::NotFound)
+        }
+
+        // The operations below aren't used by the cache.
+        fn list_files_unordered(&mut self, _: &[&str]) -> Result<Vec<(String, u64)>, Error> {
+            unreachable!()
+        }
+        fn file_size(&mut self, _: &[&str]) -> Result<u64, Error> {
+            unreachable!()
+        }
+        fn read_file_part(&mut self, _: &[&str], _: u64, _: u64) -> Result<Vec<u8>, Error> {
+            unreachable!()
+        }
+        fn write_file(&mut self, _: &[&str], _: u64, _: &[u8]) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn resize_file(&mut self, _: &[&str], _: u64) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn flush(&mut self) -> Result<(), Error> {
+            unreachable!()
         }
     }
 
