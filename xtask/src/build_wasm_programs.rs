@@ -44,7 +44,7 @@ pub fn build_wasm_programs_unordered(
     fs::create_dir_all(&output_dir)
         .unwrap_or_else(|err| panic!("failed to create {}: {err}", output_dir.display()));
 
-    let caches_volume_id = disk_image::CACHES_VOLUME_ID
+    let storage_volume_id = disk_image::STORAGE_VOLUME_ID
         .to_le_bytes()
         .map(|byte| format!("{byte:02x}"))
         .concat();
@@ -71,8 +71,8 @@ pub fn build_wasm_programs_unordered(
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", wasi_path.display()));
         bar.set_message(format!("converting {program_name} from WASI"));
         let args = if program_name == "filesystem-coordinator" {
-            // Stores at most 128 MiB in the `/caches` directory of the `caches` partition.
-            &[program_name, &*caches_volume_id, "caches", "134217728"][..]
+            // Uses the `/storage` directory of the `storage` partition. The cache uses at most 128 MiB.
+            &[program_name, &*storage_volume_id, "storage", "134217728"][..]
         } else {
             &[program_name][..]
         };

@@ -3,8 +3,8 @@
 //! Decides which program owns which part of a filesystem. Never terminates.
 //!
 //! Programs don't access the filesystem directly. They instead use interfaces that each have a
-//! specific purpose, and that this program handles on top of the `files-disks` interface. The only
-//! one at the moment is `cache`. See the [`storage`] module.
+//! specific purpose, and that this program handles on top of the `files-disks` interface. They are
+//! `cache`, see the [`storage`] module, and `persistent-storage`, see the [`vaults`] module.
 //!
 //! The program must be passed three command-line arguments, which are embedded in the Wasm binary
 //! when it is built:
@@ -17,7 +17,8 @@
 //! - The maximum size in bytes of all the files of the cache together.
 //!
 //! The filesystem can be connected and disconnected at any time. As long as it isn't connected, the
-//! cache doesn't store anything.
+//! cache doesn't store anything, and the requests that open a vault wait. Disconnecting it closes all
+//! the vaults.
 //!
 //! The requests on the `files-disks` interface are sent one by one, as they are about the same disk
 //! and are thus not processed in parallel.
@@ -26,14 +27,20 @@ extern crate alloc;
 
 mod filesystem;
 mod storage;
+mod vaults;
 
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/cache.cddl");
 interface_bindings::interface_bindings!("../../interfaces/files-disks.cddl");
+interface_bindings::interface_bindings_definitions_only!(
+    "../../interfaces/persistent-storage.cddl"
+);
+interface_bindings::interface_bindings!("../../interfaces/random.cddl");
 interface_bindings::interface_bindings!("../../interfaces/timer.cddl");
 
 use alloc::{format, string::String, vec::Vec};
 use filesystem::FilesDisks;
 use kernel_bindings::DeliveryKind;
+use vaults::VaultKey;
 
 /// Identifier of the `list-disks-request` that is waiting for an answer. The other requests all use
 /// the identifier 0, as their response is received immediately.
@@ -49,9 +56,13 @@ fn main() {
         .parse::<u64>()
         .unwrap_or_else(|err| panic!("invalid maximum size: {err}"));
 
-    let mut storage = storage::Storage::new(directory, max_cache_size);
-    // Identifier of the filesystem that `storage` uses.
+    let mut storage = storage::Storage::new(directory.clone(), max_cache_size);
+    let mut vaults = vaults::Vaults::new(directory);
+    // Identifier of the filesystem that `storage` and `vaults` use.
     let mut filesystem_id = None;
+    // Requests to open a vault that are waiting for the filesystem to be connected. Contains the
+    // sender and the identifier of the request. Always empty if `filesystem_id` is `Some`.
+    let mut pending_opens = Vec::<([u8; 32], u32, VaultKey)>::new();
 
     files_disks::emit_list_disks_request_with_id(
         LIST_DISKS_REQUEST_ID,
@@ -108,12 +119,29 @@ fn main() {
                     if new_id != filesystem_id {
                         filesystem_id = new_id;
                         storage.set_filesystem(new_id.map(|id| FilesDisks { filesystem: id }));
+                        vaults.set_filesystem(new_id.map(|id| FilesDisks { filesystem: id }));
+                        if new_id.is_some() {
+                            for (user, id, key) in pending_opens.drain(..) {
+                                respond_open_vault(&user, id, vaults.open_vault(&user, &key));
+                            }
+                        }
                     }
                 }
             }
-            DeliveryKind::UserConnected => storage.user_connected(user),
-            DeliveryKind::UserTerminated => storage.user_terminated(&user),
-            DeliveryKind::Request { id, .. } => {
+            // The content is the interface that the user uses. A program that uses both interfaces is
+            // notified twice.
+            DeliveryKind::UserConnected if message.content == cache::HASH => {
+                storage.user_connected(user);
+            }
+            DeliveryKind::UserConnected => vaults.user_connected(user),
+            DeliveryKind::UserTerminated if message.content == cache::HASH => {
+                storage.user_terminated(&user);
+            }
+            DeliveryKind::UserTerminated => {
+                pending_opens.retain(|(sender, ..)| *sender != user);
+                vaults.user_terminated(&user);
+            }
+            DeliveryKind::Request { id, interface } if interface == cache::HASH => {
                 let mut response = Vec::new();
                 if let Ok(request) = cache::GetRequest::decode(&message.content) {
                     let value = storage.get(&user, request.key, monotonic_now());
@@ -138,12 +166,153 @@ fn main() {
                 }
                 kernel_bindings::respond(&user, id, &response);
             }
-            // The interface doesn't have any notification.
-            DeliveryKind::Notification { .. } => {}
+            DeliveryKind::Request { id, .. } => {
+                let mut response = Vec::new();
+                let mut out = |bytes: &[u8]| response.extend_from_slice(bytes);
+                let content = &*message.content;
+                // If `Err`, the request is answered with `failure`. Otherwise, `out` has been called.
+                let outcome = if let Ok(persistent_storage::ChallengeRequest { tag: () }) =
+                    persistent_storage::ChallengeRequest::decode(content)
+                {
+                    let challenge = random_challenge();
+                    vaults.add_challenge(&user, challenge);
+                    persistent_storage::ChallengeResponse {
+                        tag: (),
+                        challenge: persistent_storage::Challenge(challenge),
+                    }
+                    .encode_into(&mut out);
+                    Ok(())
+                } else if let Ok(request) = persistent_storage::OpenVaultRequest::decode(content) {
+                    match vaults.verify(
+                        &user,
+                        &request.public_key,
+                        request.message,
+                        &request.challenge.0,
+                        &request.signature,
+                    ) {
+                        Ok(key) => {
+                            if filesystem_id.is_some() {
+                                respond_open_vault(&user, id, vaults.open_vault(&user, &key));
+                            } else {
+                                pending_opens.push((user, id, key));
+                            }
+                            continue;
+                        }
+                        Err(vaults::VerifyError::InvalidChallenge) => {
+                            persistent_storage::InvalidChallenge { tag: () }.encode_into(&mut out);
+                        }
+                        Err(vaults::VerifyError::InvalidSignature) => {
+                            persistent_storage::InvalidSignature { tag: () }.encode_into(&mut out);
+                        }
+                    }
+                    Ok(())
+                } else if let Ok(request) =
+                    persistent_storage::ListDirectoryRequest::decode(content)
+                {
+                    vaults
+                        .list_directory_by_name(&user, request.vault.0, &request.path.0)
+                        .map(|entries| {
+                            persistent_storage::DirectoryContent { tag: (), entries }
+                                .encode_into(&mut out);
+                        })
+                } else if let Ok(request) = persistent_storage::GetEntryRequest::decode(content) {
+                    vaults
+                        .entry(&user, request.vault.0, &request.path.0)
+                        .map(|entry| entry.encode_into(&mut out))
+                } else if let Ok(request) = persistent_storage::ReadFileRequest::decode(content) {
+                    vaults
+                        .read_file(
+                            &user,
+                            request.vault.0,
+                            &request.path.0,
+                            request.offset,
+                            request.length,
+                        )
+                        .map(|data| {
+                            persistent_storage::FileContent {
+                                tag: (),
+                                data: &data,
+                            }
+                            .encode_into(&mut out);
+                        })
+                } else if let Ok(request) = persistent_storage::OpenWriterRequest::decode(content) {
+                    vaults
+                        .open_writer(&user, request.vault.0, &request.path.0)
+                        .map(|vaults::OpenedWriter { writer, size }| {
+                            persistent_storage::WriterOpened {
+                                tag: (),
+                                writer: persistent_storage::Writer(writer),
+                                size,
+                            }
+                            .encode_into(&mut out);
+                        })
+                } else {
+                    if let Ok(request) = persistent_storage::FlushRequest::decode(content) {
+                        vaults.flush(&user, request.vault.0)
+                    } else if let Ok(request) =
+                        persistent_storage::CreateDirectoryRequest::decode(content)
+                    {
+                        vaults.create_directory(&user, request.vault.0, &request.path.0)
+                    } else if let Ok(request) = persistent_storage::RemoveRequest::decode(content) {
+                        vaults.remove(&user, request.vault.0, &request.path.0)
+                    } else if let Ok(request) = persistent_storage::RenameRequest::decode(content) {
+                        vaults.rename(
+                            &user,
+                            request.vault.0,
+                            &request.old_path.0,
+                            &request.new_path.0,
+                            request.replace,
+                        )
+                    } else if let Ok(request) = persistent_storage::WriteRequest::decode(content) {
+                        vaults.write(&user, request.writer.0, request.offset, request.data)
+                    } else if let Ok(request) = persistent_storage::ResizeRequest::decode(content) {
+                        vaults.resize(&user, request.writer.0, request.size)
+                    } else {
+                        // Invalid messages are never answered, as the interface doesn't have any
+                        // corresponding error.
+                        continue;
+                    }
+                    .map(|()| persistent_storage::Success { tag: () }.encode_into(&mut out))
+                };
+                if let Err(reason) = outcome {
+                    persistent_storage::Failure { tag: (), reason }.encode_into(&mut out);
+                }
+                kernel_bindings::respond(&user, id, &response);
+            }
+            // The `cache` interface doesn't have any notification.
+            DeliveryKind::Notification { .. } => {
+                if let Ok(notification) =
+                    persistent_storage::CloseVaultNotification::decode(&message.content)
+                {
+                    vaults.close_vault(&user, notification.vault.0);
+                } else if let Ok(notification) =
+                    persistent_storage::CloseWriterNotification::decode(&message.content)
+                {
+                    vaults.close_writer(&user, notification.writer.0);
+                }
+            }
             // The system never terminates.
             DeliveryKind::HandlerTerminated { .. } => unreachable!(),
         }
     }
+}
+
+/// Answers a request to open a vault.
+fn respond_open_vault(user: &[u8; 32], id: u32, outcome: Result<u64, vaults::OpenVaultError>) {
+    let mut response = Vec::new();
+    match outcome {
+        Ok(vault) => {
+            persistent_storage::OpenVaultResponse::VaultOpened(persistent_storage::VaultOpened {
+                tag: (),
+                vault: persistent_storage::Vault(vault),
+            })
+        }
+        Err(vaults::OpenVaultError) => persistent_storage::OpenVaultResponse::OpenVaultFailure(
+            persistent_storage::OpenVaultFailure { tag: () },
+        ),
+    }
+    .encode_into(|bytes| response.extend_from_slice(bytes));
+    kernel_bindings::respond(user, id, &response);
 }
 
 /// Returns the current value of the monotonic clock, in nanoseconds.
@@ -157,4 +326,27 @@ fn monotonic_now() -> u64 {
         unreachable!()
     };
     response.nanoseconds
+}
+
+/// Returns random bytes generated by a cryptographically secure random number generator.
+fn random_challenge() -> [u8; 32] {
+    random::emit_generate_request_with_id(
+        0,
+        &random::GenerateRequest {
+            tag: (),
+            length: 32,
+        },
+    );
+    let Ok(response) = kernel_bindings::next_response(0) else {
+        // The system never terminates.
+        unreachable!()
+    };
+    let Ok(challenge) = random::GenerateResponse::decode(&response)
+        .map_err(|_| ())
+        .and_then(|response| <[u8; 32]>::try_from(response.data).map_err(|_| ()))
+    else {
+        // The system always sends valid responses, that contain the number of bytes asked for.
+        unreachable!()
+    };
+    challenge
 }

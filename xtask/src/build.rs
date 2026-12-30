@@ -143,7 +143,7 @@ pub fn build(
         ),
         (
             "filesystem-coordinator",
-            &[files_disks::HASH, timer::HASH][..],
+            &[files_disks::HASH, random::HASH, timer::HASH][..],
             &[][..],
         ),
         (

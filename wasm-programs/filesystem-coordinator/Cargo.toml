@@ -6,5 +6,6 @@ publish = false
 
 [dependencies]
 blake3 = { version = "1.8.7", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false }
 interface-bindings = { path = "../../interface-bindings" }
 kernel-bindings = { path = "../../kernel-bindings" }
