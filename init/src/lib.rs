@@ -1,5 +1,8 @@
 extern crate alloc;
 
+use alloc::sync::Arc;
+use core::num::NonZero;
+
 mod alloc_mmap;
 mod clock;
 mod display;
@@ -13,6 +16,7 @@ mod programs;
 mod tcp;
 pub mod udp;
 mod vulkan;
+mod wakers;
 
 mod random_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
@@ -28,6 +32,7 @@ mod timer_interface {
 
 /// Mirror of the `pollfd` structure of the `poll` system call.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct PollFd {
     /// File descriptor to watch.
     fd: i32,
@@ -59,13 +64,16 @@ struct Timex {
 /// Entry point of the init program. Starts the programs described in `startup-programs.toml`, which
 /// is found on the boot partition, then runs the programs forever.
 ///
+/// The programs run in parallel on all the CPU cores.
+///
 /// See the documentation of the `startup_programs_document` crate for the format of this file.
 ///
 /// The public key of the init program is different every time it starts.
 ///
 /// # Panic
 ///
-/// Panics if `startup-programs.toml` can't be read or is invalid.
+/// Panics if `startup-programs.toml` can't be read or is invalid, or if the threads that run the
+/// programs can't be created.
 pub fn run() -> ! {
     // The programs are stored on the boot partition, which is mounted read-only at `/boot`.
     // In order to find it, mount `sysfs` and `devtmpfs`, then look for the block device whose
@@ -255,9 +263,16 @@ pub fn run() -> ! {
     // Moment considered as 0 by the monotonic clock of the `timer` interface.
     let monotonic_origin = std::time::Instant::now();
 
+    let threads_waker = Arc::new(wakers::ThreadsWaker::new());
+    let events_waker =
+        Arc::new(wakers::EventsWaker::new().unwrap_or_else(|err| panic!("eventfd2 failed: {err}")));
+
     // `init` itself is the handler of the interfaces implemented natively.
     let executor = {
         let mut executor_builder = executor::ExecutorBuilder::new();
+        executor_builder.set_threads_waker(Arc::clone(&threads_waker).into());
+        executor_builder.set_events_waker(Arc::clone(&events_waker).into());
+        executor_builder.set_clock(Box::new(move || monotonic_origin.elapsed()));
         executor_builder
             .register_native_interface(
                 executor_interface::bindings::executor::HASH,
@@ -319,7 +334,7 @@ pub fn run() -> ! {
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
             .unwrap_or_else(|_| unreachable!());
-        executor_builder.build()
+        Arc::new(executor_builder.build())
     };
 
     // Nothing useful can be done without a valid document.
@@ -342,6 +357,19 @@ pub fn run() -> ! {
         &startup_programs,
     );
 
+    // The programs only run on these threads. The main thread never runs any program, and thus can
+    // always answer requests quickly.
+    let num_cores = std::thread::available_parallelism().map_or(1, NonZero::get);
+    println!("Running the programs on {num_cores} CPU cores");
+    for core in 0..num_cores {
+        let executor = Arc::clone(&executor);
+        let threads_waker = Arc::clone(&threads_waker);
+        std::thread::Builder::new()
+            .name(format!("programs-{core}"))
+            .spawn(move || threads_waker.run_programs(&executor))
+            .unwrap_or_else(|err| panic!("failed to create a thread: {err}"));
+    }
+
     // Requests sent on the timer interface and not answered yet, indexed by the moment when
     // they must be answered. The `u64` is a counter that makes keys unique.
     let mut timers =
@@ -363,13 +391,13 @@ pub fn run() -> ! {
     );
     let mut vulkan = vulkan::Vulkan::new(gpus, displays);
 
-    // `true` if no program was ready to run during the previous iteration of the loop.
-    let mut executor_idle = true;
-    // Moment when the next program is started even if the executor isn't idle.
+    // `true` if there was no event to handle during the previous iteration of the loop.
+    let mut no_event = true;
+    // Moment when the next program is started even if there are events to handle.
     let mut next_program_start = std::time::Instant::now();
 
-    // Event loop. Runs the instances that are ready, answers the requests sent on the
-    // interfaces implemented natively, and sleeps when nothing is ready.
+    // Event loop. Answers the requests sent on the interfaces implemented natively, and sleeps when
+    // there is nothing to do.
     loop {
         let now = std::time::Instant::now();
         while let Some(entry) = timers.first_entry() {
@@ -382,6 +410,11 @@ pub fn run() -> ! {
                 .encode_into(|bytes| response.extend_from_slice(bytes));
             executor.respond_native(&timer_interface::timer::HASH, &requester, id, response);
         }
+
+        // Moment when `wake_timed_out` must be called again, if any.
+        let next_timed_out = executor
+            .wake_timed_out()
+            .and_then(|duration| std::time::Instant::now().checked_add(duration));
 
         // The visible windows might have changed during the previous iteration.
         for response in input.set_visible_programs(
@@ -396,11 +429,10 @@ pub fn run() -> ! {
             );
         }
 
-        // Compiling a program blocks everything else. The programs that have already been started are
-        // thus executed until they have nothing left to do, or for a short time if they are busy,
-        // before starting the next one.
+        // Compiling a program blocks the event loop. The events are thus handled until there is none
+        // left, or for a short time if there are many of them, before starting the next program.
         // `true` if some programs might still be started, in which case the loop must not sleep.
-        let starting_programs = if executor_idle || now >= next_program_start {
+        let starting_programs = if no_event || now >= next_program_start {
             let starting_programs = programs.make_progress(&executor, load_program_from_disk);
             next_program_start = std::time::Instant::now() + core::time::Duration::from_millis(100);
             starting_programs
@@ -408,28 +440,37 @@ pub fn run() -> ! {
             true
         };
 
-        let outcome = executor.run();
-        executor_idle = matches!(outcome, executor::RunOutcome::Idle);
-        match outcome {
-            outcome @ (executor::RunOutcome::Ran | executor::RunOutcome::Idle) => {
-                // If the executor is idle, sleep until the next timer deadline, until a UDP socket
+        let event = executor.next_event();
+        no_event = event.is_none();
+        match event.unwrap_or(executor::RunOutcome::Idle) {
+            // `Ran` is never returned by `next_event`.
+            executor::RunOutcome::Ran | executor::RunOutcome::Idle => {
+                // Sleep until the executor has an event, until the next timer deadline or the end of
+                // the timeout of a thread of a program, until a UDP socket
                 // that a request is waiting for has received a datagram, until a TCP connection that a
                 // request is waiting for is ready, until a GPU helper has answered a request, until a
                 // monitor shows a new image, until the user uses the keyboard or the mouse, or until
-                // something has happened on a disk. Otherwise, check for the same events without
-                // waiting, as the executor might never be idle. Same if there are still programs to
-                // start.
+                // something has happened on a disk. If there are still programs to start, check for the
+                // same events without waiting.
                 // Mirror of the `timespec` structure: seconds and nanoseconds.
-                let timeout = if starting_programs || matches!(outcome, executor::RunOutcome::Ran) {
+                let timeout = if starting_programs {
                     Some([0, 0])
                 } else {
-                    timers.first_key_value().map(|((deadline, _), _)| {
-                        let duration = deadline.saturating_duration_since(now);
-                        [
-                            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
-                            i64::from(duration.subsec_nanos()),
-                        ]
-                    })
+                    timers
+                        .first_key_value()
+                        .map(|((deadline, _), _)| *deadline)
+                        .into_iter()
+                        .chain(next_timed_out)
+                        .min()
+                        .map(|deadline| {
+                            // Starting programs might have taken a long time since `now`.
+                            let duration =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            [
+                                i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+                                i64::from(duration.subsec_nanos()),
+                            ]
+                        })
                 };
                 let udp_ports = udp
                     .sockets_to_poll_unordered()
@@ -439,9 +480,9 @@ pub fn run() -> ! {
                 let vulkan_fds = vulkan.fds_to_poll_unordered().collect::<Vec<_>>();
                 let input_fds = input_devices.fds_to_poll_unordered().collect::<Vec<_>>();
                 let files_disks_fds = files_disks.fds_to_poll_unordered().collect::<Vec<_>>();
-                let mut poll_fds = udp
-                    .sockets_to_poll_unordered()
-                    .map(|(_, fd)| PollFd {
+                let mut poll_fds = core::iter::once(events_waker.fd())
+                    .chain(udp.sockets_to_poll_unordered().map(|(_, fd)| fd))
+                    .map(|fd| PollFd {
                         fd,
                         events: 0x1, // POLLIN
                         revents: 0,
@@ -469,9 +510,6 @@ pub fn run() -> ! {
                         revents: 0,
                     }))
                     .collect::<Vec<_>>();
-                if poll_fds.is_empty() && timeout == Some([0, 0]) {
-                    continue;
-                }
                 // SAFETY: `poll_fds` is a valid array of `pollfd` structures of the given
                 // length, and the timeout is either null, which means no timeout, or a valid
                 // `timespec` structure. The signal mask is null, meaning that it is left
@@ -493,10 +531,16 @@ pub fn run() -> ! {
                 {
                     println!("ppoll failed: {err}");
                 }
-                // The UDP sockets are at the start of `poll_fds`, in the same order as
-                // `udp_ports`, and are followed with the TCP sockets, then the file descriptors of the
+                // The events of the executor are at the start of `poll_fds`. They are followed with the
+                // UDP sockets, in the same order as `udp_ports`, which are followed with the TCP sockets, then the file descriptors of the
                 // `vulkan` interface, then the ones of the `input` interface, then the ones of the
                 // `files-disks` interface.
+                let [events_poll_fd, ref poll_fds @ ..] = poll_fds[..] else {
+                    unreachable!()
+                };
+                if events_poll_fd.revents != 0 {
+                    events_waker.reset();
+                }
                 let (udp_poll_fds, poll_fds) = poll_fds.split_at(udp_ports.len());
                 let (tcp_poll_fds, poll_fds) = poll_fds.split_at(tcp_sockets.len());
                 let (vulkan_poll_fds, poll_fds) = poll_fds.split_at(vulkan_fds.len());

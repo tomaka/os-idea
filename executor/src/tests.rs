@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 
 use crate::test_alloc_mmap::Mmap;
 use crate::{
@@ -1546,4 +1546,511 @@ fn filtered_wait_random() {
     assert!(num_too_large >= 100, "{num_too_large}");
     assert!(num_reordered >= 100, "{num_reordered}");
     assert!(num_ignored >= 100, "{num_ignored}");
+}
+
+/// Instances with multiple threads run on multiple CPU cores at the same time. The threads of a
+/// client send requests to the host and receive the responses of each other, use a mutex and a
+/// barrier, then send requests to a handler that has multiple threads as well. The client and the
+/// handler are sometimes killed at a random moment. Checks that every message is received exactly
+/// once, that the mutex and the barrier work, and that the end of the client is always reported
+/// after everything else.
+#[test]
+fn threads_random() {
+    // Memory layout: 0 is the mutex, 4 is a counter protected by the mutex, 8 is the number of
+    // threads that have reached the barrier, and 12 is the number of threads, which is found in the
+    // last 4 bytes of the responses of the host. 16 is the timeout of all the waits, which is short
+    // enough to sometimes elapse at the same time as the thread is notified. Each thread allocates
+    // a page for its messages.
+    let client_wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "interface-0101010101010101010101010101010101010101010101010101010101010101"
+            "request" (func $request (param i32 i32 i32)))
+          (import "interface-0202020202020202020202020202020202020202020202020202020202020202"
+            "notification" (func $report (param i32 i32)))
+          (import "interface-0505050505050505050505050505050505050505050505050505050505050505"
+            "request" (func $handler_request (param i32 i32 i32)))
+          (import "interface" "wait_for_message" (func $wait (param i32 i32) (result i32)))
+          (import "interface" "wait_for_response"
+            (func $wait_response (param i32 i32 i32) (result i32)))
+          (memory 1 100 shared)
+          ;; 20 microseconds.
+          (data (i32.const 16) "\20\4e\00\00\00\00\00\00")
+          (func (export "main") (param $thread i32)
+            (local $buffer i32) (local $n i32) (local $state i32)
+            (local.set $buffer (i32.shl (memory.grow (i32.const 1)) (i32.const 16)))
+
+            ;; Send 10 requests.
+            (loop $next
+              (i32.store (local.get $buffer) (local.get $thread))
+              (call $request
+                (i32.add (i32.mul (local.get $thread) (i32.const 10)) (local.get $n))
+                (local.get $buffer) (i32.const 4))
+              (local.set $n (i32.add (local.get $n) (i32.const 1)))
+              (br_if $next (i32.lt_u (local.get $n) (i32.const 10))))
+
+            ;; Receive 10 responses, to the requests of any thread.
+            (local.set $n (i32.const 0))
+            (loop $next
+              (local.set $state (call $wait (local.get $buffer) (i32.const 1024)))
+              (if (i32.gt_u (local.get $state) (i32.const 1024)) (then unreachable))
+              (i32.atomic.store (i32.const 12)
+                (i32.load (i32.sub
+                  (i32.add (local.get $buffer) (local.get $state)) (i32.const 4))))
+              ;; Lock the mutex. The states are unlocked, locked, and locked with waiters.
+              (local.set $state
+                (i32.atomic.rmw.cmpxchg (i32.const 0) (i32.const 0) (i32.const 1)))
+              (block $locked
+                (br_if $locked (i32.eqz (local.get $state)))
+                (loop $retry
+                  (br_if $locked
+                    (i32.eqz (i32.atomic.rmw.xchg (i32.const 0) (i32.const 2))))
+                  (drop (memory.atomic.wait32 (i32.const 0) (i32.const 2)
+                    (i64.load (i32.const 16))))
+                  (br $retry)))
+              (i32.store (i32.const 4) (i32.add (i32.load (i32.const 4)) (i32.const 1)))
+              ;; Unlock the mutex.
+              (if (i32.eq (i32.atomic.rmw.xchg (i32.const 0) (i32.const 0)) (i32.const 2))
+                (then (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))))
+              (local.set $n (i32.add (local.get $n) (i32.const 1)))
+              (br_if $next (i32.lt_u (local.get $n) (i32.const 10))))
+
+            ;; Barrier. The last thread to arrive wakes up all the other ones.
+            (local.set $n (i32.add
+              (i32.atomic.rmw.add (i32.const 8) (i32.const 1)) (i32.const 1)))
+            (if (i32.eq (local.get $n) (i32.atomic.load (i32.const 12)))
+              (then (drop (memory.atomic.notify (i32.const 8) (i32.const -1))))
+              (else
+                (loop $retry
+                  (local.set $n (i32.atomic.load (i32.const 8)))
+                  (if (i32.lt_u (local.get $n) (i32.atomic.load (i32.const 12)))
+                    (then
+                      (drop (memory.atomic.wait32
+                        (i32.const 8) (local.get $n) (i64.load (i32.const 16))))
+                      (br $retry))))))
+
+            ;; Each thread sends a request to the handler and waits for its own response.
+            (i32.store (local.get $buffer) (local.get $thread))
+            (call $handler_request (i32.add (i32.const 65536) (local.get $thread))
+              (local.get $buffer) (i32.const 4))
+            (i32.store (local.get $buffer) (i32.const -1))
+            (drop (call $wait_response (i32.add (i32.const 65536) (local.get $thread))
+              (local.get $buffer) (i32.const 1024)))
+            ;; Either a response, whose content must be the one of the request, or a failure.
+            (if (i32.eq (i32.load8_u offset=34 (local.get $buffer)) (i32.const 2))
+              (then (if (i32.ne (i32.load offset=41 (local.get $buffer)) (local.get $thread))
+                (then unreachable)))
+              (else (if (i32.ne (i32.load8_u offset=34 (local.get $buffer)) (i32.const 5))
+                (then unreachable))))
+
+            (call $report (i32.const 4) (i32.const 4))))
+        "#
+    );
+    // Every thread answers requests with their own content.
+    let handler_wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "interface" "wait_for_interface_message"
+            (func $wait (param i32 i32 i32) (result i32)))
+          (import "interface" "respond" (func $respond (param i32 i32 i32 i32)))
+          (memory 1 100 shared)
+          (data (i32.const 0)
+            "\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05"
+            "\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05")
+          (func (export "main") (param $thread i32) (local $buffer i32)
+            (local.set $buffer (i32.shl (memory.grow (i32.const 1)) (i32.const 16)))
+            (loop $next
+              (drop (call $wait (i32.const 0) (local.get $buffer) (i32.const 1024)))
+              (br_if $next
+                (i32.ne (i32.load8_u offset=34 (local.get $buffer)) (i32.const 1)))
+              ;; The identifiers are always between 65536 and 65791, encoded in big endian.
+              (call $respond
+                (i32.add (local.get $buffer) (i32.const 2))
+                (i32.add (i32.const 65536) (i32.load8_u offset=39 (local.get $buffer)))
+                (i32.add (local.get $buffer) (i32.const 75))
+                (i32.const 4))
+              (br $next))))
+        "#
+    );
+
+    let [client_module, handler_module] = [&client_wasm[..], &handler_wasm[..]].map(|wasm| {
+        let Ok(module) = Mmap::read_write_exec()
+            .with_jit_write_access(|alloc| ModuleBuilder::new(wasm, alloc).build())
+        else {
+            panic!()
+        };
+        assert!(module.is_multithreaded());
+        module
+    });
+
+    let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+    for iteration in 0..300 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+
+        let mut builder = ExecutorBuilder::new();
+        for interface in [[1; 32], [2; 32]] {
+            assert_eq!(
+                builder.register_native_interface(interface, [0xaa; 32]),
+                Ok(())
+            );
+        }
+        let clock_origin = std::time::Instant::now();
+        builder.set_clock(Box::new(move || clock_origin.elapsed()));
+        let executor = builder.build();
+
+        let num_threads = 1 + usize::try_from((rng_state >> 8) % 6).unwrap_or(0);
+        for (module, public_key, num_threads) in [
+            (&handler_module, [0x11; 32], 1 + iteration % 3),
+            (&client_module, [0x22; 32], num_threads),
+        ] {
+            let mut instance = InstanceBuilder::new(
+                module,
+                public_key,
+                Box::new_in([0u64; 1024], Mmap::read_write()),
+                Mmap::read_write(),
+            );
+            for _ in 1..num_threads {
+                instance.add_thread(Box::new_in([0u64; 1024], Mmap::read_write()));
+            }
+            if public_key == [0x22; 32] {
+                instance.register_interface_handler([5; 32], [0x11; 32]);
+            }
+            let Ok(()) = instance.build(&executor) else {
+                panic!()
+            };
+        }
+
+        // Number of iterations of the loop below after which the client and the handler are killed.
+        let kill_client = (rng_state % 4 == 0).then_some((rng_state >> 16) % 300);
+        let kill_handler = ((rng_state >> 2) % 4 == 0).then_some((rng_state >> 24) % 300);
+
+        let num_cores = 1 + usize::try_from((rng_state >> 32) % 4).unwrap_or(0);
+        let must_stop = core::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..num_cores {
+                scope.spawn(|| {
+                    while !must_stop.load(core::sync::atomic::Ordering::Relaxed) {
+                        if !executor.run_thread() {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+
+            let mut unanswered = Vec::new();
+            let mut requests_seen = hashbrown::HashSet::<u32, fnv::FnvBuildHasher>::default();
+            let mut num_reports = 0usize;
+            let mut num_connected = 0usize;
+            let mut num_terminated = 0usize;
+            let mut num_iterations = 0u64;
+            let started = std::time::Instant::now();
+            while num_terminated < 2 {
+                if started.elapsed().as_secs() >= 30 {
+                    // Otherwise, the scope would never end.
+                    must_stop.store(true, core::sync::atomic::Ordering::Relaxed);
+                    panic!("deadlock");
+                }
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                if kill_client == Some(num_iterations) {
+                    executor.terminate_instance(&[0x22; 32]);
+                }
+                if kill_handler == Some(num_iterations) {
+                    executor.terminate_instance(&[0x11; 32]);
+                }
+                num_iterations += 1;
+                executor.wake_timed_out();
+
+                match executor.next_event() {
+                    Some(RunOutcome::NativeUserConnected { user, .. }) => {
+                        assert_eq!(user, [0x22; 32]);
+                        num_connected += 1;
+                    }
+                    Some(RunOutcome::NativeUserTerminated { user, .. }) => {
+                        assert_eq!(user, [0x22; 32]);
+                        num_terminated += 1;
+                    }
+                    Some(RunOutcome::NativeRequest {
+                        interface,
+                        sender,
+                        id,
+                        message,
+                    }) => {
+                        assert_eq!((interface, sender), ([1; 32], [0x22; 32]));
+                        assert_eq!((num_connected, num_terminated), (2, 0));
+                        assert_eq!(message, (id / 10).to_le_bytes());
+                        assert!(requests_seen.insert(id));
+                        unanswered.push(id);
+                    }
+                    Some(RunOutcome::NativeNotification {
+                        interface,
+                        sender,
+                        message,
+                    }) => {
+                        assert_eq!((interface, sender), ([2; 32], [0x22; 32]));
+                        assert_eq!((num_connected, num_terminated), (2, 0));
+                        let count = u32::try_from(num_threads * 10).unwrap_or(0);
+                        assert_eq!(message, count.to_le_bytes());
+                        num_reports += 1;
+                    }
+                    Some(_) => panic!(),
+                    None => {
+                        let index = usize::try_from((rng_state >> 16) % 1024).unwrap_or(0);
+                        if index < unanswered.len() * 4 {
+                            let id = unanswered.swap_remove(index % unanswered.len());
+                            let mut response = vec![0; 100];
+                            response.extend_from_slice(
+                                &u32::try_from(num_threads).unwrap_or(0).to_le_bytes(),
+                            );
+                            executor.respond_native(&[1; 32], &[0x22; 32], id, response);
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            }
+            must_stop.store(true, core::sync::atomic::Ordering::Relaxed);
+
+            // Nothing happens after the end of the client.
+            assert!(executor.next_event().is_none());
+            if kill_client.is_none() {
+                assert_eq!(num_reports, num_threads);
+                assert_eq!(requests_seen.len(), num_threads * 10);
+                assert!(unanswered.is_empty());
+            }
+        });
+    }
+}
+
+#[test]
+fn atomic_wait_timeouts_random() {
+    // Each thread repeatedly sends the result of its previous instruction to the host, and executes
+    // the instruction found in the response, which contains the kind of instruction, the address,
+    // the expected value or the number of threads to notify, and the timeout.
+    let wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "interface-0101010101010101010101010101010101010101010101010101010101010101"
+            "request" (func $request (param i32 i32 i32)))
+          (import "interface" "wait_for_response"
+            (func $wait_response (param i32 i32 i32) (result i32)))
+          (memory 1 100 shared)
+          (func (export "main") (param $thread i32) (local $buffer i32) (local $id i32)
+            (local.set $buffer (i32.shl (memory.grow (i32.const 1)) (i32.const 16)))
+            (local.set $id (i32.add (i32.const 65536) (local.get $thread)))
+            (loop $next
+              (call $request (local.get $id) (local.get $buffer) (i32.const 4))
+              (drop (call $wait_response
+                (local.get $id) (local.get $buffer) (i32.const 1024)))
+              (i32.store (local.get $buffer)
+                (if (result i32) (i32.load offset=41 (local.get $buffer))
+                  (then (memory.atomic.wait32
+                    (i32.load offset=45 (local.get $buffer))
+                    (i32.load offset=49 (local.get $buffer))
+                    (i64.load offset=53 (local.get $buffer))))
+                  (else (memory.atomic.notify
+                    (i32.load offset=45 (local.get $buffer))
+                    (i32.load offset=49 (local.get $buffer))))))
+              (br $next))))
+        "#
+    );
+    let Ok(module) = Mmap::read_write_exec()
+        .with_jit_write_access(|alloc| ModuleBuilder::new(&wasm, alloc).build())
+    else {
+        panic!()
+    };
+
+    struct CountWakeUps(core::sync::atomic::AtomicUsize);
+    impl alloc::task::Wake for CountWakeUps {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+    // Number of times that each result of `memory.atomic.wait32` has been seen.
+    let mut num_results = [0usize; 3];
+    for _ in 0..200 {
+        let wake_ups = Arc::new(CountWakeUps(core::sync::atomic::AtomicUsize::new(0)));
+        let clock = Arc::new(core::sync::atomic::AtomicU64::new(0));
+        let mut builder = ExecutorBuilder::new();
+        assert_eq!(
+            builder.register_native_interface([1; 32], [0xaa; 32]),
+            Ok(())
+        );
+        builder.set_events_waker(Arc::clone(&wake_ups).into());
+        builder.set_clock(Box::new({
+            let clock = Arc::clone(&clock);
+            move || {
+                core::time::Duration::from_nanos(clock.load(core::sync::atomic::Ordering::Relaxed))
+            }
+        }));
+        let executor = builder.build();
+
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        let num_threads = 1 + u32::try_from((rng_state >> 8) % 6).unwrap_or(0);
+        let mut instance = InstanceBuilder::new(
+            &module,
+            [0x22; 32],
+            Box::new_in([0u64; 1024], Mmap::read_write()),
+            Mmap::read_write(),
+        );
+        for _ in 1..num_threads {
+            instance.add_thread(Box::new_in([0u64; 1024], Mmap::read_write()));
+        }
+        let Ok(()) = instance.build(&executor) else {
+            panic!()
+        };
+
+        // Expected result of the instruction being executed by each thread that isn't waiting.
+        let mut expected_results = (0..num_threads)
+            .map(|thread| (thread, 0u32))
+            .collect::<Vec<_>>();
+        // Threads that have sent their result.
+        let mut idle = Vec::<u32>::new();
+        // Thread, address, and moment when the timeout elapses, in the order of the waits.
+        let mut waiting = Vec::<(u32, u32, Option<u64>)>::new();
+
+        for _ in 0..200 {
+            loop {
+                match executor.run() {
+                    RunOutcome::Idle => break,
+                    RunOutcome::Ran | RunOutcome::NativeUserConnected { .. } => {}
+                    RunOutcome::NativeRequest { id, message, .. } => {
+                        let thread = id - 65536;
+                        let Some(index) = expected_results
+                            .iter()
+                            .position(|(expected, _)| *expected == thread)
+                        else {
+                            panic!()
+                        };
+                        let (_, result) = expected_results.swap_remove(index);
+                        assert_eq!(message, result.to_le_bytes());
+                        idle.push(thread);
+                    }
+                    _ => panic!(),
+                }
+            }
+            assert!(expected_results.is_empty());
+
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            let now = clock.load(core::sync::atomic::Ordering::Relaxed);
+            let address = u32::try_from((rng_state >> 8) % 2).unwrap_or(0) * 4;
+
+            if idle.is_empty() || rng_state % 4 == 0 {
+                // Sometimes stop exactly at the end of a timeout.
+                let now = waiting
+                    .iter()
+                    .filter_map(|(_, _, deadline)| *deadline)
+                    .min()
+                    .filter(|deadline| rng_state & 0x1_0000 == 0 && *deadline < 1_000_000_000)
+                    .unwrap_or(now + (rng_state >> 24) % 50);
+                clock.store(now, core::sync::atomic::Ordering::Relaxed);
+                for (thread, _, _) in waiting.extract_if(.., |(_, _, deadline)| {
+                    deadline.is_some_and(|deadline| deadline <= now)
+                }) {
+                    expected_results.push((thread, 2));
+                    num_results[2] += 1;
+                }
+                assert_eq!(
+                    executor.wake_timed_out(),
+                    waiting
+                        .iter()
+                        .filter_map(|(_, _, deadline)| *deadline)
+                        .min()
+                        .map(|deadline| core::time::Duration::from_nanos(deadline - now))
+                );
+                // If all the threads wait forever, nothing can happen anymore.
+                if waiting.len() == usize::try_from(num_threads).unwrap_or(0)
+                    && waiting.iter().all(|(_, _, deadline)| deadline.is_none())
+                {
+                    break;
+                }
+                continue;
+            }
+
+            let thread = idle
+                .swap_remove(usize::try_from((rng_state >> 40) % 1024).unwrap_or(0) % idle.len());
+            let mut response = Vec::new();
+            // Whether the executor must report that the next timeout is sooner than before.
+            let mut expect_wake_up = false;
+            if rng_state & 0x2_0000 == 0 {
+                let count = u32::try_from((rng_state >> 24) % 4).unwrap_or(0);
+                response.extend_from_slice(&0u32.to_le_bytes());
+                response.extend_from_slice(&address.to_le_bytes());
+                response.extend_from_slice(&count.to_le_bytes());
+                response.extend_from_slice(&0i64.to_le_bytes());
+                let mut num_notified = 0;
+                while num_notified < count
+                    && let Some(index) =
+                        waiting.iter().position(|(_, waited, _)| *waited == address)
+                {
+                    expected_results.push((waiting.remove(index).0, 0));
+                    num_results[0] += 1;
+                    num_notified += 1;
+                }
+                expected_results.push((thread, num_notified));
+            } else {
+                let expected = u32::from((rng_state >> 24) % 8 == 0);
+                let timeout = match (rng_state >> 28) % 8 {
+                    0 => -1,
+                    1 => i64::MIN,
+                    2 => i64::MAX,
+                    3 => 0,
+                    _ => i64::try_from((rng_state >> 32) % 200).unwrap_or(0),
+                };
+                response.extend_from_slice(&1u32.to_le_bytes());
+                response.extend_from_slice(&address.to_le_bytes());
+                response.extend_from_slice(&expected.to_le_bytes());
+                response.extend_from_slice(&timeout.to_le_bytes());
+                // The memory always contains 0.
+                if expected != 0 {
+                    expected_results.push((thread, 1));
+                    num_results[1] += 1;
+                } else if timeout == 0 {
+                    expected_results.push((thread, 2));
+                    num_results[2] += 1;
+                } else {
+                    let deadline = u64::try_from(timeout).ok().map(|timeout| now + timeout);
+                    expect_wake_up = deadline.is_some_and(|deadline| {
+                        waiting
+                            .iter()
+                            .filter_map(|(_, _, other)| *other)
+                            .all(|other| deadline < other)
+                    });
+                    waiting.push((thread, address, deadline));
+                }
+            }
+
+            let wake_ups_before = wake_ups.0.load(core::sync::atomic::Ordering::Relaxed);
+            executor.respond_native(&[1; 32], &[0x22; 32], 65536 + thread, response);
+            // The thread receives the response and executes the instruction.
+            assert!(executor.run_thread());
+            if waiting.last().is_some_and(|(last, _, _)| *last == thread) {
+                assert_eq!(
+                    wake_ups.0.load(core::sync::atomic::Ordering::Relaxed) - wake_ups_before,
+                    usize::from(expect_wake_up)
+                );
+            }
+        }
+
+        // The timeouts of the threads that are still waiting are forgotten.
+        executor.terminate_instance(&[0x22; 32]);
+        assert_eq!(executor.wake_timed_out(), None);
+        while executor.run_thread() {}
+        clock.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(executor.wake_timed_out(), None);
+        assert!(!executor.run_thread());
+    }
+    assert!(
+        num_results.iter().all(|count| *count > 100),
+        "{num_results:?}"
+    );
 }

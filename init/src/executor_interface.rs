@@ -18,7 +18,7 @@ use alloc::{
     collections::{BTreeMap, VecDeque},
     vec::Vec,
 };
-use core::fmt;
+use core::{fmt, num::NonZero};
 
 pub mod bindings {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
@@ -519,6 +519,8 @@ impl ExecutorInterface {
 /// program that handles it. `native_public_key` designates the native implementation, and must be
 /// the public key that all the native interfaces have been registered with in `executor`.
 ///
+/// If the program supports it, the instance has one thread per CPU core.
+///
 /// Returns an error if the program uses an interface that isn't in `interfaces`, even if this
 /// interface is implemented natively. Interfaces that the program doesn't use are allowed.
 ///
@@ -535,6 +537,21 @@ pub fn start_program(
     let module = executor::ModuleBuilder::new(wasm, Mmap::read_write_exec())
         .build()
         .map_err(StartProgramError::Compile)?;
+
+    // The program is going to be run by other CPU cores than the one that has compiled it. Make sure
+    // that they don't execute stale instructions. See the documentation of `ModuleBuilder::build`.
+    // SAFETY: `membarrier` doesn't modify the memory of this program.
+    if let Err(err) = unsafe {
+        // Registering multiple times is allowed and does nothing.
+        // MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+        syscalls::syscall!(syscalls::Sysno::membarrier, 1usize << 6, 0usize, 0usize)
+            // MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
+            .and_then(|_| {
+                syscalls::syscall!(syscalls::Sysno::membarrier, 1usize << 5, 0usize, 0usize)
+            })
+    } {
+        println!("membarrier failed: {err}");
+    }
 
     // The executor gives access to the native interfaces to all the instances, so this must be
     // checked here.
@@ -563,18 +580,37 @@ pub fn start_program(
     let public_key =
         x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(private_key)).to_bytes();
 
-    // Wasm stack of 1 MiB.
-    let mut stack = Vec::new_in(Mmap::read_write());
-    stack
-        .try_reserve_exact(131_072)
-        .map_err(|_| StartProgramError::OutOfMemory)?;
-    stack.resize(131_072, 0u64);
+    let num_threads = if module.is_multithreaded() {
+        std::thread::available_parallelism().map_or(1, NonZero::get)
+    } else {
+        1
+    };
+    // Each thread has a Wasm stack of 1 MiB.
+    let mut stacks = Vec::with_capacity(num_threads);
+    for _ in 0..num_threads {
+        let mut stack = Vec::new_in(Mmap::read_write());
+        stack
+            .try_reserve_exact(131_072)
+            .map_err(|_| StartProgramError::OutOfMemory)?;
+        stack.resize(131_072, 0u64);
+        stacks.push(stack.into_boxed_slice());
+    }
+    let mut stacks = stacks.into_iter();
     let mut instance = executor::InstanceBuilder::new(
         &module,
         public_key,
-        stack.into_boxed_slice(),
-        Mmap::read_write(),
+        // There is always at least one thread.
+        stacks.next().unwrap_or_else(|| unreachable!()),
+        if module.is_multithreaded() {
+            // The maximum size of the memory is allocated immediately.
+            Mmap::read_write_no_reserve()
+        } else {
+            Mmap::read_write()
+        },
     );
+    for stack in stacks {
+        instance.add_thread(stack);
+    }
     for (interface, handler) in interfaces {
         // The native implementation is used by default. If the interface isn't actually implemented
         // natively, building the instance fails because of the missing handler.
@@ -692,10 +728,11 @@ mod tests {
                 let mut connections = Vec::new();
                 let mut requests = Vec::new();
                 let mut num_ran = 0;
-                loop {
-                    match executor.run() {
-                        executor::RunOutcome::Idle => break,
-                        executor::RunOutcome::Ran => num_ran += 1,
+                while executor.run_thread() {
+                    num_ran += 1;
+                }
+                while let Some(event) = executor.next_event() {
+                    match event {
                         executor::RunOutcome::NativeUserConnected { interface, user } => {
                             connections.push((interface, user));
                         }
@@ -705,8 +742,12 @@ mod tests {
                         _ => panic!(),
                     }
                 }
-                // Only the programs that have been successfully started exist in the executor.
-                assert_eq!(num_ran, core::mem::take(&mut num_started));
+                // Only the programs that have been successfully started exist in the executor. The
+                // ones that send a request run a second time afterwards.
+                assert_eq!(
+                    num_ran,
+                    core::mem::take(&mut num_started) + expected_requests.len()
+                );
                 // The programs whose user has terminated don't run.
                 requests.sort_unstable();
                 expected_requests.sort_unstable();
