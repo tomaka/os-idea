@@ -8,8 +8,8 @@
 use crate::{
     PendingRequest, PendingRequests, fatal_error,
     gpu::Gpu,
-    request, vulkan,
-    windows::{TITLE_BAR_HEIGHT, Windows},
+    request, text, vulkan,
+    windows::{BarElementKind, TITLE_BAR_HEIGHT, Windows},
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 
@@ -42,8 +42,13 @@ pub struct Renderer {
     content_pipeline_layout: vulkan::PipelineLayout,
     /// See [`Renderer::content_layout`].
     content_layout: vulkan::DescriptorSetLayout,
+    /// Layout of [`Renderer::glyph_pipeline`].
+    glyph_pipeline_layout: vulkan::PipelineLayout,
+    /// Contains the characters.
+    glyphs: vulkan::DescriptorSet,
     color_pipeline: vulkan::Pipeline,
     content_pipeline: vulkan::Pipeline,
+    glyph_pipeline: vulkan::Pipeline,
     logo_pipeline: vulkan::Pipeline,
     pointer_pipeline: vulkan::Pipeline,
 }
@@ -201,6 +206,8 @@ impl Renderer {
         let simple_layout = create_pipeline_layout(&gpu.device, vec![])?;
         let content_pipeline_layout =
             create_pipeline_layout(&gpu.device, vec![content_layout.clone()])?;
+        let (glyphs_layout, glyphs) = create_glyphs(gpu)?;
+        let glyph_pipeline_layout = create_pipeline_layout(&gpu.device, vec![glyphs_layout])?;
 
         let screen_area = vulkan::Rect2d {
             x: 0,
@@ -208,10 +215,11 @@ impl Renderer {
             width: gpu.screen_extent.width,
             height: gpu.screen_extent.height,
         };
-        let mut pipelines = Vec::with_capacity(4);
+        let mut pipelines = Vec::with_capacity(5);
         for (fragment_shader, layout) in [
             ("fragment_color", &simple_layout),
             ("fragment_content", &content_pipeline_layout),
+            ("fragment_glyph", &glyph_pipeline_layout),
             ("fragment_logo", &simple_layout),
             ("fragment_pointer", &simple_layout),
         ] {
@@ -328,10 +336,11 @@ impl Renderer {
             [
                 color_pipeline,
                 content_pipeline,
+                glyph_pipeline,
                 logo_pipeline,
                 pointer_pipeline,
             ],
-        ) = <[vulkan::Pipeline; 4]>::try_from(pipelines)
+        ) = <[vulkan::Pipeline; 5]>::try_from(pipelines)
         else {
             unreachable!()
         };
@@ -352,8 +361,11 @@ impl Renderer {
             simple_layout,
             content_pipeline_layout,
             content_layout,
+            glyph_pipeline_layout,
+            glyphs,
             color_pipeline,
             content_pipeline,
+            glyph_pipeline,
             logo_pipeline,
             pointer_pipeline,
         };
@@ -422,23 +434,26 @@ impl Renderer {
         // The shader requires these proportions.
         let logo_width = screen_width * 0.5;
         let logo_height = logo_width * 8.0 / 33.0;
-        // For each rectangle, its pipeline, the content if any, and its shape. From the lowest to
-        // the highest.
+        // For each rectangle, its pipeline, the layout of this pipeline, the descriptor set if any, and
+        // its shape. From the lowest to the highest.
         let mut shapes = vec![
             (
                 &self.color_pipeline,
+                &self.simple_layout,
                 None,
                 Shape {
                     rectangle: [0.0, 0.0, screen_width, screen_height],
                     top_color: [0.12, 0.16, 0.24, 1.0],
                     bottom_color: [0.24, 0.17, 0.30, 1.0],
                     radii: [0.0, 0.0],
+                    glyph: [0, 0],
                     softness: 1.0,
                 },
             ),
             // Text "redshirt" in the middle of the screen.
             (
                 &self.logo_pipeline,
+                &self.simple_layout,
                 None,
                 Shape {
                     rectangle: [
@@ -450,6 +465,7 @@ impl Renderer {
                     top_color: [1.0, 1.0, 1.0, 0.3],
                     bottom_color: [1.0, 1.0, 1.0, 0.3],
                     radii: [0.0, 0.0],
+                    glyph: [0, 0],
                     softness: 1.0,
                 },
             ),
@@ -466,6 +482,7 @@ impl Renderer {
             // Shadow.
             shapes.push((
                 &self.color_pipeline,
+                &self.simple_layout,
                 None,
                 Shape {
                     rectangle: [
@@ -477,12 +494,12 @@ impl Renderer {
                     top_color: [0.0, 0.0, 0.0, if is_highest { 0.55 } else { 0.35 }],
                     bottom_color: [0.0, 0.0, 0.0, if is_highest { 0.55 } else { 0.35 }],
                     radii: [16.0, 16.0],
+                    glyph: [0, 0],
                     softness: 32.0,
                 },
             ));
             // Title bar. It is the only thing that differs between the window that has the keyboard
             // and the others.
-            // TODO: show the name of the program, once there is a way to know it
             let title_bar_color = if is_highest {
                 [0.23, 0.25, 0.30, 1.0]
             } else {
@@ -490,19 +507,42 @@ impl Renderer {
             };
             shapes.push((
                 &self.color_pipeline,
+                &self.simple_layout,
                 None,
                 Shape {
                     rectangle: [x, y - TITLE_BAR_HEIGHT, width, TITLE_BAR_HEIGHT],
                     top_color: title_bar_color,
                     bottom_color: title_bar_color,
                     radii: [10.0, 0.0],
+                    glyph: [0, 0],
                     softness: 1.0,
                 },
             ));
+            shapes.extend(
+                text::layout(
+                    &windows.window_label(window),
+                    [x + 12.0, y - TITLE_BAR_HEIGHT / 2.0 + 5.0],
+                    // Stops before the handle.
+                    (width / 2.0).floor() - 48.0,
+                )
+                .into_iter()
+                .map(|glyph| {
+                    (
+                        &self.glyph_pipeline,
+                        &self.glyph_pipeline_layout,
+                        Some(&self.glyphs),
+                        Shape::from_glyph(
+                            &glyph,
+                            [1.0, 1.0, 1.0, if is_highest { 0.9 } else { 0.5 }],
+                        ),
+                    )
+                }),
+            );
             // Handle in the middle of the title bar, showing that the window can be moved.
             let handle_color = [1.0, 1.0, 1.0, if is_highest { 0.45 } else { 0.2 }];
             shapes.push((
                 &self.color_pipeline,
+                &self.simple_layout,
                 None,
                 Shape {
                     rectangle: [
@@ -514,24 +554,75 @@ impl Renderer {
                     top_color: handle_color,
                     bottom_color: handle_color,
                     radii: [2.0, 2.0],
+                    glyph: [0, 0],
                     softness: 1.0,
                 },
             ));
             shapes.push((
                 &self.content_pipeline,
-                Some(content),
+                &self.content_pipeline_layout,
+                Some(&content.descriptor_set),
                 Shape {
                     rectangle: [x, y, width, height],
                     top_color: [0.0; 4],
                     bottom_color: [0.0; 4],
                     radii: [0.0, 0.0],
+                    glyph: [0, 0],
                     softness: 1.0,
                 },
             ));
         }
+        for element in windows.bar_elements_from_lowest() {
+            let [x, y, width, height] = element.rectangle;
+            let is_button = matches!(
+                element.kind,
+                BarElementKind::MenuButton | BarElementKind::Program(_) | BarElementKind::Window(_)
+            );
+            let color = match element.kind {
+                BarElementKind::Panel => [0.09, 0.10, 0.12, 0.95],
+                _ if is_button && element.hovered => [1.0, 1.0, 1.0, 0.25],
+                _ if is_button && element.active => [1.0, 1.0, 1.0, 0.16],
+                BarElementKind::Window(_) => [1.0, 1.0, 1.0, 0.06],
+                _ => [0.0; 4],
+            };
+            shapes.push((
+                &self.color_pipeline,
+                &self.simple_layout,
+                None,
+                Shape {
+                    rectangle: element.rectangle,
+                    top_color: color,
+                    bottom_color: color,
+                    radii: match element.kind {
+                        // The bar touches the borders of the screen.
+                        BarElementKind::Panel if x == 0.0 => [0.0, 0.0],
+                        _ => [6.0, 6.0],
+                    },
+                    glyph: [0, 0],
+                    softness: 1.0,
+                },
+            ));
+            shapes.extend(
+                text::layout(
+                    &element.label,
+                    [x + 10.0, (y + height / 2.0).floor() + 5.0],
+                    width - 20.0,
+                )
+                .into_iter()
+                .map(|glyph| {
+                    (
+                        &self.glyph_pipeline,
+                        &self.glyph_pipeline_layout,
+                        Some(&self.glyphs),
+                        Shape::from_glyph(&glyph, [0.92, 0.93, 0.95, 1.0]),
+                    )
+                }),
+            );
+        }
         if let Some([x, y]) = windows.pointer_to_draw() {
             shapes.push((
                 &self.pointer_pipeline,
+                &self.simple_layout,
                 None,
                 Shape {
                     // Slightly larger than the arrow.
@@ -539,6 +630,7 @@ impl Renderer {
                     top_color: [0.0; 4],
                     bottom_color: [0.0; 4],
                     radii: [0.0, 0.0],
+                    glyph: [0, 0],
                     softness: 2.0,
                 },
             ));
@@ -546,7 +638,7 @@ impl Renderer {
 
         let encoded_shapes = shapes
             .iter()
-            .map(|(_, _, shape)| {
+            .map(|(_, _, _, shape)| {
                 shape
                     .rectangle
                     .iter()
@@ -554,8 +646,9 @@ impl Renderer {
                     .chain(&shape.bottom_color)
                     .chain(&self.screen_size)
                     .chain(&shape.radii)
-                    .chain([&shape.softness])
                     .flat_map(|value| value.to_le_bytes())
+                    .chain(shape.glyph.iter().flat_map(|value| value.to_le_bytes()))
+                    .chain(shape.softness.to_le_bytes())
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -599,26 +692,22 @@ impl Renderer {
                 stencil_attachment: None,
             }),
         ];
-        for ((pipeline, content, _), values) in shapes.iter().zip(&encoded_shapes) {
-            let layout = match content {
-                Some(_) => &self.content_pipeline_layout,
-                None => &self.simple_layout,
-            };
+        for ((pipeline, layout, descriptor_set, _), values) in shapes.iter().zip(&encoded_shapes) {
             commands.push(vulkan::Command::BindPipelineCommand(
                 vulkan::BindPipelineCommand {
                     tag: (),
                     pipeline: (*pipeline).clone(),
                 },
             ));
-            if let Some(content) = content {
+            if let Some(descriptor_set) = descriptor_set {
                 commands.push(vulkan::Command::BindDescriptorSetsCommand(
                     vulkan::BindDescriptorSetsCommand {
                         tag: (),
                         // VK_PIPELINE_BIND_POINT_GRAPHICS
                         pipeline_bind_point: vulkan::PipelineBindPoint(0),
-                        layout: layout.clone(),
+                        layout: (*layout).clone(),
                         first_set: 0,
-                        descriptor_sets: vec![content.descriptor_set.clone()],
+                        descriptor_sets: vec![(*descriptor_set).clone()],
                         dynamic_offsets: vec![],
                     },
                 ));
@@ -626,7 +715,7 @@ impl Renderer {
             commands.push(vulkan::Command::PushConstantsCommand(
                 vulkan::PushConstantsCommand {
                     tag: (),
-                    layout: layout.clone(),
+                    layout: (*layout).clone(),
                     // VK_SHADER_STAGE_VERTEX_BIT and VK_SHADER_STAGE_FRAGMENT_BIT
                     stage_flags: vulkan::ShaderStageFlags(0x11),
                     offset: 0,
@@ -780,7 +869,22 @@ struct Shape {
     top_color: [f32; 4],
     bottom_color: [f32; 4],
     radii: [f32; 2],
+    glyph: [u32; 2],
     softness: f32,
+}
+
+impl Shape {
+    /// Returns the shape that corresponds to a character.
+    fn from_glyph(glyph: &text::PositionedGlyph, color: [f32; 4]) -> Self {
+        Shape {
+            rectangle: glyph.rectangle,
+            top_color: color,
+            bottom_color: color,
+            radii: [0.0, 0.0],
+            glyph: [glyph.offset, glyph.stride],
+            softness: 0.0,
+        }
+    }
 }
 
 /// Creates a semaphore. `initial_value` is `None` for a binary semaphore. Returns the `VkResult` in
@@ -829,9 +933,153 @@ fn create_pipeline_layout(
                 // VK_SHADER_STAGE_VERTEX_BIT and VK_SHADER_STAGE_FRAGMENT_BIT
                 stage_flags: vulkan::ShaderStageFlags(0x11),
                 offset: 0,
-                size: 68,
+                size: 76,
             }],
         }
     )?
     .pipeline_layout)
+}
+
+/// Makes the characters available to the shaders. Returns the `VkResult` in case of error.
+fn create_glyphs(gpu: &Gpu) -> Result<(vulkan::DescriptorSetLayout, vulkan::DescriptorSet), i64> {
+    let layout = request!(
+        emit_create_descriptor_set_layout_request_with_id,
+        CreateDescriptorSetLayoutResponse::DescriptorSetLayoutCreated,
+        vulkan::CreateDescriptorSetLayoutRequest {
+            tag: (),
+            device: gpu.device.clone(),
+            bindings: vec![vulkan::DescriptorSetLayoutBinding {
+                binding: 2,
+                // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                descriptor_type: vulkan::DescriptorType(7),
+                descriptor_count: 1,
+                stage_flags: vulkan::ShaderStageFlags(0x10), // VK_SHADER_STAGE_FRAGMENT_BIT
+                immutable_samplers: vec![],
+                binding_flags: vulkan::DescriptorBindingFlags(0),
+            }],
+        }
+    )?
+    .descriptor_set_layout;
+    let descriptor_pool = request!(
+        emit_create_descriptor_pool_request_with_id,
+        CreateDescriptorPoolResponse::DescriptorPoolCreated,
+        vulkan::CreateDescriptorPoolRequest {
+            tag: (),
+            device: gpu.device.clone(),
+            max_sets: 1,
+            pool_sizes: vec![vulkan::DescriptorPoolSize {
+                descriptor_type: vulkan::DescriptorType(7),
+                descriptor_count: 1,
+            }],
+            update_after_bind: false,
+        }
+    )?
+    .descriptor_pool;
+    let descriptor_sets = request!(
+        emit_allocate_descriptor_sets_request_with_id,
+        AllocateDescriptorSetsResponse::DescriptorSetsAllocated,
+        vulkan::AllocateDescriptorSetsRequest {
+            tag: (),
+            descriptor_pool,
+            descriptor_sets: vec![vulkan::DescriptorSetAllocateInfo {
+                layout: layout.clone(),
+                variable_descriptor_count: 0,
+            }],
+        }
+    )?
+    .descriptor_sets;
+    let Ok([descriptor_set]) = <[vulkan::DescriptorSet; 1]>::try_from(descriptor_sets) else {
+        // There is one item per descriptor set in the request.
+        unreachable!()
+    };
+
+    let mut data = text::PIXELS.to_vec();
+    // The shader reads 32 bits at a time.
+    data.resize(data.len().next_multiple_of(4), 0);
+    let created = request!(
+        emit_create_buffer_request_with_id,
+        CreateBufferResponse::BufferCreated,
+        vulkan::CreateBufferRequest {
+            tag: (),
+            device: gpu.device.clone(),
+            size: u64::try_from(data.len()).unwrap_or_else(|_| unreachable!()),
+            // VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            usage: vulkan::BufferUsageFlags(0x20),
+            concurrent_queue_families: vec![],
+        }
+    )?;
+    let Some((memory_type_index, _)) =
+        (0u32..)
+            .zip(&gpu.memory_types)
+            .find(|(index, memory_type)| {
+                // VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                created.memory_requirements.memory_type_bits & (1 << index) != 0
+                    && memory_type.property_flags & 0x2 != 0
+            })
+    else {
+        // Vulkan guarantees that there is at least one.
+        unreachable!()
+    };
+    let memory = request!(
+        emit_allocate_memory_request_with_id,
+        AllocateMemoryResponse::MemoryAllocated,
+        vulkan::AllocateMemoryRequest {
+            tag: (),
+            device: gpu.device.clone(),
+            allocation_size: created.memory_requirements.size,
+            memory_type_index,
+        }
+    )?
+    .memory;
+    request!(
+        emit_bind_buffer_memory_request_with_id,
+        BindBufferMemoryResponse::Success,
+        vulkan::BindBufferMemoryRequest {
+            tag: (),
+            buffer: created.buffer.clone(),
+            memory: memory.clone(),
+            memory_offset: 0,
+        }
+    )?;
+    // The end of the range must be the end of the memory, unless its size is a multiple of a value
+    // that depends on the GPU.
+    data.resize(
+        usize::try_from(created.memory_requirements.size).unwrap_or_else(|_| unreachable!()),
+        0,
+    );
+    request!(
+        emit_flush_memory_request_with_id,
+        FlushMemoryResponse::Success,
+        vulkan::FlushMemoryRequest {
+            tag: (),
+            memory_ranges: vec![vulkan::FlushedMemoryRange {
+                memory,
+                offset: 0,
+                data: &data,
+            }],
+        }
+    )?;
+    request!(
+        emit_update_descriptor_sets_request_with_id,
+        UpdateDescriptorSetsResponse::Success,
+        vulkan::UpdateDescriptorSetsRequest {
+            tag: (),
+            descriptor_writes: vec![vulkan::WriteDescriptorSet {
+                dst_set: descriptor_set.clone(),
+                dst_binding: 2,
+                dst_array_element: 0,
+                descriptors: vulkan::WriteDescriptorSetDescriptors::BufferDescriptors(
+                    vulkan::BufferDescriptors {
+                        tag: (),
+                        descriptors: vec![vulkan::DescriptorBufferInfo {
+                            buffer: created.buffer,
+                            offset: 0,
+                            range: u64::MAX, // VK_WHOLE_SIZE
+                        }],
+                    },
+                ),
+            }],
+        }
+    )?;
+    Ok((layout, descriptor_set))
 }

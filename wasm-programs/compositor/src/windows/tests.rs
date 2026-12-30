@@ -2,12 +2,12 @@
 
 #![cfg(test)]
 
-use super::{Event, EventDetails, Windows};
+use super::{BAR_HEIGHT, BarElementKind, Event, EventDetails, Windows};
 use crate::input;
 use alloc::collections::{BTreeMap, BTreeSet};
 
 /// Sends random events to a few clients whose windows are randomly opened and closed, and checks
-/// that what each client receives is coherent.
+/// that what each client receives and what the bar shows are coherent.
 #[test]
 fn fuzz() {
     /// What a client knows.
@@ -22,12 +22,14 @@ fn fuzz() {
         position: [f32; 2],
     }
 
-    let mut windows = Windows::new([1280.0, 800.0]);
+    let mut windows = Windows::new([1280.0, 800.0], vec!["a".to_owned(), "b".to_owned()]);
     let mut clients = BTreeMap::<[u8; 32], Client>::new();
     let mut keyboard = None::<BTreeSet<u32>>;
     let mut pointer = None::<BTreeSet<u64>>;
     let mut num_locked = 0u32;
     let mut num_moves = 0u32;
+    let mut num_started = 0u32;
+    let mut num_raised = 0u32;
 
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     for time in 0..400_000u64 {
@@ -37,9 +39,17 @@ fn fuzz() {
         seed ^= seed << 17;
         let client = [u8::try_from(seed % 4).unwrap(); 32];
         let parameter = (seed >> 8) % 7;
+        // The pointer is often above the bar or the menu.
+        let (min_y, max_x) = if windows.menu_open {
+            (680, 230)
+        } else if (seed >> 12).is_multiple_of(4) {
+            (760, 500)
+        } else {
+            (0, 1280)
+        };
         let position = input::Position {
-            x: f32::from(u16::try_from((seed >> 16) % 1280).unwrap()),
-            y: f32::from(u16::try_from((seed >> 32) % 800).unwrap()),
+            x: f32::from(u16::try_from((seed >> 16) % max_x).unwrap()),
+            y: f32::from(u16::try_from((seed >> 32) % (800 - min_y) + min_y).unwrap()),
         };
         // The Super keys, Tab, and a few others.
         let key = [
@@ -152,7 +162,59 @@ fn fuzz() {
                 }),
         };
         if let Some(details) = details {
+            // What the user is about to click on, unless the click is for a client.
+            let clicked = match &details {
+                input::EventDetails::PointerButtonPressed(_)
+                    if pointer.as_ref().is_some_and(|buttons| buttons.len() == 1)
+                        && windows.pointer_owner.is_none() =>
+                {
+                    windows
+                        .bar_elements_from_lowest()
+                        .into_iter()
+                        .rfind(|element| element.hovered)
+                }
+                _ => None,
+            };
             windows.on_event(input::Event { time, details });
+            let program = windows.take_program_to_start();
+            match clicked.map(|element| element.kind) {
+                Some(BarElementKind::Program(index)) => {
+                    assert_eq!(program, Some(index));
+                    assert!(!windows.menu_open);
+                    num_started += 1;
+                }
+                Some(BarElementKind::Window(client)) => {
+                    assert_eq!(windows.windows_from_lowest().last().unwrap().client, client);
+                    num_raised += 1;
+                }
+                _ => assert!(program.is_none()),
+            }
+        }
+
+        // Each window has a button. The pointer never belongs to a client while it is above the bar
+        // or the menu, except if a button was already pressed or if the pointer is locked.
+        let elements = windows.bar_elements_from_lowest();
+        assert_eq!(
+            elements
+                .iter()
+                .filter_map(|element| match element.kind {
+                    BarElementKind::Window(client) => Some(client),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>(),
+            windows
+                .windows_from_lowest()
+                .iter()
+                .map(|window| window.client)
+                .collect::<BTreeSet<_>>(),
+        );
+        assert!(elements.iter().filter(|element| element.hovered).count() <= 1);
+        if let Some(position) = windows.pointer
+            && windows.bar_element_at(position).is_some()
+            && windows.pressed_buttons.is_empty()
+            && !windows.is_pointer_locked()
+        {
+            assert!(windows.pointer_owner.is_none());
         }
 
         for response in windows.take_responses_unordered() {
@@ -217,7 +279,7 @@ fn fuzz() {
         );
         for window in windows.windows_from_lowest() {
             assert!(window.position[1] >= super::TITLE_BAR_HEIGHT);
-            assert!(window.position[1] <= 800.0);
+            assert!(window.position[1] <= 800.0 - BAR_HEIGHT);
         }
 
         if windows.is_pointer_locked() {
@@ -274,4 +336,6 @@ fn fuzz() {
     // Makes sure that the test actually tests something.
     assert!(num_locked > 1000);
     assert!(num_moves > 1000);
+    assert!(num_started > 20);
+    assert!(num_raised > 100);
 }

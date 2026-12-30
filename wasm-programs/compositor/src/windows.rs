@@ -11,12 +11,17 @@
 //!
 //! The Super key is never sent to the clients. Pressing it takes the pointer back from a client
 //! that has locked it, and pressing Tab at the same time switches between the windows.
+//!
+//! A bar at the bottom of the screen is always above the windows. It contains a button for each
+//! window, and a button that opens the menu of the programs that the user can start.
 
 use crate::input;
 use alloc::{
     borrow::ToOwned as _,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    format,
     string::String,
+    vec,
     vec::Vec,
 };
 
@@ -25,6 +30,9 @@ mod tests;
 /// Height in pixels of the title bar, which is above the content of the window.
 pub const TITLE_BAR_HEIGHT: f32 = 32.0;
 
+/// Height in pixels of the bar at the bottom of the screen.
+pub const BAR_HEIGHT: f32 = 36.0;
+
 /// State of all the windows.
 pub struct Windows {
     /// Size in pixels of the screen.
@@ -32,7 +40,19 @@ pub struct Windows {
     /// Windows, from the lowest to the highest.
     windows: Vec<Window>,
     /// Number of windows that have been opened since the start.
-    num_opened: u8,
+    num_opened: u32,
+    /// Names of the clients, for the ones whose name is known.
+    names: BTreeMap<[u8; 32], String>,
+    /// Names of the programs of the menu.
+    programs: Vec<String>,
+    /// `true` if the menu is visible.
+    menu_open: bool,
+    /// See [`Windows::take_program_to_start`].
+    program_to_start: Option<usize>,
+    /// Text on the right of the bar. Empty until the time is known.
+    clock: String,
+    /// Message shown in the bar. Empty if there is none.
+    notice: String,
     /// Clients that have sent at least one request on the `input` interface.
     users: BTreeMap<[u8; 32], User>,
     /// `true` if what is on the screen is no longer up to date.
@@ -72,6 +92,40 @@ pub struct Window {
     pub position: [f32; 2],
     /// Size in pixels of the content.
     pub size: [f32; 2],
+    /// The first window that has been opened since the start is number 1, the second one number 2,
+    /// and so on.
+    number: u32,
+}
+
+/// Rectangle of the bar or of the menu, that contains some text.
+#[derive(Debug, Clone)]
+pub struct BarElement {
+    /// Position in pixels on the screen of the top left corner, then size.
+    pub rectangle: [f32; 4],
+    /// Text to show. Can be empty.
+    pub label: String,
+    /// What the element is.
+    pub kind: BarElementKind,
+    /// `true` if the element must stand out, because it corresponds to the highest window or to the
+    /// menu being open.
+    pub active: bool,
+    /// `true` if the pointer is above the element.
+    pub hovered: bool,
+}
+
+/// See [`BarElement::kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarElementKind {
+    /// Background of the bar or of the menu. Clicking on it does nothing.
+    Panel,
+    /// Text on which clicking does nothing.
+    Label,
+    /// Opens or closes the menu.
+    MenuButton,
+    /// Starts a program. Contains its index in the list passed to [`Windows::new`].
+    Program(usize),
+    /// Raises the window of this client.
+    Window([u8; 32]),
 }
 
 /// See [`Windows::grab`].
@@ -256,12 +310,18 @@ impl Response {
 
 impl Windows {
     /// Initializes a new [`Windows`] without any window. `screen` is the size in pixels of the
-    /// screen.
-    pub fn new(screen: [f32; 2]) -> Self {
+    /// screen, and `programs` the names of the programs to show in the menu.
+    pub fn new(screen: [f32; 2], programs: Vec<String>) -> Self {
         Windows {
             screen,
             windows: Vec::new(),
             num_opened: 0,
+            names: BTreeMap::new(),
+            programs,
+            menu_open: false,
+            program_to_start: None,
+            clock: String::new(),
+            notice: String::new(),
             users: BTreeMap::new(),
             changed: true,
             now: 0,
@@ -281,6 +341,152 @@ impl Windows {
     #[inline]
     pub fn windows_from_lowest(&self) -> &[Window] {
         &self.windows
+    }
+
+    /// Returns the name to show for a window.
+    pub fn window_label(&self, window: &Window) -> String {
+        // TODO: find a way to know the names of the programs that the compositor hasn't started
+        self.names
+            .get(&window.client)
+            .cloned()
+            .unwrap_or_else(|| format!("Window {}", window.number))
+    }
+
+    /// Returns everything that the bar and the menu consist of, from the lowest to the highest. They
+    /// are above all the windows.
+    pub fn bar_elements_from_lowest(&self) -> Vec<BarElement> {
+        let [screen_width, screen_height] = self.screen;
+        let bar_top = screen_height - BAR_HEIGHT;
+        let button_top = bar_top + 4.0;
+        let button_height = BAR_HEIGHT - 8.0;
+
+        let mut elements = vec![(
+            [0.0, bar_top, screen_width, BAR_HEIGHT],
+            String::new(),
+            BarElementKind::Panel,
+            false,
+        )];
+        let mut left = 4.0;
+        if !self.programs.is_empty() {
+            elements.push((
+                [left, button_top, 92.0, button_height],
+                "Programs".to_owned(),
+                BarElementKind::MenuButton,
+                self.menu_open,
+            ));
+            left += 100.0;
+        }
+        let mut right = screen_width - 4.0;
+        if !self.clock.is_empty() {
+            right -= 92.0;
+            elements.push((
+                [right, button_top, 92.0, button_height],
+                self.clock.clone(),
+                BarElementKind::Label,
+                false,
+            ));
+        }
+        if !self.notice.is_empty() {
+            right -= 320.0;
+            elements.push((
+                [right, button_top, 320.0, button_height],
+                self.notice.clone(),
+                BarElementKind::Label,
+                false,
+            ));
+        }
+
+        // The buttons don't move when a window is raised.
+        let mut windows = self.windows.iter().collect::<Vec<_>>();
+        windows.sort_unstable_by_key(|window| window.number);
+        // The buttons are narrower if there isn't enough space.
+        // TODO: with dozens of windows, the buttons are too narrow to be usable
+        let num_windows = f32::from(u16::try_from(windows.len()).unwrap_or(u16::MAX).max(1));
+        let button_width = ((right - left) / num_windows).floor().clamp(5.0, 180.0);
+        for window in windows {
+            elements.push((
+                [left, button_top, button_width - 4.0, button_height],
+                self.window_label(window),
+                BarElementKind::Window(window.client),
+                self.windows.last().map(|highest| highest.client) == Some(window.client),
+            ));
+            left += button_width;
+        }
+
+        if self.menu_open {
+            let num_programs = f32::from(u16::try_from(self.programs.len()).unwrap_or(u16::MAX));
+            let height = num_programs * 32.0 + 8.0;
+            let mut top = bar_top - height - 4.0;
+            elements.push((
+                [4.0, top, 220.0, height],
+                String::new(),
+                BarElementKind::Panel,
+                false,
+            ));
+            top += 4.0;
+            for (index, name) in self.programs.iter().enumerate() {
+                elements.push((
+                    [8.0, top, 212.0, 32.0],
+                    name.clone(),
+                    BarElementKind::Program(index),
+                    false,
+                ));
+                top += 32.0;
+            }
+        }
+
+        let mut elements = elements
+            .into_iter()
+            .map(|(rectangle, label, kind, active)| BarElement {
+                rectangle,
+                label,
+                kind,
+                active,
+                hovered: false,
+            })
+            .collect::<Vec<_>>();
+        if self.pointer_owner.is_none()
+            && let Some([x, y]) = self.pointer
+            && let Some(hovered) = elements.iter_mut().rfind(|element| {
+                let [left, top, width, height] = element.rectangle;
+                x >= left && x < left + width && y >= top && y < top + height
+            })
+        {
+            hovered.hovered = true;
+        }
+        elements
+    }
+
+    /// If the user has chosen a program in the menu since the last call, returns its index in the
+    /// list passed to [`Windows::new`].
+    #[inline]
+    pub fn take_program_to_start(&mut self) -> Option<usize> {
+        self.program_to_start.take()
+    }
+
+    /// Changes the text on the right of the bar.
+    pub fn set_clock(&mut self, clock: String) {
+        if self.clock != clock {
+            self.clock = clock;
+            self.changed = true;
+        }
+    }
+
+    /// Changes the message shown in the bar. Empty if there is nothing to show.
+    pub fn set_notice(&mut self, notice: String) {
+        if self.notice != notice {
+            self.notice = notice;
+            self.changed = true;
+        }
+    }
+
+    /// Changes the name of a client, or forgets it if `name` is `None`.
+    pub fn set_name(&mut self, client: [u8; 32], name: Option<String>) {
+        match name {
+            Some(name) => self.names.insert(client, name),
+            None => self.names.remove(&client),
+        };
+        self.changed = true;
     }
 
     /// Returns the position on the screen where the compositor must draw the pointer. Returns
@@ -353,7 +559,9 @@ impl Windows {
             (None, Some(size)) => {
                 // Windows are opened at the center, with an offset so that they don't completely
                 // hide each other.
-                let offset = f32::from(self.num_opened % 8) * TITLE_BAR_HEIGHT;
+                let offset =
+                    f32::from(u8::try_from(self.num_opened % 8).unwrap_or_else(|_| unreachable!()))
+                        * TITLE_BAR_HEIGHT;
                 self.num_opened = self.num_opened.wrapping_add(1);
                 self.windows.insert(
                     0,
@@ -361,11 +569,13 @@ impl Windows {
                         client,
                         position: [
                             ((self.screen[0] - size[0]) / 2.0 + offset).floor().max(0.0),
-                            ((self.screen[1] - size[1] + TITLE_BAR_HEIGHT) / 2.0 + offset)
+                            ((self.screen[1] - BAR_HEIGHT - size[1] + TITLE_BAR_HEIGHT) / 2.0
+                                + offset)
                                 .floor()
                                 .max(TITLE_BAR_HEIGHT),
                         ],
                         size,
+                        number: self.num_opened,
                     },
                 );
                 if self.windows.len() == 1 {
@@ -591,7 +801,7 @@ impl Windows {
                             .max(TITLE_BAR_HEIGHT - window.size[0])
                             .floor(),
                         (position.y + offset[1])
-                            .min(self.screen[1])
+                            .min(self.screen[1] - BAR_HEIGHT)
                             .max(TITLE_BAR_HEIGHT)
                             .floor(),
                     ];
@@ -628,6 +838,16 @@ impl Windows {
                         && let Some(owner) = self.pointer_owner
                     {
                         self.grab = Grab::Content(owner);
+                    } else if let Some(element) = self.bar_element_at(pointer) {
+                        let was_open = self.menu_open;
+                        self.menu_open = false;
+                        match element.kind {
+                            BarElementKind::Panel | BarElementKind::Label => {}
+                            BarElementKind::MenuButton => self.menu_open = !was_open,
+                            BarElementKind::Program(index) => self.program_to_start = Some(index),
+                            BarElementKind::Window(client) => self.raise(client),
+                        }
+                        self.changed = true;
                     } else if let Some((window, is_content)) = self.window_at(pointer) {
                         let client = window.client;
                         self.grab = if is_content {
@@ -643,7 +863,11 @@ impl Windows {
                         };
                         self.raise(client);
                         self.lock_allowed = is_content;
+                        self.menu_open = false;
                         // The pointer is no longer drawn if it is now locked.
+                        self.changed = true;
+                    } else if self.menu_open {
+                        self.menu_open = false;
                         self.changed = true;
                     }
                 }
@@ -681,9 +905,23 @@ impl Windows {
         }
     }
 
+    /// Returns the highest element of the bar or of the menu at the given position on the screen.
+    fn bar_element_at(&self, [x, y]: [f32; 2]) -> Option<BarElement> {
+        self.bar_elements_from_lowest()
+            .into_iter()
+            .rfind(|element| {
+                let [left, top, width, height] = element.rectangle;
+                x >= left && x < left + width && y >= top && y < top + height
+            })
+    }
+
     /// Returns the highest window at the given position on the screen. The boolean is `true` if the
-    /// position is within its content, or `false` if it is within its title bar.
+    /// position is within its content, or `false` if it is within its title bar. Returns `None` if
+    /// the position is within the bar or the menu.
     fn window_at(&self, [x, y]: [f32; 2]) -> Option<(&Window, bool)> {
+        if self.bar_element_at([x, y]).is_some() {
+            return None;
+        }
         self.windows
             .iter()
             .rev()

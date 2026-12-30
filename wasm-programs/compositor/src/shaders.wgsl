@@ -12,6 +12,8 @@ struct Shape {
     screen: vec2<f32>,
     // Radius in pixels of the two corners at the top, and of the two corners at the bottom.
     radii: vec2<f32>,
+    // Only for the characters. Position in `glyphs` of the first pixel, and number of pixels per row.
+    glyph: vec2<u32>,
     // Distance in pixels over which the borders of the rectangle fade out. 1.0 for sharp borders.
     softness: f32,
 }
@@ -20,6 +22,8 @@ var<immediate> shape: Shape;
 
 @group(0) @binding(0) var content: texture_2d<f32>;
 @group(0) @binding(1) var content_sampler: sampler;
+// Characters. Each pixel is one byte that indicates how much of it is covered.
+@group(0) @binding(2) var<storage, read> glyphs: array<u32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -62,6 +66,16 @@ fn fragment_content(in: VertexOutput) -> @location(0) vec4<f32> {
     // There is a single mip level.
     let color = textureSampleLevel(content, content_sampler, in.local / shape.rectangle.zw, 0.0);
     return vec4<f32>(color.rgb, coverage(in.local));
+}
+
+// Character. The rectangle must be aligned with the pixels of the screen, have the same size as the
+// character, and have a softness of 0.0.
+@fragment
+fn fragment_glyph(in: VertexOutput) -> @location(0) vec4<f32> {
+    let pixel = vec2<u32>(in.local);
+    let index = shape.glyph.x + pixel.y * shape.glyph.y + pixel.x;
+    let covered = f32((glyphs[index / 4u] >> (8u * (index % 4u))) & 0xffu) / 255.0;
+    return vec4<f32>(shape.top_color.rgb, shape.top_color.a * covered);
 }
 
 // Signed distance to an arrow whose tip is at the origin.

@@ -33,6 +33,7 @@ pub struct BuildOutput {
     pub wasm_programs: Vec<([u8; 32], PathBuf)>,
 }
 
+interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/files-disks.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server.cddl");
@@ -149,7 +150,15 @@ pub fn build(
         ),
         (
             "compositor",
-            &[input::HASH, test::HASH, vulkan::HASH][..],
+            &[
+                executor::HASH,
+                input::HASH,
+                random::HASH,
+                realtime_clock::HASH,
+                test::HASH,
+                timer::HASH,
+                vulkan::HASH,
+            ][..],
             &[][..],
         ),
         (
