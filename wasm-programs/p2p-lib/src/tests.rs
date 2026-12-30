@@ -87,6 +87,13 @@ fn fuzz_network() {
     // If `true`, there are no bootstrap nodes. Instead, the nodes are told about each other when one
     // of them starts.
     let local_discovery = rng.next_u32() % 4 == 0;
+    // With a single outgoing connection each and no bootstrap node in common, the nodes can form
+    // several groups that aren't connected to each other.
+    let target_connections = if local_discovery {
+        target_connections.max(3)
+    } else {
+        target_connections
+    };
     println!(
         "machines: {num_machines}, target: {target_connections}, limited incoming: \
          {limited_incoming}, loss: {loss_percent}%, latency: {latency_micros}µs, nat: \
