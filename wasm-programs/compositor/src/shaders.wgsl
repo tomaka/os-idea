@@ -102,3 +102,98 @@ fn fragment_pointer(in: VertexOutput) -> @location(0) vec4<f32> {
     let white = 1.0 - smoothstep(-0.5, 0.5, distance);
     return vec4<f32>(vec3<f32>(white), 1.0 - smoothstep(1.0, 2.0, distance));
 }
+
+// Distance to the segment between two points.
+fn distance_to_line(point: vec2<f32>, start: vec2<f32>, end: vec2<f32>) -> f32 {
+    let line = end - start;
+    let relative = point - start;
+    return length(relative - line * clamp(dot(relative, line) / dot(line, line), 0.0, 1.0));
+}
+
+// Distance to an arc of circle. `middle` is the direction from the center of the circle to the
+// middle of the arc, and `half_angle` is half of the angle that the arc covers, in radians.
+fn distance_to_arc(
+    point: vec2<f32>,
+    center: vec2<f32>,
+    radius: f32,
+    middle: vec2<f32>,
+    half_angle: f32,
+) -> f32 {
+    let direction = normalize(middle);
+    let relative = point - center;
+    // The arc is symmetric. In this coordinate system, its middle is on the Y axis.
+    let mirrored = vec2<f32>(
+        abs(relative.x * direction.y - relative.y * direction.x),
+        dot(relative, direction),
+    );
+    let end = vec2<f32>(sin(half_angle), cos(half_angle));
+    if mirrored.x * end.y > mirrored.y * end.x {
+        return distance(mirrored, end * radius);
+    }
+    return abs(length(mirrored) - radius);
+}
+
+// Distance to the lines that form the letter "r". The origin is the top left corner of the letter,
+// without its thickness.
+fn distance_to_r(point: vec2<f32>) -> f32 {
+    return min(
+        distance_to_line(point, vec2<f32>(0.0, 0.0), vec2<f32>(0.0, 4.0)),
+        distance_to_arc(point, vec2<f32>(1.6, 1.6), 1.6, vec2<f32>(-0.5, -1.0), 1.15),
+    );
+}
+
+// Text "redshirt". The rectangle must be 33 units wide and 8 units high, where a unit is a quarter
+// of the height of the letter "e".
+@fragment
+fn fragment_logo(in: VertexOutput) -> @location(0) vec4<f32> {
+    let unit = shape.rectangle.w / 8.0;
+    // The margin leaves space for the thickness of the lines.
+    let point = in.local / unit - 0.5;
+
+    // r
+    var distance = distance_to_r(point - vec2<f32>(0.0, 3.0));
+    // e
+    distance = min(distance, distance_to_line(point, vec2<f32>(3.6, 5.0), vec2<f32>(7.6, 5.0)));
+    distance = min(
+        distance,
+        distance_to_arc(point, vec2<f32>(5.6, 5.0), 2.0, vec2<f32>(-0.906, -0.423), 2.705),
+    );
+    // d
+    distance = min(distance, abs(length(point - vec2<f32>(11.0, 5.0)) - 2.0));
+    distance = min(distance, distance_to_line(point, vec2<f32>(13.0, 0.0), vec2<f32>(13.0, 7.0)));
+    // s
+    distance = min(distance, distance_to_line(point, vec2<f32>(15.7, 3.0), vec2<f32>(17.0, 3.0)));
+    distance = min(
+        distance,
+        distance_to_arc(point, vec2<f32>(15.7, 4.0), 1.0, vec2<f32>(-1.0, 0.0), 1.5708),
+    );
+    distance = min(distance, distance_to_line(point, vec2<f32>(15.7, 5.0), vec2<f32>(16.3, 5.0)));
+    distance = min(
+        distance,
+        distance_to_arc(point, vec2<f32>(16.3, 6.0), 1.0, vec2<f32>(1.0, 0.0), 1.5708),
+    );
+    distance = min(distance, distance_to_line(point, vec2<f32>(14.8, 7.0), vec2<f32>(16.3, 7.0)));
+    // h
+    distance = min(distance, distance_to_line(point, vec2<f32>(19.2, 0.0), vec2<f32>(19.2, 7.0)));
+    distance = min(
+        distance,
+        distance_to_arc(point, vec2<f32>(20.9, 4.7), 1.7, vec2<f32>(0.0, -1.0), 1.5708),
+    );
+    distance = min(distance, distance_to_line(point, vec2<f32>(22.6, 4.7), vec2<f32>(22.6, 7.0)));
+    // i
+    distance = min(distance, distance_to_line(point, vec2<f32>(24.4, 3.0), vec2<f32>(24.4, 7.0)));
+    // The dot is slightly larger than the lines.
+    distance = min(distance, length(point - vec2<f32>(24.4, 1.2)) - 0.1);
+    // r
+    distance = min(distance, distance_to_r(point - vec2<f32>(26.2, 3.0)));
+    // t
+    distance = min(distance, distance_to_line(point, vec2<f32>(30.8, 1.2), vec2<f32>(30.8, 5.8)));
+    distance = min(
+        distance,
+        distance_to_arc(point, vec2<f32>(32.0, 5.8), 1.2, vec2<f32>(-1.0, 1.0), 0.7854),
+    );
+    distance = min(distance, distance_to_line(point, vec2<f32>(29.8, 3.0), vec2<f32>(32.0, 3.0)));
+
+    let covered = 1.0 - smoothstep(-0.5, 0.5, (distance - 0.35) * unit);
+    return vec4<f32>(shape.top_color.rgb, shape.top_color.a * covered);
+}
