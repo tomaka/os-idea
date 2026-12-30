@@ -44,6 +44,7 @@ pub struct Renderer {
     content_layout: vulkan::DescriptorSetLayout,
     color_pipeline: vulkan::Pipeline,
     content_pipeline: vulkan::Pipeline,
+    logo_pipeline: vulkan::Pipeline,
     pointer_pipeline: vulkan::Pipeline,
 }
 
@@ -207,10 +208,11 @@ impl Renderer {
             width: gpu.screen_extent.width,
             height: gpu.screen_extent.height,
         };
-        let mut pipelines = Vec::with_capacity(3);
+        let mut pipelines = Vec::with_capacity(4);
         for (fragment_shader, layout) in [
             ("fragment_color", &simple_layout),
             ("fragment_content", &content_pipeline_layout),
+            ("fragment_logo", &simple_layout),
             ("fragment_pointer", &simple_layout),
         ] {
             // Ignored, as the stencil test is disabled.
@@ -322,8 +324,14 @@ impl Renderer {
                 .pipeline,
             );
         }
-        let Ok([color_pipeline, content_pipeline, pointer_pipeline]) =
-            <[vulkan::Pipeline; 3]>::try_from(pipelines)
+        let Ok(
+            [
+                color_pipeline,
+                content_pipeline,
+                logo_pipeline,
+                pointer_pipeline,
+            ],
+        ) = <[vulkan::Pipeline; 4]>::try_from(pipelines)
         else {
             unreachable!()
         };
@@ -346,6 +354,7 @@ impl Renderer {
             content_layout,
             color_pipeline,
             content_pipeline,
+            logo_pipeline,
             pointer_pipeline,
         };
         renderer.acquire_next_image(requests);
@@ -409,19 +418,42 @@ impl Renderer {
             fatal_error("invalid image index")
         };
 
+        let [screen_width, screen_height] = self.screen_size;
+        // The shader requires these proportions.
+        let logo_width = screen_width * 0.5;
+        let logo_height = logo_width * 8.0 / 33.0;
         // For each rectangle, its pipeline, the content if any, and its shape. From the lowest to
         // the highest.
-        let mut shapes = vec![(
-            &self.color_pipeline,
-            None,
-            Shape {
-                rectangle: [0.0, 0.0, self.screen_size[0], self.screen_size[1]],
-                top_color: [0.12, 0.16, 0.24, 1.0],
-                bottom_color: [0.24, 0.17, 0.30, 1.0],
-                radii: [0.0, 0.0],
-                softness: 1.0,
-            },
-        )];
+        let mut shapes = vec![
+            (
+                &self.color_pipeline,
+                None,
+                Shape {
+                    rectangle: [0.0, 0.0, screen_width, screen_height],
+                    top_color: [0.12, 0.16, 0.24, 1.0],
+                    bottom_color: [0.24, 0.17, 0.30, 1.0],
+                    radii: [0.0, 0.0],
+                    softness: 1.0,
+                },
+            ),
+            // Text "redshirt" in the middle of the screen.
+            (
+                &self.logo_pipeline,
+                None,
+                Shape {
+                    rectangle: [
+                        (screen_width - logo_width) / 2.0,
+                        (screen_height - logo_height) / 2.0,
+                        logo_width,
+                        logo_height,
+                    ],
+                    top_color: [1.0, 1.0, 1.0, 0.3],
+                    bottom_color: [1.0, 1.0, 1.0, 0.3],
+                    radii: [0.0, 0.0],
+                    softness: 1.0,
+                },
+            ),
+        ];
         let windows_from_lowest = windows.windows_from_lowest();
         for (index, window) in windows_from_lowest.iter().enumerate() {
             let Some(content) = contents.get(&window.client) else {
