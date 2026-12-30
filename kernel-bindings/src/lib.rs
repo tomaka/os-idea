@@ -19,8 +19,8 @@
 //! The functions of the standard library that use WASI, for example in order to read the clock, also
 //! send requests, and use the identifier `0` for them. Programs must consequently not call them while
 //! one of their own requests whose identifier is `0` is in progress. If the memory of the program is
-//! shared, they instead use the bitwise negation of multiples of 65536. See the documentation of the
-//! `wasi-to-redshirt` crate.
+//! shared, all the identifiers superior or equal to 65536 are instead reserved. See the documentation
+//! of the `wasi-to-redshirt` crate.
 //!
 //! Calling the functions of this crate panics on targets other than Wasm.
 

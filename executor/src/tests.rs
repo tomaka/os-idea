@@ -2075,17 +2075,19 @@ fn wasi_threads_random() {
     }
 
     // Memory layout: 0 is the number of threads that haven't ended, 4 is the number of times that a
-    // thread has tried to create another thread, and 16 is a buffer of the main thread. Each thread
-    // has a buffer of 512 bytes starting at 65536.
+    // thread has tried to create another thread, 8 is the number of threads that have reached
+    // `$barrier`, 12 is 1 if the threads must call `$barrier`, and 16 is a buffer of the main thread.
+    // Each thread has a buffer of 512 bytes starting at 65536.
     let wasm = wat_to_wasm::wat_to_wasm!(
         r#"
         (module
-          (import "env" "memory" (memory 2 100 shared))
+          (import "env" "memory" (memory 2 3000 shared))
           (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
           (import "wasi_snapshot_preview1" "random_get"
             (func $random_get (param i32 i32) (result i32)))
           (import "wasi_snapshot_preview1" "clock_time_get"
             (func $clock_time_get (param i32 i64 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
           (import "interface-0202020202020202020202020202020202020202020202020202020202020202"
             "notification" (func $report (param i32 i32)))
           (global $state (mut i32) (i32.const 1234))
@@ -2097,6 +2099,28 @@ fn wasi_threads_random() {
             (if (i32.ne (global.get $state) (i32.const 1234)) (then unreachable))
             (global.set $state (i32.const 1)))
 
+          ;; Waits until 40 threads have called this function, which is more than the number of cores.
+          (func $barrier (param $index i32) (local $n i32)
+            ;; Nothing ever notifies this address.
+            (if (i32.ne (i32.const 2)
+                (memory.atomic.wait32 (i32.const 12) (i32.const 1) (i64.const 1000)))
+              (then unreachable))
+            (if (i32.ne (i32.const 1)
+                (memory.atomic.wait64 (i32.const 8) (i64.const -1) (i64.const -1)))
+              (then unreachable))
+            (if (i32.eq (i32.atomic.rmw.add (i32.const 8) (i32.const 1)) (i32.const 39)) (then
+              (drop (memory.atomic.notify (i32.const 8) (i32.const -1)))
+              (return)))
+            (loop $wait
+              (local.set $n (i32.atomic.load (i32.const 8)))
+              (if (i32.eq (local.get $n) (i32.const 40)) (then (return)))
+              (if (i32.rem_u (local.get $index) (i32.const 3))
+                (then (drop (memory.atomic.wait32 (i32.const 8) (local.get $n)
+                  (select (i64.const 1000000) (i64.const -1)
+                    (i32.and (local.get $index) (i32.const 1))))))
+                (else (if (call $yield) (then unreachable))))
+              (br $wait)))
+
           (func $run (param $tid i32) (param $index i32) (local $buffer i32) (local $n i32)
             (if (i32.ne (global.get $state) (i32.const 1)) (then unreachable))
             (global.set $state (i32.const 2))
@@ -2104,6 +2128,7 @@ fn wasi_threads_random() {
               (i32.const 65536) (i32.mul (local.get $index) (i32.const 512))))
             (memory.init $magic (local.get $buffer) (i32.const 0) (i32.const 4))
             (i32.store offset=4 (local.get $buffer) (local.get $tid))
+            (if (i32.load (i32.const 12)) (then (call $barrier (local.get $index))))
             (if (call $random_get (i32.add (local.get $buffer) (i32.const 8)) (i32.const 300))
               (then unreachable))
             (if (call $clock_time_get (i32.const 1) (i64.const 0)
@@ -2112,7 +2137,7 @@ fn wasi_threads_random() {
               (then unreachable))
 
             ;; Create between 0 and 3 threads, up to a total of 64.
-            (local.set $n (i32.and (i32.load8_u offset=8 (local.get $buffer)) (i32.const 3)))
+            (if (i32.eqz (i32.load (i32.const 12))) (then (local.set $n (i32.and (i32.load8_u offset=8 (local.get $buffer)) (i32.const 3)))))
             (block $end
               (loop $next
                 (br_if $end (i32.eqz (local.get $n)))
@@ -2134,30 +2159,28 @@ fn wasi_threads_random() {
 
           (func (export "_start") (local $n i32)
             (if (call $random_get (i32.const 16) (i32.const 1)) (then unreachable))
-            (if (i32.load8_u (i32.const 16))
-              (then
-                (i32.atomic.store (i32.const 0) (i32.const 1))
-                (i32.atomic.store (i32.const 4) (i32.const 1))
-                (call $run (i32.const 0) (i32.const 0))
-                (loop $wait
-                  (if (local.tee $n (i32.atomic.load (i32.const 0)))
-                    (then
-                      (drop (memory.atomic.wait32
-                        (i32.const 0) (local.get $n) (i64.const -1)))
-                      (br $wait))))
-                (i32.store (i32.const 16) (i32.atomic.load (i32.const 4))))
-              (else
-                ;; Create as many threads as possible, and report how many.
-                (loop $next
-                  (if (i32.gt_s (call $spawn (i32.const 0)) (i32.const 0))
-                    (then
-                      (local.set $n (i32.add (local.get $n) (i32.const 1)))
-                      (br $next))))
-                (i32.store (i32.const 16) (local.get $n))))
+            (i32.atomic.store (i32.const 0) (i32.const 1))
+            (i32.atomic.store (i32.const 4) (i32.const 1))
+            (if (i32.load8_u (i32.const 16)) (then
+              (i32.store (i32.const 12) (i32.const 1))
+              (i32.atomic.store (i32.const 0) (i32.const 40))
+              (i32.atomic.store (i32.const 4) (i32.const 40))
+              (loop $next
+                (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                (if (i32.le_s (call $spawn (local.get $n)) (i32.const 0)) (then unreachable))
+                (br_if $next (i32.lt_u (local.get $n) (i32.const 39))))))
+            (call $run (i32.const 0) (i32.const 0))
+            (loop $wait
+              (if (local.tee $n (i32.atomic.load (i32.const 0)))
+                (then
+                  (drop (memory.atomic.wait32
+                    (i32.const 0) (local.get $n) (i64.const -1)))
+                  (br $wait))))
+            (i32.store (i32.const 16) (i32.atomic.load (i32.const 4)))
             (call $report (i32.const 16) (i32.const 4))))
         "#
     );
-    let wasm = wasi_to_redshirt::rewrite(&wasm, &[], &[]).unwrap_or_else(|err| panic!("{err}"));
+    let wasm = wasi_to_redshirt::rewrite(&wasm, &[], &[]).unwrap_or_else(|err| panic!("{err:?}"));
 
     let Ok(module) = Mmap::read_write_exec()
         .with_jit_write_access(|alloc| ModuleBuilder::new(&wasm, alloc).build())
@@ -2168,7 +2191,7 @@ fn wasi_threads_random() {
 
     let mut rng_state = 0x6a09_e667_f3bc_c908u64;
     let mut num_threads_executed = 0;
-    for _ in 0..300 {
+    for _ in 0..1000 {
         rng_state ^= rng_state << 13;
         rng_state ^= rng_state >> 7;
         rng_state ^= rng_state << 17;
@@ -2188,7 +2211,6 @@ fn wasi_threads_random() {
         }
         let executor = builder.build();
 
-        // The threads that the program creates are never executed if there is a single core.
         let num_cores = 1 + usize::try_from((rng_state >> 8) % 5).unwrap_or(0);
         let mut instance = InstanceBuilder::new(
             &module,
@@ -2215,6 +2237,16 @@ fn wasi_threads_random() {
                 });
             }
 
+            /// Sets the boolean to `true` when dropped. Otherwise, the scope would never end if the
+            /// code below panics.
+            struct StopGuard<'a>(&'a core::sync::atomic::AtomicBool);
+            impl Drop for StopGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let _guard = StopGuard(&must_stop);
+
             // Requests not answered yet, as interface, identifier, and response.
             let mut unanswered = Vec::<([u8; 32], u32, Vec<u8>)>::new();
             // Random bytes sent to the program and not reported by any thread yet.
@@ -2225,11 +2257,7 @@ fn wasi_threads_random() {
             let mut num_terminated = 0;
             let started = std::time::Instant::now();
             while num_terminated < interfaces.len() {
-                if started.elapsed().as_secs() >= 30 {
-                    // Otherwise, the scope would never end.
-                    must_stop.store(true, core::sync::atomic::Ordering::Relaxed);
-                    panic!("deadlock");
-                }
+                assert!(started.elapsed().as_secs() < 30, "deadlock");
                 rng_state ^= rng_state << 13;
                 rng_state ^= rng_state >> 7;
                 rng_state ^= rng_state << 17;
@@ -2247,11 +2275,21 @@ fn wasi_threads_random() {
                         assert!(unanswered.iter().all(|(_, other, _)| *other != id));
                         let mut response = Vec::new();
                         if interface == timer_interface::timer::HASH {
-                            timer_interface::timer::MonotonicNowResponse {
-                                tag: (),
-                                nanoseconds: 123_456_789,
+                            if timer_interface::timer::MonotonicNowRequest::decode(&message).is_ok()
+                            {
+                                timer_interface::timer::MonotonicNowResponse {
+                                    tag: (),
+                                    nanoseconds: 123_456_789,
+                                }
+                                .encode_into(|bytes| response.extend_from_slice(bytes));
+                            } else {
+                                assert!(
+                                    timer_interface::timer::WakeUpInRequest::decode(&message)
+                                        .is_ok()
+                                );
+                                timer_interface::timer::WakeUpInResponse { tag: () }
+                                    .encode_into(|bytes| response.extend_from_slice(bytes));
                             }
-                            .encode_into(|bytes| response.extend_from_slice(bytes));
                         } else {
                             assert_eq!(interface, random_interface::random::HASH);
                             let Ok(random_interface::random::GenerateRequest { tag: (), length }) =
@@ -2271,7 +2309,7 @@ fn wasi_threads_random() {
                                 assert!(expected_reports.insert(data.clone()));
                             } else {
                                 // First request of the main thread.
-                                data[0] = u8::from(num_cores != 1);
+                                data[0] %= 2;
                             }
                             random_interface::random::GenerateResponse {
                                 tag: (),
@@ -2307,22 +2345,20 @@ fn wasi_threads_random() {
                     }
                 }
             }
-            must_stop.store(true, core::sync::atomic::Ordering::Relaxed);
 
-            assert!(unanswered.is_empty());
+            // The program can end before a timeout that has become useless.
+            assert!(
+                unanswered
+                    .iter()
+                    .all(|(interface, ..)| *interface == timer_interface::timer::HASH)
+            );
             assert!(expected_reports.is_empty());
-            if num_cores == 1 {
-                // Size of the queue of threads.
-                assert_eq!(final_report, Some(4096));
-                assert!(thread_ids.is_empty());
-            } else {
-                assert_eq!(
-                    final_report.map(|num_threads| num_threads.min(64)),
-                    u32::try_from(thread_ids.len()).ok()
-                );
-                assert!(thread_ids.iter().all(|id| *id < 0x2000_0000));
-                num_threads_executed += thread_ids.len();
-            }
+            assert_eq!(
+                final_report.map(|num_threads| num_threads.min(64)),
+                u32::try_from(thread_ids.len()).ok()
+            );
+            assert!(thread_ids.iter().all(|id| *id < 0x2000_0000));
+            num_threads_executed += thread_ids.len();
         });
     }
 

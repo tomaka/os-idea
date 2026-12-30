@@ -2,11 +2,10 @@
 
 //! Creates threads with the standard library, and reports the outcome through the `test` interface.
 //!
-//! Must be compiled for the `wasm32-wasip1-threads` target. Requires at least two CPU cores, as one of
-//! them is always occupied by the main thread.
+//! Must be compiled for the `wasm32-wasip1-threads` target.
 
 use std::{
-    sync::{Mutex, mpsc},
+    sync::{Barrier, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -14,7 +13,7 @@ use std::{
 interface_bindings::interface_bindings!("../../interfaces/test.cddl");
 
 fn main() {
-    // More threads than there are CPU cores. The ones in excess start once others have ended.
+    // All the threads sleep at the same time, even if there are fewer CPU cores.
     let started = Instant::now();
     let sums = Mutex::new(Vec::new());
     thread::scope(|scope| {
@@ -44,6 +43,31 @@ fn main() {
             "threads-test: 8 threads that sleep for 200 ms have ended after {} ms, results {}",
             started.elapsed().as_millis(),
             if is_correct { "correct" } else { "incorrect" }
+        ),
+    );
+
+    // Threads that all wait for each other, which requires all of them to be in progress at once.
+    let started = Instant::now();
+    let barrier = Barrier::new(64);
+    let num_leaders = thread::scope(|scope| {
+        let threads = (0..64)
+            .map(|_| scope.spawn(|| (0..10).filter(|_| barrier.wait().is_leader()).count()))
+            .collect::<Vec<_>>();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap_or(0))
+            .sum::<usize>()
+    });
+    report(
+        1,
+        &format!(
+            "threads-test: 64 threads have waited 10 times for each other in {} ms, {}",
+            started.elapsed().as_millis(),
+            if num_leaders == 10 {
+                "success"
+            } else {
+                "failure"
+            }
         ),
     );
 
