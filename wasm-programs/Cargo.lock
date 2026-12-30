@@ -1833,6 +1833,7 @@ dependencies = [
  "interface-bindings",
  "kernel-bindings",
  "p2p-lib",
+ "p2p-lib-mdns",
 ]
 
 [[package]]
@@ -1845,6 +1846,10 @@ dependencies = [
  "ed25519-dalek",
  "p2p-lib-quic",
 ]
+
+[[package]]
+name = "p2p-lib-mdns"
+version = "0.1.0"
 
 [[package]]
 name = "p2p-lib-quic"

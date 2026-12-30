@@ -17,6 +17,10 @@
 //! The blobs that are downloaded are never entirely in memory. The nodes stop downloading when the
 //! program that has asked for the blob is too far behind.
 //!
+//! The nodes are announced on the local network with multicast DNS, and are told about the nodes of
+//! the other machines of the local network, as explained in `p2p-lib-mdns`. The nodes work without
+//! it if the UDP port of multicast DNS is already in use or if there is no IPv4 network.
+//!
 //! The program waits for requests, for UDP datagrams, and for timers at the same time. It thus
 //! sends its own requests with the `emit_*_with_id` functions and receives their responses with
 //! [`kernel_bindings::next_message`], rather than waiting for the response to each request in turn.
@@ -29,7 +33,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     num::NonZero,
     ops::Range,
     time::Duration,
@@ -60,6 +64,14 @@ enum PendingRequest {
     NextIncoming { local_port: u64 },
     /// `wake-up-in` request, for the node that listens on the given port.
     WakeUp { local_port: u64 },
+    /// `bind` request, for the port of multicast DNS.
+    MdnsBind,
+    /// `join-ipv4-multicast` request, for the port of multicast DNS.
+    MdnsJoin,
+    /// `next-incoming-on-port` request, for the port of multicast DNS.
+    MdnsNextIncoming,
+    /// `wake-up-in` request, for multicast DNS.
+    MdnsWakeUp,
 }
 
 /// Node that a program has asked to start, but that isn't running yet.
@@ -148,9 +160,75 @@ fn main() {
     // UDP ports of the running nodes that something has happened to since they were last polled.
     let mut nodes_to_poll = BTreeSet::<u64>::new();
 
+    // Contains all the running nodes.
+    let mut mdns = p2p_lib_mdns::Mdns::new();
+    // `true` if the port of multicast DNS is bound and has joined the multicast group. `mdns` isn't
+    // polled until then.
+    let mut mdns_ready = false;
+    // Same as `RunningNode::wake_up`, for `mdns`.
+    let mut mdns_wake_up = None::<(u32, Duration)>;
+    let mdns_port = u64::from(p2p_lib_mdns::MULTICAST_ADDRESS.port());
+    udp::emit_bind_request_with_id(
+        insert_request(&mut pending_requests, PendingRequest::MdnsBind),
+        &udp::BindRequest {
+            tag: (),
+            local_port: mdns_port,
+        },
+    );
+
     // Each iteration lets the nodes react to what has happened to them, then waits for a message
     // and processes it.
     loop {
+        if mdns_ready {
+            loop {
+                let now = start.elapsed();
+                match mdns.poll(now) {
+                    p2p_lib_mdns::Output::SendDatagram(payload) => {
+                        udp::emit_udp_ipv4_message(&udp::UdpIpv4Message {
+                            tag: (),
+                            local_port: mdns_port,
+                            remote_address: p2p_lib_mdns::MULTICAST_ADDRESS.ip().octets(),
+                            remote_port: mdns_port,
+                            payload: &payload,
+                        });
+                    }
+                    p2p_lib_mdns::Output::Discovered(discovered) => {
+                        for (local_port, node) in &mut nodes {
+                            node.node.node_discovered(
+                                now,
+                                p2p_lib::NodeAddress {
+                                    id: p2p_lib::NodeId(discovered.public_key),
+                                    address: SocketAddr::V4(discovered.address),
+                                },
+                            );
+                            nodes_to_poll.insert(*local_port);
+                        }
+                    }
+                    p2p_lib_mdns::Output::Idle { wake_up } => {
+                        // This works in the same way as for the nodes, see below.
+                        if let Some(wake_up) = wake_up
+                            && mdns_wake_up.is_none_or(|(_, answered_at)| wake_up < answered_at)
+                        {
+                            let request_id =
+                                insert_request(&mut pending_requests, PendingRequest::MdnsWakeUp);
+                            mdns_wake_up = Some((request_id, wake_up));
+                            timer::emit_wake_up_in_request_with_id(
+                                request_id,
+                                &timer::WakeUpInRequest {
+                                    tag: (),
+                                    nanoseconds: u64::try_from(
+                                        wake_up.saturating_sub(now).as_nanos(),
+                                    )
+                                    .unwrap_or(u64::MAX),
+                                },
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         while let Some(local_port) = nodes_to_poll.pop_first() {
             let now = start.elapsed();
             let (node, wake_up) = loop {
@@ -503,6 +581,11 @@ fn main() {
                     {
                         continue;
                     }
+                    PendingRequest::MdnsWakeUp
+                        if mdns_wake_up.is_none_or(|(latest_id, _)| latest_id != id) =>
+                    {
+                        continue;
+                    }
                     _ => {}
                 }
                 request
@@ -518,6 +601,7 @@ fn main() {
                         return true;
                     }
                     private_keys.remove(&node.private_key);
+                    mdns.remove_node(&node.node.id().0);
                     udp::emit_unbind_notification(&udp::UnbindNotification {
                         tag: (),
                         local_port: *local_port,
@@ -672,6 +756,15 @@ fn main() {
                 for provided in provided_blobs.values() {
                     p2p_node.provide_blob(provided.blob.clone());
                 }
+                mdns.add_node(
+                    start.elapsed(),
+                    p2p_node.id().0,
+                    // The ports are between 1 and 65535, as otherwise the decoding fails.
+                    u16::try_from(node.local_port)
+                        .ok()
+                        .and_then(NonZero::new)
+                        .unwrap_or_else(|| unreachable!()),
+                );
                 nodes.insert(
                     node.local_port,
                     RunningNode {
@@ -740,6 +833,73 @@ fn main() {
                 node.wake_up = None;
                 nodes_to_poll.insert(local_port);
             }
+            PendingRequest::MdnsBind => {
+                let Ok(udp::BindResponse { tag: (), success }) =
+                    udp::BindResponse::decode(&message.content)
+                else {
+                    unreachable!()
+                };
+                if success {
+                    udp::emit_join_ipv4_multicast_request_with_id(
+                        insert_request(&mut pending_requests, PendingRequest::MdnsJoin),
+                        &udp::JoinIpv4MulticastRequest {
+                            tag: (),
+                            local_port: mdns_port,
+                            group_address: p2p_lib_mdns::MULTICAST_ADDRESS.ip().octets(),
+                        },
+                    );
+                }
+            }
+            PendingRequest::MdnsJoin => {
+                let Ok(udp::JoinIpv4MulticastResponse { tag: (), success }) =
+                    udp::JoinIpv4MulticastResponse::decode(&message.content)
+                else {
+                    unreachable!()
+                };
+                if success {
+                    mdns_ready = true;
+                    udp::emit_next_incoming_on_port_request_with_id(
+                        insert_request(&mut pending_requests, PendingRequest::MdnsNextIncoming),
+                        &udp::NextIncomingOnPortRequest {
+                            tag: (),
+                            local_port: mdns_port,
+                        },
+                    );
+                } else {
+                    // Let other programs use the port.
+                    udp::emit_unbind_notification(&udp::UnbindNotification {
+                        tag: (),
+                        local_port: mdns_port,
+                    });
+                }
+            }
+            PendingRequest::MdnsNextIncoming => {
+                match udp::NextIncomingOnPortResponse::decode(&message.content) {
+                    Ok(udp::NextIncomingOnPortResponse::UdpIpv4Message(datagram)) => {
+                        mdns.inject_datagram(
+                            start.elapsed(),
+                            SocketAddrV4::new(
+                                Ipv4Addr::from(datagram.remote_address),
+                                u16::try_from(datagram.remote_port)
+                                    .unwrap_or_else(|_| unreachable!()),
+                            ),
+                            datagram.payload,
+                        );
+                    }
+                    // Only IPv4 is supported.
+                    Ok(udp::NextIncomingOnPortResponse::UdpIpv6Message(_)) => {}
+                    // The port is never unbound once it has joined the multicast group.
+                    _ => unreachable!(),
+                }
+                udp::emit_next_incoming_on_port_request_with_id(
+                    insert_request(&mut pending_requests, PendingRequest::MdnsNextIncoming),
+                    &udp::NextIncomingOnPortRequest {
+                        tag: (),
+                        local_port: mdns_port,
+                    },
+                );
+            }
+            PendingRequest::MdnsWakeUp => mdns_wake_up = None,
         }
     }
 }

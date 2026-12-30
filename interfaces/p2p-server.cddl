@@ -14,6 +14,9 @@ message =
 
 ; Starts a node. The node runs until the sender of the request terminates, after which it is shut
 ; down, and its UDP port and private key can be used again.
+;
+; The handler of this interface can announce the public key and the UDP port of the node on the local
+; network, and connect the node to the ones that it finds there.
 start-node-request = [
     tag: 0,
     ; Ed25519 private key that identifies the node towards the rest of the network. Must not be
@@ -22,8 +25,8 @@ start-node-request = [
     ; UDP port that the node must listen on, for both IPv4 and IPv6.
     udp-listening-port: 1..65535,
     ; Nodes to contact in order to discover the rest of the network, in no particular order. Can be
-    ; empty, in which case the node waits for other nodes to connect to it. Can contain the node
-    ; itself, in which case this entry is ignored.
+    ; empty, in which case the node only knows the ones of the local network, if any, and the ones
+    ; that connect to it. Can contain the node itself, in which case this entry is ignored.
     bootstrap-nodes: [ * bootstrap-node ],
 ]
 

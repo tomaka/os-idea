@@ -41,6 +41,9 @@
 //! certain number of outgoing connections with random nodes. These nodes are found by regularly
 //! searching for the nodes that are the closest to a random position.
 //!
+//! The first nodes to connect to are either [`Config::bootstrap_nodes`], or nodes that the user has
+//! found by other means and passed to [`Node::node_discovered`].
+//!
 //! # Limitations
 //!
 //! There is no NAT traversal. A node that is behind a NAT can download blobs, but other nodes
@@ -100,7 +103,7 @@ pub struct Config {
     /// other.
     pub network_id: [u8; 32],
     /// Nodes to connect to in order to discover the rest of the network. Can be empty, in which
-    /// case the node waits for other nodes to connect to it.
+    /// case the node waits for other nodes to connect to it or for [`Node::node_discovered`].
     pub bootstrap_nodes: Vec<NodeAddress>,
     /// Number of outgoing connections that the node tries to maintain. The recommended value is
     /// 25.
@@ -783,6 +786,28 @@ impl Node {
             in_progress || self.events.len() != num_events,
             "the download has already finished or been cancelled"
         );
+    }
+
+    /// Must be called when a node might be reachable at the given address, for example because it has
+    /// been found on the local network.
+    ///
+    /// The node is treated like the ones that the other nodes of the network know, except that this
+    /// address is the first one to be tried, and without waiting even if connecting to the node has
+    /// failed recently. If this is the local node, nothing happens.
+    pub fn node_discovered(&mut self, now: Duration, node: NodeAddress) {
+        self.now = self.now.max(now);
+        self.add_candidate(node.id, node.address);
+        if let Some(candidate) = self.candidates.get_mut(&node.id)
+            && let Some(index) = candidate
+                .addresses
+                .iter()
+                .position(|address| *address == node.address)
+        {
+            candidate.addresses.swap(0, index);
+            candidate.num_tried = 0;
+            candidate.retry = candidate.retry.min(self.now);
+            self.slots_dirty = true;
+        }
     }
 
     /// Processes a UDP datagram that has been received.

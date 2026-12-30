@@ -60,6 +60,17 @@ struct SockAddrIn6 {
     scope_id: u32,
 }
 
+/// Mirror of the `ip_mreqn` structure of the Linux kernel.
+#[repr(C)]
+struct IpMreqn {
+    /// Address of the multicast group.
+    group: [u8; 4],
+    /// Address of the network interface, or `0.0.0.0` if it isn't specified.
+    interface_address: [u8; 4],
+    /// Index of the network interface, or 0 if it isn't specified.
+    interface_index: i32,
+}
+
 /// Value of the `family` field of [`SockAddrIn6`].
 const AF_INET6: u16 = 10;
 
@@ -151,6 +162,41 @@ impl Udp {
                 _ => udp::PortNotBound { tag: () }
                     .encode_into(|bytes| response.extend_from_slice(bytes)),
             }
+        } else if let Ok(udp::JoinIpv4MulticastRequest {
+            tag: (),
+            local_port,
+            group_address,
+        }) = udp::JoinIpv4MulticastRequest::decode(message)
+        {
+            let local_port = u16::try_from(local_port).unwrap_or_else(|_| unreachable!());
+            // As no network interface is specified, the kernel uses the one that the datagrams sent
+            // to the group go through.
+            let membership = IpMreqn {
+                group: group_address,
+                interface_address: [0; 4],
+                interface_index: 0,
+            };
+            let success = self
+                .ports
+                .get(&local_port)
+                .filter(|port| port.owner == sender)
+                .is_some_and(|port| {
+                    // SAFETY: `membership` is a valid buffer of the given length.
+                    let result = unsafe {
+                        syscalls::syscall!(
+                            syscalls::Sysno::setsockopt,
+                            port.socket.as_raw_fd(),
+                            0usize,  // IPPROTO_IP
+                            35usize, // IP_ADD_MEMBERSHIP
+                            &raw const membership,
+                            size_of::<IpMreqn>()
+                        )
+                    };
+                    // `EADDRINUSE` indicates that the socket is already in this group.
+                    matches!(result, Ok(_) | Err(syscalls::Errno::EADDRINUSE))
+                });
+            udp::JoinIpv4MulticastResponse { tag: (), success }
+                .encode_into(|bytes| response.extend_from_slice(bytes));
         } else {
             return Err(InvalidMessage);
         }
@@ -380,6 +426,24 @@ impl Udp {
             return None;
         }
 
+        // By default, a socket receives the datagrams of all the multicast groups that any socket of
+        // the machine has joined.
+        let multicast_all = 0i32;
+        // SAFETY: `multicast_all` is a valid buffer of the given length.
+        if let Err(err) = unsafe {
+            syscalls::syscall!(
+                syscalls::Sysno::setsockopt,
+                socket.as_raw_fd(),
+                0usize,  // IPPROTO_IP
+                49usize, // IP_MULTICAST_ALL
+                &raw const multicast_all,
+                size_of::<i32>()
+            )
+        } {
+            println!("Failed to restrict the multicast groups of a UDP socket: {err}");
+            return None;
+        }
+
         let mut address = SockAddrIn6 {
             family: AF_INET6,
             port: local_port.to_be_bytes(),
@@ -452,10 +516,14 @@ mod tests {
 
         // For each port bound in `udp`: its owner, the `next-incoming-on-port-request`s waiting
         // on it, and the datagrams sent to it that haven't been delivered yet as
-        // `(payload, remote is IPv4, remote port)`.
+        // `(payload, remote is IPv4, remote port, sent to a multicast group)`.
         let mut model_ports = hashbrown::HashMap::<
             u16,
-            ([u8; 32], VecDeque<u32>, VecDeque<(Vec<u8>, bool, u16)>),
+            (
+                [u8; 32],
+                VecDeque<u32>,
+                VecDeque<(Vec<u8>, bool, u16, bool)>,
+            ),
             fnv::FnvBuildHasher,
         >::default();
         // For each user, its `next-incoming-request`s waiting for a datagram.
@@ -465,6 +533,12 @@ mod tests {
             udp.user_connected([user; 32]);
             model_users.insert([user; 32], VecDeque::new());
         }
+
+        // For each port bound in `udp`, the last byte of the addresses `239.255.77.x` of the
+        // multicast groups that it has joined.
+        let mut model_groups = hashbrown::HashMap::<u16, Vec<u8>, fnv::FnvBuildHasher>::default();
+        // Multicast requires the machine that runs the test to have an IPv4 network.
+        let mut multicast_available = None::<bool>;
 
         let mut next_payload = 0u64;
 
@@ -485,11 +559,12 @@ mod tests {
                 u64::from(*port).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (random >> 16)
             });
 
-            let operation = if step < 9500 { (random >> 40) % 8 } else { 7 };
+            let operation = if step < 9500 { (random >> 40) % 9 } else { 8 };
             match operation {
                 0 => {
                     udp.user_terminated(&sender);
                     model_ports.retain(|_, (owner, _, _)| *owner != sender);
+                    model_groups.retain(|port, _| model_ports.contains_key(port));
                     udp.user_connected(sender);
                     model_users.insert(sender, VecDeque::new());
                 }
@@ -553,6 +628,7 @@ mod tests {
                         let Some((_, waiting, _)) = model_ports.remove(&local_port) else {
                             unreachable!()
                         };
+                        model_groups.remove(&local_port);
                         expected_ids.extend(waiting);
                     }
                     let mut ids = Vec::new();
@@ -593,6 +669,9 @@ mod tests {
                             .unwrap_or(chosen_port)
                     };
                     let ipv4 = (random >> 51) % 2 == 0;
+                    let group = (ipv4 && (random >> 56) % 2 == 0).then(|| {
+                        u8::try_from((random >> 57) % 2).unwrap_or_else(|_| unreachable!())
+                    });
                     next_payload += 1;
                     let payload = next_payload.to_le_bytes();
                     let mut notification = Vec::new();
@@ -600,7 +679,8 @@ mod tests {
                         udp::UdpIpv4Message {
                             tag: (),
                             local_port: u64::from(local_port),
-                            remote_address: [127, 0, 0, 1],
+                            remote_address: group
+                                .map_or([127, 0, 0, 1], |group| [239, 255, 77, group]),
                             remote_port: u64::from(remote_port),
                             payload: &payload,
                         }
@@ -622,9 +702,14 @@ mod tests {
                     if model_ports
                         .get(&local_port)
                         .is_some_and(|(owner, _, _)| *owner == sender)
+                        && group.is_none_or(|group| {
+                            model_groups
+                                .get(&remote_port)
+                                .is_some_and(|groups| groups.contains(&group))
+                        })
                         && let Some((_, _, in_flight)) = model_ports.get_mut(&remote_port)
                     {
-                        in_flight.push_back((payload.to_vec(), ipv4, local_port));
+                        in_flight.push_back((payload.to_vec(), ipv4, local_port, group.is_some()));
                     }
                 }
                 5 => {
@@ -654,6 +739,40 @@ mod tests {
                             };
                             assert!(udp::PortNotBound::decode(&response).is_ok());
                         }
+                    }
+                }
+                7 => {
+                    let local_port = bound_port.unwrap_or(chosen_port);
+                    let group = u8::try_from((random >> 57) % 2).unwrap_or_else(|_| unreachable!());
+                    // Sometimes use an address that isn't the one of a multicast group.
+                    let is_multicast = (random >> 58) % 8 != 0;
+                    let mut request = Vec::new();
+                    udp::JoinIpv4MulticastRequest {
+                        tag: (),
+                        local_port: u64::from(local_port),
+                        group_address: [if is_multicast { 239 } else { 192 }, 255, 77, group],
+                    }
+                    .encode_into(|bytes| request.extend_from_slice(bytes));
+                    let Ok(Some(response)) = udp.request(sender, id, &request) else {
+                        panic!()
+                    };
+                    let Ok(udp::JoinIpv4MulticastResponse { tag: (), success }) =
+                        udp::JoinIpv4MulticastResponse::decode(&response)
+                    else {
+                        panic!()
+                    };
+                    if is_multicast
+                        && model_ports
+                            .get(&local_port)
+                            .is_some_and(|(owner, _, _)| *owner == sender)
+                    {
+                        // Either always works or never does.
+                        assert_eq!(success, *multicast_available.get_or_insert(success));
+                        if success {
+                            model_groups.entry(local_port).or_default().push(group);
+                        }
+                    } else {
+                        assert!(!success);
                     }
                 }
                 _ => {
@@ -707,14 +826,6 @@ mod tests {
                                 panic!()
                             };
                         assert_eq!(local_port, u64::from(port));
-                        assert_eq!(
-                            remote_address,
-                            if ipv4 {
-                                [127, 0, 0, 1].to_vec()
-                            } else {
-                                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1].to_vec()
-                            }
-                        );
                         let Some((owner, waiting, in_flight)) = model_ports.get_mut(&port) else {
                             panic!()
                         };
@@ -734,9 +845,24 @@ mod tests {
                             (payload, ipv4, u16::try_from(remote_port).ok()),
                             (expected.0, expected.1, Some(expected.2))
                         );
+                        if expected.3 {
+                            // The source is the address of the machine on its network.
+                            assert_ne!(remote_address, [127, 0, 0, 1]);
+                        } else if ipv4 {
+                            assert_eq!(remote_address, [127, 0, 0, 1]);
+                        } else {
+                            assert_eq!(
+                                remote_address,
+                                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                            );
+                        }
                     }
                 }
             }
+        }
+
+        if multicast_available != Some(true) {
+            println!("Multicast isn't available on this machine and hasn't been tested");
         }
 
         // All the datagrams that a request is waiting for must have been delivered.

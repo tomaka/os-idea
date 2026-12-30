@@ -11,7 +11,8 @@ message =
     udp-ipv6-message /
     udp-ipv4-message /
     [ next-incoming-request, next-incoming-response ] /
-    [ next-incoming-on-port-request, next-incoming-on-port-response ]
+    [ next-incoming-on-port-request, next-incoming-on-port-response ] /
+    [ join-ipv4-multicast-request, join-ipv4-multicast-response ]
 
 ; Reserves the given local port for the sender, for both IPv4 and IPv6. Once bound, the port is
 ; owned by the sender until it is unbound or the sender terminates.
@@ -94,4 +95,24 @@ next-incoming-on-port-response = udp-ipv6-message / udp-ipv4-message / port-not-
 ; The port isn't bound by the sender, or has been unbound while the request was pending.
 port-not-bound = [
     tag: 10,
+]
+
+; Makes `local-port`, which must be bound by the sender, also receive the datagrams that the machines
+; of the local network, including this one, send to this port of the given multicast group. Lasts
+; until the port is unbound. Joining the same group multiple times has no effect.
+;
+; Joining a group isn't necessary in order to send datagrams to it, which is done with
+; `udp-ipv4-message`. A port that has joined a group receives the datagrams that it sends to it.
+join-ipv4-multicast-request = [
+    tag: 11,
+    local-port: 1..65535,
+    ; Between 224.0.0.0 and 239.255.255.255.
+    group-address: bytes .size 4,
+]
+
+join-ipv4-multicast-response = [
+    tag: 12,
+    ; `false` if the port isn't bound by the sender, if the address isn't the one of a multicast
+    ; group, or if the machine isn't connected to any IPv4 network.
+    success: bool,
 ]

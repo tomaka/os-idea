@@ -84,10 +84,14 @@ fn fuzz_network() {
     let nat_enabled = rng.next_u32() % 2 == 0;
     let malicious_enabled = rng.next_u32() % 2 == 0;
     let churn_enabled = rng.next_u32() % 3 != 0;
+    // If `true`, there are no bootstrap nodes. Instead, the nodes are told about each other when one
+    // of them starts.
+    let local_discovery = rng.next_u32() % 4 == 0;
     println!(
         "machines: {num_machines}, target: {target_connections}, limited incoming: \
          {limited_incoming}, loss: {loss_percent}%, latency: {latency_micros}µs, nat: \
-         {nat_enabled}, malicious: {malicious_enabled}, churn: {churn_enabled}"
+         {nat_enabled}, malicious: {malicious_enabled}, churn: {churn_enabled}, \
+         local discovery: {local_discovery}"
     );
 
     // The first blob is sometimes empty. All the blobs are different.
@@ -133,7 +137,7 @@ fn fuzz_network() {
             }
         })
         .collect::<Vec<_>>();
-    let bootstrap_nodes = machines[..2]
+    let node_addresses = machines
         .iter()
         .map(|machine| NodeAddress {
             id: NodeId(
@@ -262,6 +266,7 @@ fn fuzz_network() {
         }
 
         // Start the nodes that aren't running, either when it is time or for the second phase.
+        let mut started = Vec::new();
         for (index, machine) in machines.iter_mut().enumerate() {
             if machine.running.is_some() || (remaining_actions != 0 && machine.next_start > now) {
                 continue;
@@ -275,7 +280,11 @@ fn fuzz_network() {
                         private_key: machine.private_key,
                         randomness_seed,
                         network_id: [5; 32],
-                        bootstrap_nodes: bootstrap_nodes.clone(),
+                        bootstrap_nodes: if local_discovery {
+                            Vec::new()
+                        } else {
+                            node_addresses[..2].to_vec()
+                        },
                         target_outgoing_connections: target_connections,
                         max_incoming_connections: if limited_incoming { 4 } else { 1000 },
                         max_provider_records: 1000,
@@ -286,7 +295,22 @@ fn fuzz_network() {
                 provided: BTreeSet::new(),
                 downloads: BTreeMap::new(),
             });
+            started.push(index);
             dirty.insert(index);
+        }
+        if local_discovery {
+            for started in started {
+                for index in 0..machines.len() {
+                    for (local, remote) in [(index, started), (started, index)] {
+                        if machines[remote].running.is_some()
+                            && let Some(running) = &mut machines[local].running
+                        {
+                            running.node.node_discovered(now, node_addresses[remote]);
+                            dirty.insert(local);
+                        }
+                    }
+                }
+            }
         }
 
         for (index, machine) in machines.iter_mut().enumerate() {

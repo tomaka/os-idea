@@ -35,6 +35,12 @@ fn main() {
                 } else if udp::NextIncomingOnPortRequest::decode(&message.content).is_ok() {
                     udp::NextIncomingOnPortResponse::PortNotBound(udp::PortNotBound { tag: () })
                         .encode_into(|bytes| response.extend_from_slice(bytes));
+                } else if udp::JoinIpv4MulticastRequest::decode(&message.content).is_ok() {
+                    udp::JoinIpv4MulticastResponse {
+                        tag: (),
+                        success: false,
+                    }
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
                 } else {
                     // A `next-incoming-request` waits for a datagram, which never comes. Invalid
                     // messages are never answered, as the interface doesn't have any error.
