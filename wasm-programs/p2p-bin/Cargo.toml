@@ -9,3 +9,4 @@ blob-hash = { path = "../../blob-hash" }
 interface-bindings = { path = "../../interface-bindings" }
 kernel-bindings = { path = "../../kernel-bindings" }
 p2p-lib = { path = "../p2p-lib" }
+p2p-lib-mdns = { path = "../p2p-lib-mdns" }

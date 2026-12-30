@@ -20,6 +20,7 @@ fn main() {
         tag: (),
         local_port,
         remote_address: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        remote_network: 0,
         remote_port: local_port,
         payload: b"hello over IPv6",
     });
