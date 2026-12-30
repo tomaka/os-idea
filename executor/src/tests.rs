@@ -2054,3 +2054,278 @@ fn atomic_wait_timeouts_random() {
         "{num_results:?}"
     );
 }
+
+/// Runs a program that uses the `wasi-threads` proposal, rewritten by `wasi-to-redshirt`, on multiple
+/// CPU cores at the same time. The threads create other threads, use the clock and the random number
+/// generator, and report what they have received to the host. Checks that every thread is executed
+/// exactly once and with its own globals, that each response goes to the thread that has sent the
+/// request, and that the instance ends when the main thread does.
+#[test]
+fn wasi_threads_random() {
+    mod random_interface {
+        interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
+    }
+    mod realtime_clock_interface {
+        interface_bindings::interface_bindings_definitions_only!(
+            "../interfaces/realtime-clock.cddl"
+        );
+    }
+    mod timer_interface {
+        interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
+    }
+
+    // Memory layout: 0 is the number of threads that haven't ended, 4 is the number of times that a
+    // thread has tried to create another thread, and 16 is a buffer of the main thread. Each thread
+    // has a buffer of 512 bytes starting at 65536.
+    let wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "env" "memory" (memory 2 100 shared))
+          (import "wasi" "thread-spawn" (func $spawn (param i32) (result i32)))
+          (import "wasi_snapshot_preview1" "random_get"
+            (func $random_get (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "clock_time_get"
+            (func $clock_time_get (param i32 i64 i32) (result i32)))
+          (import "interface-0202020202020202020202020202020202020202020202020202020202020202"
+            "notification" (func $report (param i32 i32)))
+          (global $state (mut i32) (i32.const 1234))
+          (data $magic "\11\22\33\44")
+          (start $init)
+
+          ;; Must be called exactly once per thread, and before anything else.
+          (func $init
+            (if (i32.ne (global.get $state) (i32.const 1234)) (then unreachable))
+            (global.set $state (i32.const 1)))
+
+          (func $run (param $tid i32) (param $index i32) (local $buffer i32) (local $n i32)
+            (if (i32.ne (global.get $state) (i32.const 1)) (then unreachable))
+            (global.set $state (i32.const 2))
+            (local.set $buffer (i32.add
+              (i32.const 65536) (i32.mul (local.get $index) (i32.const 512))))
+            (memory.init $magic (local.get $buffer) (i32.const 0) (i32.const 4))
+            (i32.store offset=4 (local.get $buffer) (local.get $tid))
+            (if (call $random_get (i32.add (local.get $buffer) (i32.const 8)) (i32.const 300))
+              (then unreachable))
+            (if (call $clock_time_get (i32.const 1) (i64.const 0)
+              (i32.add (local.get $buffer) (i32.const 400))) (then unreachable))
+            (if (i64.ne (i64.load offset=400 (local.get $buffer)) (i64.const 123456789))
+              (then unreachable))
+
+            ;; Create between 0 and 3 threads, up to a total of 64.
+            (local.set $n (i32.and (i32.load8_u offset=8 (local.get $buffer)) (i32.const 3)))
+            (block $end
+              (loop $next
+                (br_if $end (i32.eqz (local.get $n)))
+                (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+                (local.set $index (i32.atomic.rmw.add (i32.const 4) (i32.const 1)))
+                (br_if $end (i32.ge_u (local.get $index) (i32.const 64)))
+                (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
+                (if (i32.le_s (call $spawn (local.get $index)) (i32.const 0))
+                  (then unreachable))
+                (br $next)))
+
+            (call $report (local.get $buffer) (i32.const 308))
+            (if (i32.ne (global.get $state) (i32.const 2)) (then unreachable))
+            (if (i32.eq (i32.atomic.rmw.sub (i32.const 0) (i32.const 1)) (i32.const 1))
+              (then (drop (memory.atomic.notify (i32.const 0) (i32.const 1))))))
+
+          (func (export "wasi_thread_start") (param i32 i32)
+            (call $run (local.get 0) (local.get 1)))
+
+          (func (export "_start") (local $n i32)
+            (if (call $random_get (i32.const 16) (i32.const 1)) (then unreachable))
+            (if (i32.load8_u (i32.const 16))
+              (then
+                (i32.atomic.store (i32.const 0) (i32.const 1))
+                (i32.atomic.store (i32.const 4) (i32.const 1))
+                (call $run (i32.const 0) (i32.const 0))
+                (loop $wait
+                  (if (local.tee $n (i32.atomic.load (i32.const 0)))
+                    (then
+                      (drop (memory.atomic.wait32
+                        (i32.const 0) (local.get $n) (i64.const -1)))
+                      (br $wait))))
+                (i32.store (i32.const 16) (i32.atomic.load (i32.const 4))))
+              (else
+                ;; Create as many threads as possible, and report how many.
+                (loop $next
+                  (if (i32.gt_s (call $spawn (i32.const 0)) (i32.const 0))
+                    (then
+                      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+                      (br $next))))
+                (i32.store (i32.const 16) (local.get $n))))
+            (call $report (i32.const 16) (i32.const 4))))
+        "#
+    );
+    let wasm = wasi_to_redshirt::rewrite(&wasm, &[], &[]).unwrap_or_else(|err| panic!("{err}"));
+
+    let Ok(module) = Mmap::read_write_exec()
+        .with_jit_write_access(|alloc| ModuleBuilder::new(&wasm, alloc).build())
+    else {
+        panic!()
+    };
+    assert!(module.is_multithreaded());
+
+    let mut rng_state = 0x6a09_e667_f3bc_c908u64;
+    let mut num_threads_executed = 0;
+    for _ in 0..300 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+
+        let interfaces = [
+            [2; 32],
+            random_interface::random::HASH,
+            realtime_clock_interface::realtime_clock::HASH,
+            timer_interface::timer::HASH,
+        ];
+        let mut builder = ExecutorBuilder::new();
+        for interface in interfaces {
+            assert_eq!(
+                builder.register_native_interface(interface, [0xaa; 32]),
+                Ok(())
+            );
+        }
+        let executor = builder.build();
+
+        // The threads that the program creates are never executed if there is a single core.
+        let num_cores = 1 + usize::try_from((rng_state >> 8) % 5).unwrap_or(0);
+        let mut instance = InstanceBuilder::new(
+            &module,
+            [0x22; 32],
+            Box::new_in([0u64; 1024], Mmap::read_write()),
+            Mmap::read_write(),
+        );
+        for _ in 1..num_cores {
+            instance.add_thread(Box::new_in([0u64; 1024], Mmap::read_write()));
+        }
+        let Ok(()) = instance.build(&executor) else {
+            panic!()
+        };
+
+        let must_stop = core::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..num_cores {
+                scope.spawn(|| {
+                    while !must_stop.load(core::sync::atomic::Ordering::Relaxed) {
+                        if !executor.run_thread() {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+
+            // Requests not answered yet, as interface, identifier, and response.
+            let mut unanswered = Vec::<([u8; 32], u32, Vec<u8>)>::new();
+            // Random bytes sent to the program and not reported by any thread yet.
+            let mut expected_reports =
+                hashbrown::HashSet::<Vec<u8>, fnv::FnvBuildHasher>::default();
+            let mut thread_ids = hashbrown::HashSet::<u32, fnv::FnvBuildHasher>::default();
+            let mut final_report = None;
+            let mut num_terminated = 0;
+            let started = std::time::Instant::now();
+            while num_terminated < interfaces.len() {
+                if started.elapsed().as_secs() >= 30 {
+                    // Otherwise, the scope would never end.
+                    must_stop.store(true, core::sync::atomic::Ordering::Relaxed);
+                    panic!("deadlock");
+                }
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+
+                match executor.next_event() {
+                    Some(RunOutcome::NativeUserConnected { .. }) => {}
+                    Some(RunOutcome::NativeUserTerminated { .. }) => num_terminated += 1,
+                    Some(RunOutcome::NativeRequest {
+                        interface,
+                        id,
+                        message,
+                        ..
+                    }) => {
+                        // Otherwise, a thread could receive the response of another one.
+                        assert!(unanswered.iter().all(|(_, other, _)| *other != id));
+                        let mut response = Vec::new();
+                        if interface == timer_interface::timer::HASH {
+                            timer_interface::timer::MonotonicNowResponse {
+                                tag: (),
+                                nanoseconds: 123_456_789,
+                            }
+                            .encode_into(|bytes| response.extend_from_slice(bytes));
+                        } else {
+                            assert_eq!(interface, random_interface::random::HASH);
+                            let Ok(random_interface::random::GenerateRequest { tag: (), length }) =
+                                random_interface::random::GenerateRequest::decode(&message)
+                            else {
+                                panic!()
+                            };
+                            let mut data = (0..length)
+                                .map(|_| {
+                                    rng_state ^= rng_state << 13;
+                                    rng_state ^= rng_state >> 7;
+                                    rng_state ^= rng_state << 17;
+                                    rng_state.to_le_bytes()[0]
+                                })
+                                .collect::<Vec<u8>>();
+                            if length == 300 {
+                                assert!(expected_reports.insert(data.clone()));
+                            } else {
+                                // First request of the main thread.
+                                data[0] = u8::from(num_cores != 1);
+                            }
+                            random_interface::random::GenerateResponse {
+                                tag: (),
+                                data: &data,
+                            }
+                            .encode_into(|bytes| response.extend_from_slice(bytes));
+                        }
+                        unanswered.push((interface, id, response));
+                    }
+                    Some(RunOutcome::NativeNotification { message, .. }) => {
+                        assert!(final_report.is_none());
+                        if let Ok(report) = <[u8; 4]>::try_from(&message[..]) {
+                            final_report = Some(u32::from_le_bytes(report));
+                            continue;
+                        }
+                        assert_eq!(message.len(), 308);
+                        assert_eq!(message[..4], [0x11, 0x22, 0x33, 0x44]);
+                        assert!(expected_reports.remove(&message[8..]));
+                        assert!(thread_ids.insert(u32::from_le_bytes(
+                            message[4..8].try_into().unwrap_or_else(|_| panic!())
+                        )));
+                    }
+                    Some(_) => panic!(),
+                    None => {
+                        let index = usize::try_from((rng_state >> 16) % 64).unwrap_or(0);
+                        if index < unanswered.len() * 8 {
+                            let (interface, id, response) =
+                                unanswered.swap_remove(index % unanswered.len());
+                            executor.respond_native(&interface, &[0x22; 32], id, response);
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            }
+            must_stop.store(true, core::sync::atomic::Ordering::Relaxed);
+
+            assert!(unanswered.is_empty());
+            assert!(expected_reports.is_empty());
+            if num_cores == 1 {
+                // Size of the queue of threads.
+                assert_eq!(final_report, Some(4096));
+                assert!(thread_ids.is_empty());
+            } else {
+                assert_eq!(
+                    final_report.map(|num_threads| num_threads.min(64)),
+                    u32::try_from(thread_ids.len()).ok()
+                );
+                assert!(thread_ids.iter().all(|id| *id < 0x2000_0000));
+                num_threads_executed += thread_ids.len();
+            }
+        });
+    }
+
+    // Make sure that the test is meaningful.
+    assert!(num_threads_executed >= 2000, "{num_threads_executed}");
+}

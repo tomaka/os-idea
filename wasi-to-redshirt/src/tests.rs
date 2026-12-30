@@ -28,16 +28,31 @@ fn rewrite_fuzz() {
         )"#
     );
 
+    // Same, but for modules whose memory is shared.
+    let available_imports_threads = wat_to_wasm::wat_to_wasm!(
+        r#"(module
+            (import "wasi" "thread-spawn" (func (param i32) (result i32)))
+            (import "wasi_snapshot_preview1" "clock_time_get" (func (param i32 i64 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "poll_oneoff" (func (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "random_get" (func (param i32 i32) (result i32)))
+            (import "env" "foo" (func (param i64) (result i64)))
+            (import "env" "shared_memory" (memory 1 5 shared))
+            (import "env" "global" (global i32))
+        )"#
+    );
+
     let is_wasi_module = |module: &str| {
-        module == "wasi_snapshot_preview1"
+        module == "wasi"
+            || module == "wasi_snapshot_preview1"
             || module == "wasi_unstable"
             || module.starts_with("wasi:")
     };
 
     let mut rng_state = 0x2545_f491_4f6c_dd1du64;
     let mut num_with_wasi_imports = 0;
+    let mut num_with_shared_memory = 0;
 
-    for _ in 0..1000 {
+    for iteration in 0..1000 {
         let random_bytes = (0..4096)
             .map(|_| {
                 rng_state ^= rng_state << 13;
@@ -48,8 +63,14 @@ fn rewrite_fuzz() {
             .collect::<Vec<u8>>();
 
         let config = wasm_smith::Config {
-            available_imports: Some(available_imports.to_vec()),
+            available_imports: Some(if iteration % 2 == 0 {
+                available_imports.to_vec()
+            } else {
+                available_imports_threads.to_vec()
+            }),
             max_imports: 20,
+            max_memories: 1,
+            threads_enabled: true,
             ..wasm_smith::Config::default()
         };
         let Ok(input_module) =
@@ -116,10 +137,18 @@ fn rewrite_fuzz() {
             num_with_wasi_imports += 1;
         }
 
-        // The non-WASI imports are kept in the same order, and the WASI ones are removed.
+        if input_imports
+            .iter()
+            .any(|(_, name, _)| name == "shared_memory")
+        {
+            num_with_shared_memory += 1;
+        }
+
+        // The non-WASI imports are kept in the same order, and the WASI ones are removed, as well
+        // as the shared memory, which the output defines instead.
         let kept_imports = input_imports
             .iter()
-            .filter(|(module, ..)| !is_wasi_module(module))
+            .filter(|(module, name, _)| !is_wasi_module(module) && name != "shared_memory")
             .collect::<Vec<_>>();
         assert_eq!(
             kept_imports,
@@ -171,6 +200,7 @@ fn rewrite_fuzz() {
 
     // Make sure that the test is meaningful.
     assert!(num_with_wasi_imports >= 100, "{num_with_wasi_imports}");
+    assert!(num_with_shared_memory >= 100, "{num_with_shared_memory}");
 }
 
 #[test]
