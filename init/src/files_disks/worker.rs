@@ -113,6 +113,9 @@ pub struct Worker {
     pub disk_id: u64,
     /// Name of the disk in `/sys/class/block`.
     pub disk_name: String,
+    /// Path to the block device of the partition that the system has started from, whose content must
+    /// not be accessible. It doesn't necessarily belong to this disk.
+    pub boot_device: Arc<str>,
     /// Where the commands come from. The thread stops when it is disconnected.
     pub commands: mpsc::Receiver<Command>,
     /// Where to send the answers.
@@ -131,6 +134,9 @@ struct KnownFilesystem {
     device: String,
     /// Offset and size of the block device within the disk, in bytes.
     location: (u64, u64),
+    /// `true` if this is the filesystem that the system has started from. It is never mounted by this
+    /// module, and all the requests that concern it are denied.
+    is_boot: bool,
     /// Value that is different for each medium that is inserted in the drive.
     medium_sequence: String,
     /// Root directory, if the filesystem is currently mounted. The filesystem is unmounted when it
@@ -338,6 +344,7 @@ impl Worker {
                         info,
                         is_supported,
                     },
+                    is_boot: *device == *self.boot_device,
                     device,
                     location,
                     medium_sequence: medium_sequence.clone(),
@@ -381,9 +388,8 @@ impl KnownFilesystem {
         }
         if self.root.is_none() {
             let root = match self.mount(false) {
-                // The first two errors mean that the disk is read-only. The last one means that the
-                // filesystem is already mounted as read-only, which is the case of the boot partition.
-                Err(Errno::ROFS | Errno::ACCESS | Errno::BUSY) => {
+                // The disk is read-only.
+                Err(Errno::ROFS | Errno::ACCESS) => {
                     self.is_read_only = true;
                     self.mount(true)
                 }
@@ -650,17 +656,24 @@ fn handle_request(filesystems: &mut [KnownFilesystem], id: u64, message: &[u8]) 
     }
 }
 
-/// Finds the filesystem with the given identifier.
+/// Finds the filesystem with the given identifier. Returns an error if its content must not be
+/// accessible.
 fn find(
     filesystems: &mut [KnownFilesystem],
     id: u64,
 ) -> Result<&mut KnownFilesystem, FailureReason> {
-    filesystems
+    let filesystem = filesystems
         .iter_mut()
         .find(|filesystem| filesystem.filesystem.id == id)
         .ok_or(FailureReason::FilesystemNotFound(
             files_disks::FilesystemNotFound { tag: () },
-        ))
+        ))?;
+    if filesystem.is_boot {
+        return Err(FailureReason::AccessDenied(files_disks::AccessDenied {
+            tag: (),
+        }));
+    }
+    Ok(filesystem)
 }
 
 /// Performs an operation that modifies the filesystem with the given identifier. `operation` is

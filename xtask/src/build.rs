@@ -51,15 +51,13 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/vulkan.c
 /// `p2p_private_key` is the Ed25519 private key of the peer-to-peer server, and `p2p_udp_port` the
 /// UDP port that it listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
 /// contacts, and can contain the server itself. `include_graphical` indicates whether to include and
-/// start the `compositor` and `doom` programs, which are useless on a server.
-/// `filesystem_coordinator` is the configuration of the `filesystem-coordinator` program, or `None` to
-/// not include it. Building the same code twice with the same parameters gives the same outputs.
+/// start the `compositor` and `doom` programs, which are useless on a server. Building the same code
+/// twice with the same parameters gives the same outputs.
 ///
 /// # Panic
 ///
 /// Panics if building the kernel, `init-gpu-helper`, or the Wasm programs fails, or if the list of
 /// programs to start is invalid.
-#[expect(clippy::too_many_arguments)]
 pub fn build(
     multi: &indicatif::MultiProgress,
     project_root: &Path,
@@ -68,7 +66,6 @@ pub fn build(
     p2p_udp_port: NonZero<u16>,
     bootstrap_nodes: &[bootstrap_nodes::BootstrapNode],
     include_graphical: bool,
-    filesystem_coordinator: Option<&build_wasm_programs::FilesystemCoordinatorConfig>,
 ) -> BuildOutput {
     let overall = multi.add(indicatif::ProgressBar::new(4));
     overall.set_style(
@@ -90,11 +87,7 @@ pub fn build(
         firmware,
     } = build_init_gpu_helper::build_init_gpu_helper(multi, project_root, target).unwrap();
     overall.inc(1);
-    let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(
-        multi,
-        project_root,
-        filesystem_coordinator,
-    );
+    let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
     if !include_graphical {
         wasm_programs.retain(|(_, path)| {
             path.file_stem() != Some(OsStr::new("compositor"))
@@ -180,9 +173,6 @@ pub fn build(
         ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
     ] {
         if matches!(name, "compositor" | "doom") && !include_graphical {
-            continue;
-        }
-        if name == "filesystem-coordinator" && filesystem_coordinator.is_none() {
             continue;
         }
         let Some((hash, _)) = wasm_programs
