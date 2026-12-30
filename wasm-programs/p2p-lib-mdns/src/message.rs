@@ -1,14 +1,14 @@
 //! Encoding and decoding of the messages of multicast DNS. See RFC 1035 and RFC 6762.
 
 use alloc::vec::Vec;
-use core::net::Ipv4Addr;
+use core::net::Ipv6Addr;
 
-/// Type of the `A` records.
-const TYPE_A: u16 = 1;
 /// Type of the `PTR` records.
 pub const TYPE_PTR: u16 = 12;
 /// Type of the `TXT` records.
 const TYPE_TXT: u16 = 16;
+/// Type of the `AAAA` records.
+const TYPE_AAAA: u16 = 28;
 /// Type of the `SRV` records.
 const TYPE_SRV: u16 = 33;
 
@@ -46,7 +46,7 @@ pub struct Record {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordData {
     /// Address of a machine.
-    A(Ipv4Addr),
+    Aaaa(Ipv6Addr),
     /// Other name. When the name of the record is the one of a service, this is an instance of this
     /// service. See [`Record::name`].
     Ptr(Vec<u8>),
@@ -91,9 +91,9 @@ pub fn encode(message: &Message) -> Vec<u8> {
     for record in &message.records {
         let mut data = Vec::new();
         let record_type = match &record.data {
-            RecordData::A(address) => {
+            RecordData::Aaaa(address) => {
                 data.extend_from_slice(&address.octets());
-                TYPE_A
+                TYPE_AAAA
             }
             RecordData::Ptr(name) => {
                 data.extend_from_slice(name);
@@ -178,7 +178,7 @@ pub fn decode(bytes: &[u8]) -> Option<Message> {
             continue;
         }
         let data = match u16::from_be_bytes([fields[0], fields[1]]) {
-            TYPE_A => RecordData::A(Ipv4Addr::from(<[u8; 4]>::try_from(data).ok()?)),
+            TYPE_AAAA => RecordData::Aaaa(Ipv6Addr::from(<[u8; 16]>::try_from(data).ok()?)),
             TYPE_PTR => RecordData::Ptr(decode_name(bytes, data_start)?.0),
             TYPE_SRV => RecordData::Srv {
                 port: u16::from_be_bytes([*data.get(4)?, *data.get(5)?]),

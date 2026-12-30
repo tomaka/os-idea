@@ -27,7 +27,7 @@
 //! hexadecimal digits.
 //!
 //! The address of a node is the one that its announcements are sent from. The nodes also announce
-//! an `A` record, that only exists for the benefit of the other implementations of multicast DNS. As
+//! an `AAAA` record, that only exists for the benefit of the other implementations of multicast DNS. As
 //! the local machine doesn't know its own address, this record is missing until the machine has
 //! received one of its own announcements.
 //!
@@ -38,9 +38,13 @@
 //!
 //! # Limitations
 //!
-//! Only IPv4 is supported. The datagrams that don't come from a private or link-local address are
-//! ignored, as they might come from the Internet. For the same reason, the answers are always sent to
-//! the multicast group, and queries that must be answered directly to their sender are ignored.
+//! Only IPv6 is supported. All the machines that support IPv6 have a link-local address, even if there
+//! is no router. The datagrams that don't come from such an address are ignored, as they might come
+//! from the Internet. The answers are always sent to the multicast group, and queries that must be
+//! answered directly to their sender are ignored.
+//!
+//! If the local machine is connected to multiple networks, the `AAAA` record contains its address on
+//! only one of them. The nodes are still discovered properly on all the networks.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -52,7 +56,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv6Addr, SocketAddrV6},
     num::NonZero,
     time::Duration,
 };
@@ -61,8 +65,9 @@ mod message;
 mod tests;
 
 /// Address that all the datagrams must be sent to, whose port must be bound, and whose multicast
-/// group must be joined.
-pub const MULTICAST_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353);
+/// group must be joined. The datagrams must be sent to all the networks of the machine.
+pub const MULTICAST_ADDRESS: SocketAddrV6 =
+    SocketAddrV6::new(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb), 5353, 0, 0);
 
 /// `_redshirt._udp.local`, encoded in the same way as [`message::Record::name`].
 const SERVICE_NAME: &[u8] = b"\x09_redshirt\x04_udp\x05local\x00";
@@ -82,7 +87,7 @@ pub struct Mdns {
     /// Nodes that run on the local machine. The keys are their public keys.
     nodes: BTreeMap<[u8; 32], LocalNode>,
     /// Address of the local machine, if it is known.
-    local_address: Option<Ipv4Addr>,
+    local_address: Option<Ipv6Addr>,
     /// When to look for the nodes of the other machines. Irrelevant if there is no local node.
     next_query: Duration,
     /// Time to wait after the next query.
@@ -110,8 +115,9 @@ struct LocalNode {
 pub struct DiscoveredNode {
     /// Public key of the node, according to the machine at this address.
     pub public_key: [u8; 32],
-    /// UDP address of the node.
-    pub address: SocketAddrV4,
+    /// UDP address of the node. This is a link-local address, whose scope is the one of the source
+    /// that was passed to [`Mdns::inject_datagram`].
+    pub address: SocketAddrV6,
 }
 
 /// Outcome of [`Mdns::poll`].
@@ -183,14 +189,13 @@ impl Mdns {
 
     /// Processes a UDP datagram that has been received on the port of [`MULTICAST_ADDRESS`].
     ///
-    /// `source` is the source address of the datagram.
-    pub fn inject_datagram(&mut self, now: Duration, source: SocketAddrV4, payload: &[u8]) {
+    /// `source` is the source address of the datagram. Its scope must identify the network that the
+    /// datagram comes from.
+    pub fn inject_datagram(&mut self, now: Duration, source: SocketAddrV6, payload: &[u8]) {
         self.now = self.now.max(now);
 
         // The port is different if the sender of a query expects the answer to be sent directly to it.
-        if source.port() != MULTICAST_ADDRESS.port()
-            || !(source.ip().is_private() || source.ip().is_link_local())
-        {
+        if source.port() != MULTICAST_ADDRESS.port() || !source.ip().is_unicast_link_local() {
             return;
         }
         let Some(message) = message::decode(payload) else {
@@ -249,7 +254,7 @@ impl Mdns {
                 }
                 self.outputs.push_back(Output::Discovered(DiscoveredNode {
                     public_key,
-                    address: SocketAddrV4::new(*source.ip(), port.get()),
+                    address: SocketAddrV6::new(*source.ip(), port.get(), 0, source.scope_id()),
                 }));
             }
         } else if self.local_address != Some(*source.ip()) {
@@ -362,7 +367,7 @@ fn names(public_key: &[u8; 32]) -> [Vec<u8>; 2] {
 fn announcement(
     public_key: &[u8; 32],
     port: NonZero<u16>,
-    local_address: Option<Ipv4Addr>,
+    local_address: Option<Ipv6Addr>,
     removed: bool,
 ) -> Vec<u8> {
     let [instance, host] = names(public_key);
@@ -398,7 +403,7 @@ fn announcement(
         records.push(message::Record {
             name: host,
             ttl: short_ttl,
-            data: message::RecordData::A(local_address),
+            data: message::RecordData::Aaaa(local_address),
         });
     }
     message::encode(&message::Message {

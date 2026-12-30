@@ -2509,7 +2509,15 @@ fn is_provider_signature_valid(
 /// Addresses that only exist within a local network must not be shared outside of it. This also
 /// prevents nodes on the Internet from making the local node connect to machines of its local
 /// network.
+///
+/// Link-local IPv6 addresses are never shared, as they are only meaningful together with a scope that
+/// is specific to each machine.
 fn is_address_shareable(address: SocketAddr, other: SocketAddr) -> bool {
+    if let IpAddr::V6(ip) = address.ip()
+        && ip.is_unicast_link_local()
+    {
+        return false;
+    }
     // 0 is an address on the Internet, 1 an address on a local network, and 2 an address on the
     // same machine. `None` is an address that isn't the one of a machine.
     let [address_scope, other_scope] =

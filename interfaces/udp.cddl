@@ -12,7 +12,7 @@ message =
     udp-ipv4-message /
     [ next-incoming-request, next-incoming-response ] /
     [ next-incoming-on-port-request, next-incoming-on-port-response ] /
-    [ join-ipv4-multicast-request, join-ipv4-multicast-response ]
+    [ join-ipv6-multicast-request, join-ipv6-multicast-response ]
 
 ; Reserves the given local port for the sender, for both IPv4 and IPv6. Once bound, the port is
 ; owned by the sender until it is unbound or the sender terminates.
@@ -63,6 +63,15 @@ udp-ipv6-message = [
     tag: 6,
     local-port: 1..65535,
     remote-address: bytes .size 16,
+    ; Network that the remote is connected to. Only relevant for the addresses that are specific to a
+    ; network, in other words `fe80::/10` and `ff02::/16`, and otherwise ignored when sending and 0
+    ; when receiving.
+    ;
+    ; The identifiers of the networks are arbitrary, and are obtained from the datagrams that are
+    ; received. When sending to an address of `ff02::/16`, 0 designates all the networks that the
+    ; machine is connected to. When sending to an address of `fe80::/10`, 0 is invalid, and the
+    ; datagram is dropped.
+    remote-network: 0..4294967295,
     remote-port: 0..65535,
     payload: bytes,
 ]
@@ -98,21 +107,24 @@ port-not-bound = [
 ]
 
 ; Makes `local-port`, which must be bound by the sender, also receive the datagrams that the machines
-; of the local network, including this one, send to this port of the given multicast group. Lasts
+; of the local networks, including this one, send to this port of the given multicast group. Lasts
 ; until the port is unbound. Joining the same group multiple times has no effect.
 ;
+; The group is joined on all the networks that the machine is connected to at the time of the
+; request.
+;
 ; Joining a group isn't necessary in order to send datagrams to it, which is done with
-; `udp-ipv4-message`. A port that has joined a group receives the datagrams that it sends to it.
-join-ipv4-multicast-request = [
+; `udp-ipv6-message`. A port that has joined a group receives the datagrams that it sends to it.
+join-ipv6-multicast-request = [
     tag: 11,
     local-port: 1..65535,
-    ; Between 224.0.0.0 and 239.255.255.255.
-    group-address: bytes .size 4,
+    ; Must be in `ff02::/16`.
+    group-address: bytes .size 16,
 ]
 
-join-ipv4-multicast-response = [
+join-ipv6-multicast-response = [
     tag: 12,
-    ; `false` if the port isn't bound by the sender, if the address isn't the one of a multicast
-    ; group, or if the machine isn't connected to any IPv4 network.
+    ; `false` if the port isn't bound by the sender, if the address isn't in `ff02::/16`, or if the
+    ; machine isn't connected to any network.
     success: bool,
 ]

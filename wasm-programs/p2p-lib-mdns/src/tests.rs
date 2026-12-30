@@ -6,7 +6,7 @@ use super::{
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::{
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv6Addr, SocketAddrV6},
     num::NonZero,
     time::Duration,
 };
@@ -27,12 +27,12 @@ fn fuzz_network() {
     }
 
     struct Machine {
-        address: Ipv4Addr,
+        address: Ipv6Addr,
         mdns: Mdns,
         nodes: BTreeMap<[u8; 32], NonZero<u16>>,
         wake_up: Option<Duration>,
         /// Nodes discovered since the second phase has started.
-        discovered: BTreeMap<[u8; 32], SocketAddrV4>,
+        discovered: BTreeMap<[u8; 32], SocketAddrV6>,
     }
 
     for _ in 0..200 {
@@ -46,7 +46,7 @@ fn fuzz_network() {
         let num_machines = 1 + random(&mut rng, 6);
         let mut machines = (0..num_machines)
             .map(|index| Machine {
-                address: Ipv4Addr::new(192, 168, 0, 1 + u8::try_from(index).unwrap()),
+                address: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1 + u16::try_from(index).unwrap()),
                 mdns: Mdns::new(),
                 nodes: BTreeMap::new(),
                 wake_up: None,
@@ -57,7 +57,7 @@ fn fuzz_network() {
         let mut now = Duration::from_millis(random(&mut rng, 1_000_000_000));
         // The keys are the time of arrival and a unique number. The values are the source, the index
         // of the destination, and the payload.
-        let mut network = BTreeMap::<(Duration, u64), (SocketAddrV4, usize, Vec<u8>)>::new();
+        let mut network = BTreeMap::<(Duration, u64), (SocketAddrV6, usize, Vec<u8>)>::new();
         let mut num_datagrams = 0u64;
         let mut remaining_actions = random(&mut rng, 60);
         let mut next_action = now;
@@ -105,7 +105,7 @@ fn fuzz_network() {
             }
 
             for index in 0..machines.len() {
-                let source = SocketAddrV4::new(machines[index].address, 5353);
+                let source = SocketAddrV6::new(machines[index].address, 5353, 0, 3);
                 loop {
                     let machine = &mut machines[index];
                     match machine.mdns.poll(now) {
@@ -180,7 +180,10 @@ fn fuzz_network() {
             .iter()
             .flat_map(|machine| {
                 machine.nodes.iter().map(|(public_key, port)| {
-                    (*public_key, SocketAddrV4::new(machine.address, port.get()))
+                    (
+                        *public_key,
+                        SocketAddrV6::new(machine.address, port.get(), 0, 3),
+                    )
                 })
             })
             .collect::<BTreeMap<_, _>>();
@@ -244,7 +247,12 @@ fn fuzz_messages() {
                     if message::decode(&datagram).unwrap().is_response {
                         num_announcements += 1;
                         // Receiving its own announcement is how the machine learns its address.
-                        let source = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 5353);
+                        let source = SocketAddrV6::new(
+                            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                            5353,
+                            0,
+                            3,
+                        );
                         mdns.inject_datagram(now, source, &datagram);
                     }
                 }
@@ -252,7 +260,12 @@ fn fuzz_messages() {
                     node,
                     DiscoveredNode {
                         public_key: [0xab; 32],
-                        address: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 7467),
+                        address: SocketAddrV6::new(
+                            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                            7467,
+                            0,
+                            3
+                        ),
                     }
                 ),
                 Output::Idle { wake_up } => {
@@ -267,7 +280,7 @@ fn fuzz_messages() {
         now += Duration::from_secs(2);
 
         // Each element is a source, a datagram, and whether the node must be announced in response.
-        let other = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 5353);
+        let other = SocketAddrV6::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2), 5353, 0, 3);
         // Upper case, and compressed: the second question is a label followed with a pointer to the
         // first one.
         let mut compressed = query(b"\x04_UDP\x05LOCAL\x00", &[]);
@@ -299,19 +312,19 @@ fn fuzz_messages() {
             7 => (other, wrong_class, false),
             // Must be answered directly to its sender.
             8 => (
-                SocketAddrV4::new(*other.ip(), 40000),
+                SocketAddrV6::new(*other.ip(), 40000, 0, 3),
                 query(super::SERVICE_NAME, &[]),
                 false,
             ),
             // Comes from the Internet.
             9 => (
-                SocketAddrV4::new(Ipv4Addr::new(80, 0, 0, 1), 5353),
+                SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2), 5353, 0, 3),
                 query(super::SERVICE_NAME, &[]),
                 false,
             ),
             // Comes from the machine itself.
             10 => (
-                SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 5353),
+                SocketAddrV6::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 5353, 0, 3),
                 query(super::SERVICE_NAME, &[]),
                 false,
             ),
@@ -345,7 +358,12 @@ fn fuzz_messages() {
             };
             assert_eq!(
                 datagram,
-                super::announcement(&[0xab; 32], port, Some(Ipv4Addr::new(10, 0, 0, 1)), false)
+                super::announcement(
+                    &[0xab; 32],
+                    port,
+                    Some(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+                    false
+                )
             );
             // The same query sent again right after is only answered one second later.
             mdns.inject_datagram(wake_up, source, &query(super::SERVICE_NAME, &[]));
@@ -367,5 +385,5 @@ fn fuzz_messages() {
     }
 
     // The multicast address is well-known.
-    assert_eq!(MULTICAST_ADDRESS.to_string(), "224.0.0.251:5353");
+    assert_eq!(MULTICAST_ADDRESS.to_string(), "[ff02::fb]:5353");
 }

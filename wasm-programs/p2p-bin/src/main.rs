@@ -19,7 +19,7 @@
 //!
 //! The nodes are announced on the local network with multicast DNS, and are told about the nodes of
 //! the other machines of the local network, as explained in `p2p-lib-mdns`. The nodes work without
-//! it if the UDP port of multicast DNS is already in use or if there is no IPv4 network.
+//! it if the UDP port of multicast DNS is already in use or if the machine isn't connected to any network.
 //!
 //! The program waits for requests, for UDP datagrams, and for timers at the same time. It thus
 //! sends its own requests with the `emit_*_with_id` functions and receives their responses with
@@ -33,7 +33,7 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     num::NonZero,
     ops::Range,
     time::Duration,
@@ -66,7 +66,7 @@ enum PendingRequest {
     WakeUp { local_port: u64 },
     /// `bind` request, for the port of multicast DNS.
     MdnsBind,
-    /// `join-ipv4-multicast` request, for the port of multicast DNS.
+    /// `join-ipv6-multicast` request, for the port of multicast DNS.
     MdnsJoin,
     /// `next-incoming-on-port` request, for the port of multicast DNS.
     MdnsNextIncoming,
@@ -184,10 +184,12 @@ fn main() {
                 let now = start.elapsed();
                 match mdns.poll(now) {
                     p2p_lib_mdns::Output::SendDatagram(payload) => {
-                        udp::emit_udp_ipv4_message(&udp::UdpIpv4Message {
+                        udp::emit_udp_ipv6_message(&udp::UdpIpv6Message {
                             tag: (),
                             local_port: mdns_port,
                             remote_address: p2p_lib_mdns::MULTICAST_ADDRESS.ip().octets(),
+                            // All the networks.
+                            remote_network: 0,
                             remote_port: mdns_port,
                             payload: &payload,
                         });
@@ -198,7 +200,7 @@ fn main() {
                                 now,
                                 p2p_lib::NodeAddress {
                                     id: p2p_lib::NodeId(discovered.public_key),
-                                    address: SocketAddr::V4(discovered.address),
+                                    address: SocketAddr::V6(discovered.address),
                                 },
                             );
                             nodes_to_poll.insert(*local_port);
@@ -252,6 +254,7 @@ fn main() {
                                 tag: (),
                                 local_port,
                                 remote_address: destination.ip().octets(),
+                                remote_network: u64::from(destination.scope_id()),
                                 remote_port: u64::from(destination.port()),
                                 payload: &datagram.payload,
                             });
@@ -795,11 +798,15 @@ fn main() {
                             datagram.payload,
                         ),
                         Ok(udp::NextIncomingOnPortResponse::UdpIpv6Message(datagram)) => (
-                            SocketAddr::new(
-                                IpAddr::V6(Ipv6Addr::from(datagram.remote_address)),
+                            SocketAddr::V6(SocketAddrV6::new(
+                                Ipv6Addr::from(datagram.remote_address),
                                 u16::try_from(datagram.remote_port)
                                     .unwrap_or_else(|_| unreachable!()),
-                            ),
+                                0,
+                                // At most `u32::MAX`, as otherwise the decoding fails.
+                                u32::try_from(datagram.remote_network)
+                                    .unwrap_or_else(|_| unreachable!()),
+                            )),
                             datagram.payload,
                         ),
                         // The port is only unbound when the node is shut down.
@@ -840,9 +847,9 @@ fn main() {
                     unreachable!()
                 };
                 if success {
-                    udp::emit_join_ipv4_multicast_request_with_id(
+                    udp::emit_join_ipv6_multicast_request_with_id(
                         insert_request(&mut pending_requests, PendingRequest::MdnsJoin),
-                        &udp::JoinIpv4MulticastRequest {
+                        &udp::JoinIpv6MulticastRequest {
                             tag: (),
                             local_port: mdns_port,
                             group_address: p2p_lib_mdns::MULTICAST_ADDRESS.ip().octets(),
@@ -851,8 +858,8 @@ fn main() {
                 }
             }
             PendingRequest::MdnsJoin => {
-                let Ok(udp::JoinIpv4MulticastResponse { tag: (), success }) =
-                    udp::JoinIpv4MulticastResponse::decode(&message.content)
+                let Ok(udp::JoinIpv6MulticastResponse { tag: (), success }) =
+                    udp::JoinIpv6MulticastResponse::decode(&message.content)
                 else {
                     unreachable!()
                 };
@@ -875,19 +882,22 @@ fn main() {
             }
             PendingRequest::MdnsNextIncoming => {
                 match udp::NextIncomingOnPortResponse::decode(&message.content) {
-                    Ok(udp::NextIncomingOnPortResponse::UdpIpv4Message(datagram)) => {
+                    Ok(udp::NextIncomingOnPortResponse::UdpIpv6Message(datagram)) => {
                         mdns.inject_datagram(
                             start.elapsed(),
-                            SocketAddrV4::new(
-                                Ipv4Addr::from(datagram.remote_address),
+                            SocketAddrV6::new(
+                                Ipv6Addr::from(datagram.remote_address),
                                 u16::try_from(datagram.remote_port)
+                                    .unwrap_or_else(|_| unreachable!()),
+                                0,
+                                u32::try_from(datagram.remote_network)
                                     .unwrap_or_else(|_| unreachable!()),
                             ),
                             datagram.payload,
                         );
                     }
-                    // Only IPv4 is supported.
-                    Ok(udp::NextIncomingOnPortResponse::UdpIpv6Message(_)) => {}
+                    // Only IPv6 is supported.
+                    Ok(udp::NextIncomingOnPortResponse::UdpIpv4Message(_)) => {}
                     // The port is never unbound once it has joined the multicast group.
                     _ => unreachable!(),
                 }

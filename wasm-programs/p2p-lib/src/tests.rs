@@ -1157,13 +1157,7 @@ fn address_sharing() {
     // Addresses from the most widely reachable to the least.
     let scopes = [
         &["80.0.0.1:1", "[2a00::1]:1", "[::ffff:80.0.0.1]:1"][..],
-        &[
-            "10.0.0.1:1",
-            "192.168.0.1:1",
-            "100.64.0.1:1",
-            "[fd00::1]:1",
-            "[fe80::1]:1",
-        ][..],
+        &["10.0.0.1:1", "192.168.0.1:1", "100.64.0.1:1", "[fd00::1]:1"][..],
         &["127.0.0.1:1", "[::1]:1", "[::ffff:127.0.0.1]:1"][..],
     ];
     let invalid = [
@@ -1172,9 +1166,14 @@ fn address_sharing() {
         "224.0.0.1:1",
         "255.255.255.255:1",
         "80.0.0.1:0",
+        // Never shareable, even between nodes that are on the same network.
+        "[fe80::1]:1",
+        "[fe80::1%3]:1",
     ];
     for (other_scope, others) in scopes.iter().enumerate() {
-        for other in *others {
+        // A link-local address can however be the one of the node that shares the addresses.
+        let link_local = (other_scope == 1).then_some("[fe80::2%3]:1");
+        for other in others.iter().copied().chain(link_local) {
             for (scope, addresses) in scopes.iter().enumerate() {
                 for address in *addresses {
                     assert_eq!(

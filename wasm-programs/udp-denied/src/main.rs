@@ -35,8 +35,8 @@ fn main() {
                 } else if udp::NextIncomingOnPortRequest::decode(&message.content).is_ok() {
                     udp::NextIncomingOnPortResponse::PortNotBound(udp::PortNotBound { tag: () })
                         .encode_into(|bytes| response.extend_from_slice(bytes));
-                } else if udp::JoinIpv4MulticastRequest::decode(&message.content).is_ok() {
-                    udp::JoinIpv4MulticastResponse {
+                } else if udp::JoinIpv6MulticastRequest::decode(&message.content).is_ok() {
+                    udp::JoinIpv6MulticastResponse {
                         tag: (),
                         success: false,
                     }

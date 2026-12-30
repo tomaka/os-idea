@@ -699,6 +699,7 @@ fn send_datagram(local_port: u64, destination: SocketAddr, payload: &[u8]) {
             tag: (),
             local_port,
             remote_address: destination.ip().octets(),
+            remote_network: u64::from(destination.scope_id()),
             remote_port: u64::from(destination.port()),
             payload,
         }),
