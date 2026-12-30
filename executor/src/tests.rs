@@ -1547,3 +1547,273 @@ fn filtered_wait_random() {
     assert!(num_reordered >= 100, "{num_reordered}");
     assert!(num_ignored >= 100, "{num_ignored}");
 }
+
+/// Instances with multiple threads run on multiple CPU cores at the same time. The threads of a
+/// client send requests to the host and receive the responses of each other, use a mutex and a
+/// barrier, then send requests to a handler that has multiple threads as well. The client and the
+/// handler are sometimes killed at a random moment. Checks that every message is received exactly
+/// once, that the mutex and the barrier work, and that the end of the client is always reported
+/// after everything else.
+#[test]
+fn threads_random() {
+    // Memory layout: 0 is the mutex, 4 is a counter protected by the mutex, 8 is the number of
+    // threads that have reached the barrier, and 12 is the number of threads, which is found in the
+    // last 4 bytes of the responses of the host. Each thread
+    // allocates a page for its messages.
+    let client_wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "interface-0101010101010101010101010101010101010101010101010101010101010101"
+            "request" (func $request (param i32 i32 i32)))
+          (import "interface-0202020202020202020202020202020202020202020202020202020202020202"
+            "notification" (func $report (param i32 i32)))
+          (import "interface-0505050505050505050505050505050505050505050505050505050505050505"
+            "request" (func $handler_request (param i32 i32 i32)))
+          (import "interface" "wait_for_message" (func $wait (param i32 i32) (result i32)))
+          (import "interface" "wait_for_response"
+            (func $wait_response (param i32 i32 i32) (result i32)))
+          (memory 1 100 shared)
+          (func (export "main") (param $thread i32)
+            (local $buffer i32) (local $n i32) (local $state i32)
+            (local.set $buffer (i32.shl (memory.grow (i32.const 1)) (i32.const 16)))
+
+            ;; Send 10 requests.
+            (loop $next
+              (i32.store (local.get $buffer) (local.get $thread))
+              (call $request
+                (i32.add (i32.mul (local.get $thread) (i32.const 10)) (local.get $n))
+                (local.get $buffer) (i32.const 4))
+              (local.set $n (i32.add (local.get $n) (i32.const 1)))
+              (br_if $next (i32.lt_u (local.get $n) (i32.const 10))))
+
+            ;; Receive 10 responses, to the requests of any thread.
+            (local.set $n (i32.const 0))
+            (loop $next
+              (local.set $state (call $wait (local.get $buffer) (i32.const 1024)))
+              (if (i32.gt_u (local.get $state) (i32.const 1024)) (then unreachable))
+              (i32.atomic.store (i32.const 12)
+                (i32.load (i32.sub
+                  (i32.add (local.get $buffer) (local.get $state)) (i32.const 4))))
+              ;; Lock the mutex. The states are unlocked, locked, and locked with waiters.
+              (local.set $state
+                (i32.atomic.rmw.cmpxchg (i32.const 0) (i32.const 0) (i32.const 1)))
+              (block $locked
+                (br_if $locked (i32.eqz (local.get $state)))
+                (loop $retry
+                  (br_if $locked
+                    (i32.eqz (i32.atomic.rmw.xchg (i32.const 0) (i32.const 2))))
+                  (drop (memory.atomic.wait32 (i32.const 0) (i32.const 2) (i64.const -1)))
+                  (br $retry)))
+              (i32.store (i32.const 4) (i32.add (i32.load (i32.const 4)) (i32.const 1)))
+              ;; Unlock the mutex.
+              (if (i32.eq (i32.atomic.rmw.xchg (i32.const 0) (i32.const 0)) (i32.const 2))
+                (then (drop (memory.atomic.notify (i32.const 0) (i32.const 1)))))
+              (local.set $n (i32.add (local.get $n) (i32.const 1)))
+              (br_if $next (i32.lt_u (local.get $n) (i32.const 10))))
+
+            ;; Barrier. The last thread to arrive wakes up all the other ones.
+            (local.set $n (i32.add
+              (i32.atomic.rmw.add (i32.const 8) (i32.const 1)) (i32.const 1)))
+            (if (i32.eq (local.get $n) (i32.atomic.load (i32.const 12)))
+              (then (drop (memory.atomic.notify (i32.const 8) (i32.const -1))))
+              (else
+                (loop $retry
+                  (local.set $n (i32.atomic.load (i32.const 8)))
+                  (if (i32.lt_u (local.get $n) (i32.atomic.load (i32.const 12)))
+                    (then
+                      (drop (memory.atomic.wait32
+                        (i32.const 8) (local.get $n) (i64.const -1)))
+                      (br $retry))))))
+
+            ;; Each thread sends a request to the handler and waits for its own response.
+            (i32.store (local.get $buffer) (local.get $thread))
+            (call $handler_request (i32.add (i32.const 65536) (local.get $thread))
+              (local.get $buffer) (i32.const 4))
+            (i32.store (local.get $buffer) (i32.const -1))
+            (drop (call $wait_response (i32.add (i32.const 65536) (local.get $thread))
+              (local.get $buffer) (i32.const 1024)))
+            ;; Either a response, whose content must be the one of the request, or a failure.
+            (if (i32.eq (i32.load8_u offset=34 (local.get $buffer)) (i32.const 2))
+              (then (if (i32.ne (i32.load offset=41 (local.get $buffer)) (local.get $thread))
+                (then unreachable)))
+              (else (if (i32.ne (i32.load8_u offset=34 (local.get $buffer)) (i32.const 5))
+                (then unreachable))))
+
+            (call $report (i32.const 4) (i32.const 4))))
+        "#
+    );
+    // Every thread answers requests with their own content.
+    let handler_wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (import "interface" "wait_for_interface_message"
+            (func $wait (param i32 i32 i32) (result i32)))
+          (import "interface" "respond" (func $respond (param i32 i32 i32 i32)))
+          (memory 1 100 shared)
+          (data (i32.const 0)
+            "\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05"
+            "\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05\05")
+          (func (export "main") (param $thread i32) (local $buffer i32)
+            (local.set $buffer (i32.shl (memory.grow (i32.const 1)) (i32.const 16)))
+            (loop $next
+              (drop (call $wait (i32.const 0) (local.get $buffer) (i32.const 1024)))
+              (br_if $next
+                (i32.ne (i32.load8_u offset=34 (local.get $buffer)) (i32.const 1)))
+              ;; The identifiers are always between 65536 and 65791, encoded in big endian.
+              (call $respond
+                (i32.add (local.get $buffer) (i32.const 2))
+                (i32.add (i32.const 65536) (i32.load8_u offset=39 (local.get $buffer)))
+                (i32.add (local.get $buffer) (i32.const 75))
+                (i32.const 4))
+              (br $next))))
+        "#
+    );
+
+    let [client_module, handler_module] = [&client_wasm[..], &handler_wasm[..]].map(|wasm| {
+        let Ok(module) = Mmap::read_write_exec()
+            .with_jit_write_access(|alloc| ModuleBuilder::new(wasm, alloc).build())
+        else {
+            panic!()
+        };
+        assert!(module.is_multithreaded());
+        module
+    });
+
+    let mut rng_state = 0x9e37_79b9_7f4a_7c15u64;
+    for iteration in 0..300 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+
+        let mut builder = ExecutorBuilder::new();
+        for interface in [[1; 32], [2; 32]] {
+            assert_eq!(
+                builder.register_native_interface(interface, [0xaa; 32]),
+                Ok(())
+            );
+        }
+        let executor = builder.build();
+
+        let num_threads = 1 + usize::try_from((rng_state >> 8) % 6).unwrap_or(0);
+        for (module, public_key, num_threads) in [
+            (&handler_module, [0x11; 32], 1 + iteration % 3),
+            (&client_module, [0x22; 32], num_threads),
+        ] {
+            let mut instance = InstanceBuilder::new(
+                module,
+                public_key,
+                Box::new_in([0u64; 1024], Mmap::read_write()),
+                Mmap::read_write(),
+            );
+            for _ in 1..num_threads {
+                instance.add_thread(Box::new_in([0u64; 1024], Mmap::read_write()));
+            }
+            if public_key == [0x22; 32] {
+                instance.register_interface_handler([5; 32], [0x11; 32]);
+            }
+            let Ok(()) = instance.build(&executor) else {
+                panic!()
+            };
+        }
+
+        // Number of iterations of the loop below after which the client and the handler are killed.
+        let kill_client = (rng_state % 4 == 0).then_some((rng_state >> 16) % 300);
+        let kill_handler = ((rng_state >> 2) % 4 == 0).then_some((rng_state >> 24) % 300);
+
+        let num_cores = 1 + usize::try_from((rng_state >> 32) % 4).unwrap_or(0);
+        let must_stop = core::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..num_cores {
+                scope.spawn(|| {
+                    while !must_stop.load(core::sync::atomic::Ordering::Relaxed) {
+                        if !executor.run_thread() {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+
+            let mut unanswered = Vec::new();
+            let mut requests_seen = hashbrown::HashSet::<u32, fnv::FnvBuildHasher>::default();
+            let mut num_reports = 0usize;
+            let mut num_connected = 0usize;
+            let mut num_terminated = 0usize;
+            let mut num_iterations = 0u64;
+            let started = std::time::Instant::now();
+            while num_terminated < 2 {
+                if started.elapsed().as_secs() >= 30 {
+                    // Otherwise, the scope would never end.
+                    must_stop.store(true, core::sync::atomic::Ordering::Relaxed);
+                    panic!("deadlock");
+                }
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                if kill_client == Some(num_iterations) {
+                    executor.terminate_instance(&[0x22; 32]);
+                }
+                if kill_handler == Some(num_iterations) {
+                    executor.terminate_instance(&[0x11; 32]);
+                }
+                num_iterations += 1;
+
+                match executor.next_event() {
+                    Some(RunOutcome::NativeUserConnected { user, .. }) => {
+                        assert_eq!(user, [0x22; 32]);
+                        num_connected += 1;
+                    }
+                    Some(RunOutcome::NativeUserTerminated { user, .. }) => {
+                        assert_eq!(user, [0x22; 32]);
+                        num_terminated += 1;
+                    }
+                    Some(RunOutcome::NativeRequest {
+                        interface,
+                        sender,
+                        id,
+                        message,
+                    }) => {
+                        assert_eq!((interface, sender), ([1; 32], [0x22; 32]));
+                        assert_eq!((num_connected, num_terminated), (2, 0));
+                        assert_eq!(message, (id / 10).to_le_bytes());
+                        assert!(requests_seen.insert(id));
+                        unanswered.push(id);
+                    }
+                    Some(RunOutcome::NativeNotification {
+                        interface,
+                        sender,
+                        message,
+                    }) => {
+                        assert_eq!((interface, sender), ([2; 32], [0x22; 32]));
+                        assert_eq!((num_connected, num_terminated), (2, 0));
+                        let count = u32::try_from(num_threads * 10).unwrap_or(0);
+                        assert_eq!(message, count.to_le_bytes());
+                        num_reports += 1;
+                    }
+                    Some(_) => panic!(),
+                    None => {
+                        let index = usize::try_from((rng_state >> 16) % 1024).unwrap_or(0);
+                        if index < unanswered.len() * 4 {
+                            let id = unanswered.swap_remove(index % unanswered.len());
+                            let mut response = vec![0; 100];
+                            response.extend_from_slice(
+                                &u32::try_from(num_threads).unwrap_or(0).to_le_bytes(),
+                            );
+                            executor.respond_native(&[1; 32], &[0x22; 32], id, response);
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            }
+            must_stop.store(true, core::sync::atomic::Ordering::Relaxed);
+
+            // Nothing happens after the end of the client.
+            assert!(executor.next_event().is_none());
+            if kill_client.is_none() {
+                assert_eq!(num_reports, num_threads);
+                assert_eq!(requests_seen.len(), num_threads * 10);
+                assert!(unanswered.is_empty());
+            }
+        });
+    }
+}

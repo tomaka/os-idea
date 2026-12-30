@@ -17,6 +17,7 @@
 //!   instruction depend on the architecture.
 //! - At most one linear memory, with explicit bounds checks, including `memory.copy` and
 //!   `memory.fill` but not the other bulk memory instructions.
+//! - Shared memories and all the atomic instructions. See below.
 //! - Any number of non-imported `funcref` tables, initialized by active element segments and
 //!   only accessible through `call_indirect`. As no instruction can modify them, their content
 //!   is shared between all the instances of a module.
@@ -62,12 +63,29 @@
 //! In each case, the code to call in order to continue the execution and its resume index are
 //! written to the `resume_fn` and `resume_idx` fields of the [`VmCtx`].
 //!
+//! # Threads
+//!
+//! If the memory of the module is shared, [`Instance::new_thread`] creates additional instances
+//! that access the same memory, and that can be executed in parallel by different CPU cores. Each
+//! of these instances has its own globals and its own Wasm stack.
+//!
+//! As the other threads might be executing, a shared memory can't be moved. For this reason, its
+//! maximum size, which Wasm requires modules to specify, is allocated immediately, and growing
+//! the memory only modifies the size that the bounds checks use.
+//!
+//! The `memory.atomic.wait32`, `memory.atomic.wait64`, and `memory.atomic.notify` instructions are
+//! implemented by the host. See [`RunOutcome::AtomicWait`] and [`RunOutcome::AtomicNotify`].
+//!
+//! # Allocations
+//!
 //! The memory of the compiled code, of the Wasm stacks, and of the linear memories is
 //! obtained from implementations of [`Allocator`] passed by the user. The Wasm stack is
 //! passed as an already-allocated `Box<[u64], TStackAlloc>`. [`Instance::grow_memory`]
 //! calls [`Allocator::grow_zeroed`] on the allocator of the linear memory of the instance.
 
-use alloc::{boxed::Box, collections::BTreeMap, string::String, vec, vec::Vec};
+use alloc::{
+    borrow::Cow, boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec, vec::Vec,
+};
 use core::{
     alloc::{Allocator, Layout},
     fmt,
@@ -75,6 +93,7 @@ use core::{
     mem::{self, offset_of},
     ptr::{self, NonNull},
     slice,
+    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
 use arrayvec::ArrayVec;
@@ -83,8 +102,8 @@ use cranelift_codegen::{
     binemit::Reloc,
     control::ControlPlane,
     ir::{
-        self, AbiParam, BlockArg, BlockCall, ExtFuncData, ExternalName, InstBuilder, JumpTableData,
-        LibCall, MemFlagsData, Signature, UserExternalName, UserFuncName,
+        self, AbiParam, AtomicRmwOp, BlockArg, BlockCall, ExtFuncData, ExternalName, InstBuilder,
+        JumpTableData, LibCall, MemFlagsData, Signature, UserExternalName, UserFuncName,
         condcodes::{FloatCC, IntCC},
         immediates::{Ieee32, Ieee64, Imm64},
         types,
@@ -120,12 +139,19 @@ const FRAME_HEADER_SLOTS: u64 = 3;
 /// yielding, in order to indicate that it executes `memory.grow` rather than calling an import.
 /// Can never be a valid function index, as the validator limits the number of functions.
 const IMPORT_IDX_MEMORY_GROW: u32 = u32::MAX;
+/// Same as [`IMPORT_IDX_MEMORY_GROW`], for `memory.atomic.wait32`.
+const IMPORT_IDX_ATOMIC_WAIT32: u32 = u32::MAX - 1;
+/// Same as [`IMPORT_IDX_MEMORY_GROW`], for `memory.atomic.wait64`.
+const IMPORT_IDX_ATOMIC_WAIT64: u32 = u32::MAX - 2;
+/// Same as [`IMPORT_IDX_MEMORY_GROW`], for `memory.atomic.notify`.
+const IMPORT_IDX_ATOMIC_NOTIFY: u32 = u32::MAX - 3;
 
 // Values written by the compiled code to the `status` field of the [`VmCtx`] before returning
 // to the host.
 /// The function called by the host has returned. Its results are in the values buffer.
 const STATUS_FINISHED: u32 = 0;
-/// The Wasm code calls an import or executes `memory.grow`, depending on `import_idx`.
+/// The Wasm code calls an import or executes one of the instructions implemented by the host,
+/// depending on `import_idx`.
 const STATUS_YIELDED: u32 = 1;
 /// The frame of a Wasm function doesn't fit in the Wasm stack.
 const STATUS_TRAP_STACK_OVERFLOW: u32 = 2;
@@ -137,6 +163,8 @@ const STATUS_TRAP_TABLE_OUT_OF_BOUNDS: u32 = 7;
 const STATUS_TRAP_INDIRECT_CALL_TO_NULL: u32 = 8;
 const STATUS_TRAP_BAD_SIGNATURE: u32 = 9;
 const STATUS_TRAP_INVALID_CONVERSION: u32 = 10;
+const STATUS_TRAP_UNALIGNED_ATOMIC: u32 = 11;
+const STATUS_TRAP_WAIT_ON_UNSHARED_MEMORY: u32 = 12;
 
 /// A Wasm value.
 ///
@@ -173,6 +201,8 @@ pub enum Error {
     Compile,
     /// Failed to allocate memory.
     Allocation,
+    /// [`Instance::new_thread`] was called while the memory of the module isn't shared.
+    MemoryNotShared,
     /// The requested export doesn't exist or isn't a function.
     NoSuchExport,
     /// The parameters passed to [`Instance::call`] or [`Instance::resume`] don't match the
@@ -206,6 +236,10 @@ pub enum Trap {
     /// A NaN was converted to an integer by a trapping conversion instruction. Out of range
     /// conversions are reported as [`Trap::IntegerOverflow`].
     InvalidConversionToInteger,
+    /// The address accessed by an atomic instruction isn't a multiple of the size of the access.
+    UnalignedAtomic,
+    /// `memory.atomic.wait32` or `memory.atomic.wait64` was executed on a memory that isn't shared.
+    WaitOnUnsharedMemory,
 }
 
 /// What happened to the execution of Wasm code after [`Instance::call`] or
@@ -227,6 +261,29 @@ pub enum RunOutcome {
     /// result of `memory.grow`, which is the previous number of pages as an `i32`, or `-1` if
     /// the memory hasn't been grown.
     MemoryGrow { delta: u32 },
+    /// The Wasm code has executed `memory.atomic.wait32` or `memory.atomic.wait64`, in which case
+    /// `expected` is respectively a [`Value::I32`] or a [`Value::I64`]. The memory is always
+    /// shared, and the address is always valid.
+    ///
+    /// The value found at `address` (see [`Instance::atomic_load`]) must be compared with
+    /// `expected`. If they are different, call [`Instance::resume`] with an `i32` equal to 1.
+    /// If they are equal, call [`Instance::resume`] either with 0 after another thread has generated
+    /// a [`RunOutcome::AtomicNotify`] with the same address, or with 2 after `timeout`
+    /// nanoseconds. There is no timeout if `timeout` is negative.
+    ///
+    /// In order to not miss any notification, no [`RunOutcome::AtomicNotify`] with the same address
+    /// must be processed between the comparison and the moment when the thread is considered as
+    /// waiting.
+    AtomicWait {
+        address: u32,
+        expected: Value,
+        timeout: i64,
+    },
+    /// The Wasm code has executed `memory.atomic.notify`. Up to `count` threads that wait on
+    /// `address` must be woken up. Call [`Instance::resume`] with the number of threads that have
+    /// been woken up, as an `i32`. The address is always valid. If the memory isn't shared, no
+    /// thread can be waiting.
+    AtomicNotify { address: u32, count: u32 },
 }
 
 impl From<wasmparser::BinaryReaderError> for Error {
@@ -242,6 +299,7 @@ impl fmt::Display for Error {
             Error::Unsupported(what) => write!(f, "unsupported Wasm feature: {what}"),
             Error::Compile => write!(f, "compilation failed"),
             Error::Allocation => write!(f, "failed to allocate memory"),
+            Error::MemoryNotShared => write!(f, "the memory of the module isn't shared"),
             Error::NoSuchExport => write!(f, "no such exported function"),
             Error::BadArgs => write!(f, "arguments don't match the function signature"),
             Error::NotSuspended => write!(f, "no execution is suspended"),
@@ -253,11 +311,16 @@ impl fmt::Display for Error {
 /// Context passed as first parameter to every compiled function.
 #[repr(C)]
 struct VmCtx {
-    /// Linear memory, allocated with the `memory_allocator` of the [`Instance`],
-    /// [`MEMORY_ALIGN`] and a size of `mem_len`.
+    /// Linear memory. If it isn't shared, allocated with the allocator of the
+    /// [`InstanceMemory::Unshared`], [`MEMORY_ALIGN`] and a size of `mem_len`. If it is shared, equal
+    /// to the `base` field of the [`SharedMemory`].
     mem_base: NonNull<u8>,
-    /// Size in bytes of the linear memory. Always a multiple of [`WASM_PAGE_SIZE`].
+    /// Size in bytes of the linear memory. Always a multiple of [`WASM_PAGE_SIZE`]. Always 0 if
+    /// the memory is shared, in which case `shared_mem_len` must be used.
     mem_len: u64,
+    /// If the memory is shared, points to the `len` field of the [`SharedMemory`]. Dangling
+    /// otherwise.
+    shared_mem_len: NonNull<AtomicU64>,
     /// Maximum number of pages of the linear memory. At most 65536.
     mem_max_pages: u64,
     globals: *mut u64,
@@ -390,6 +453,8 @@ pub struct Module<TCodeAlloc: Allocator> {
     memory_pages: Option<u64>,
     /// Maximum number of pages of the memory. 0 if there is no memory.
     memory_max_pages: u64,
+    /// `true` if the memory is shared.
+    memory_shared: bool,
     globals: Vec<Value>,
     /// Content of each table, after initialization by the element segments. Accessed through
     /// raw pointers in `table_infos`.
@@ -448,6 +513,7 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
         let mut func_types = Vec::new();
         let mut memory_pages = None;
         let mut memory_max_pages = 0;
+        let mut memory_shared = false;
         let mut globals = Vec::new();
         let mut exports = Vec::new();
         let mut data = Vec::new();
@@ -471,7 +537,7 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                 Payload::MemorySection(reader) => {
                     for mem in reader {
                         let mem = mem?;
-                        if mem.memory64 || mem.shared || mem.page_size_log2.is_some() {
+                        if mem.memory64 || mem.page_size_log2.is_some() {
                             return Err(Error::Unsupported("non-standard memory"));
                         }
                         if memory_pages.is_some() {
@@ -480,6 +546,7 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                         memory_pages = Some(mem.initial);
                         // The validator checks that the limits are at most 65536 pages.
                         memory_max_pages = mem.maximum.unwrap_or(65536);
+                        memory_shared = mem.shared;
                     }
                 }
                 Payload::GlobalSection(reader) => {
@@ -641,7 +708,8 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             .map(|sig| sig.params.len().max(sig.results.len()))
             .max()
             .unwrap_or(0)
-            .max(1);
+            // `memory.atomic.wait32` and `memory.atomic.wait64` have three parameters.
+            .max(3);
 
         // Identifier of the signature of each type, used to check the signature of the
         // functions called with `call_indirect`. Wasm requires types to be compared
@@ -702,6 +770,7 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                     &funcs,
                     imports.len(),
                     &globals,
+                    memory_shared,
                     func_idx,
                 );
                 let mut local_types = Vec::new();
@@ -733,6 +802,7 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                     &funcs,
                     imports.len(),
                     &globals,
+                    memory_shared,
                     func_idx,
                 );
                 translator.translate_start(&[]);
@@ -1016,6 +1086,7 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             exit_offset: offsets[&(NAMESPACE_HOST, 1)],
             memory_pages,
             memory_max_pages,
+            memory_shared,
             globals,
             _tables: tables,
             table_infos,
@@ -1026,7 +1097,20 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
     }
 }
 
+// SAFETY: the compiled code and the tables, which the raw pointers point to, are owned by the
+// `Module` and are never modified after its creation.
+unsafe impl<TCodeAlloc: Allocator + Send> Send for Module<TCodeAlloc> {}
+// SAFETY: see above.
+unsafe impl<TCodeAlloc: Allocator + Sync> Sync for Module<TCodeAlloc> {}
+
 impl<TCodeAlloc: Allocator> Module<TCodeAlloc> {
+    /// Returns `true` if the module has a shared memory, in which case [`Instance::new_thread`]
+    /// can be used.
+    #[inline]
+    pub fn has_shared_memory(&self) -> bool {
+        self.memory_shared
+    }
+
     /// Returns the list of imported functions, as `(module name, field name, signature)`,
     /// ordered by import index.
     pub fn imports_by_index(
@@ -1186,7 +1270,42 @@ fn import_wasm_func(builder: &mut FunctionBuilder, func_idx: u32) -> ir::FuncRef
     })
 }
 
-/// An instantiated module, with its own memory, globals, and Wasm stack.
+/// Memory accessed by multiple [`Instance`]s, which might be executing in parallel.
+struct SharedMemory<TMemAlloc: Allocator> {
+    /// Allocated with `allocator` and `layout`.
+    base: NonNull<u8>,
+    /// Layout of the maximum size of the memory.
+    layout: Layout,
+    /// Current size in bytes of the memory. Always a multiple of [`WASM_PAGE_SIZE`], and never
+    /// superior to the size of `layout`. Never decreases.
+    len: AtomicU64,
+    allocator: TMemAlloc,
+}
+
+// SAFETY: the content of the memory is only accessed through atomic operations or by the compiled
+// code.
+unsafe impl<TMemAlloc: Allocator + Send> Send for SharedMemory<TMemAlloc> {}
+// SAFETY: see above.
+unsafe impl<TMemAlloc: Allocator + Sync> Sync for SharedMemory<TMemAlloc> {}
+
+impl<TMemAlloc: Allocator> Drop for SharedMemory<TMemAlloc> {
+    fn drop(&mut self) {
+        // SAFETY: `base` was allocated with `allocator` and `layout`.
+        unsafe { self.allocator.deallocate(self.base, self.layout) };
+    }
+}
+
+/// See [`Instance::memory`].
+enum InstanceMemory<TMemAlloc: Allocator> {
+    /// The memory is described by the `mem_base` and `mem_len` fields of the [`VmCtx`], and has been
+    /// allocated with this allocator.
+    Unshared(TMemAlloc),
+    /// The memory might also be used by other instances.
+    Shared(Arc<SharedMemory<TMemAlloc>>),
+}
+
+/// An instantiated module, with its own globals and Wasm stack, and with a memory that is only
+/// shared with the instances created with [`Instance::new_thread`].
 ///
 /// The Wasm stack has been allocated with `TStackAlloc`, and the linear memory is allocated with
 /// `TMemAlloc`.
@@ -1203,8 +1322,8 @@ pub struct Instance<
     state: InstanceState,
     /// Wasm stack, pointed to by the `stack_base` field of `vmctx`. Its size never changes.
     stack: Box<[u64], TStackAlloc>,
-    /// Allocator of the linear memory.
-    memory_allocator: TMemAlloc,
+    /// Linear memory.
+    memory: InstanceMemory<TMemAlloc>,
     // These fields are accessed through raw pointers in `vmctx`.
     _globals: Vec<u64>,
     _values: Vec<u64>,
@@ -1216,8 +1335,21 @@ enum InstanceState {
     Idle,
     /// The execution of `export_func` is suspended while the host executes `import`.
     Suspended { export_func: u32, import: u32 },
-    /// The execution of `export_func` is suspended while the host executes `memory.grow`.
-    SuspendedMemoryGrow { export_func: u32 },
+    /// The execution of `export_func` is suspended while the host executes `memory.grow`,
+    /// `memory.atomic.wait32`, `memory.atomic.wait64`, or `memory.atomic.notify`, whose result is
+    /// always an `i32`.
+    SuspendedInstruction { export_func: u32 },
+}
+
+// SAFETY: the raw pointers point to data that is owned by the `Instance`, or to its module, which
+// must be `Send`, or to the `SharedMemory`, whose allocator must be `Send` and `Sync`.
+unsafe impl<
+    TModule: AsRef<Module<TCodeAlloc>> + Send,
+    TCodeAlloc: Allocator,
+    TStackAlloc: Allocator + Send,
+    TMemAlloc: Allocator + Send + Sync,
+> Send for Instance<TModule, TCodeAlloc, TStackAlloc, TMemAlloc>
+{
 }
 
 impl<
@@ -1235,25 +1367,35 @@ impl<
     /// content of `stack` is irrelevant.
     ///
     /// The linear memory is allocated with [`Allocator::allocate_zeroed`], and
-    /// [`Instance::grow_memory`] calls [`Allocator::grow_zeroed`].
+    /// [`Instance::grow_memory`] calls [`Allocator::grow_zeroed`]. If the memory of the module is
+    /// shared, its maximum size is allocated immediately, and never grows.
     pub fn new(
         module: TModule,
-        mut stack: Box<[u64], TStackAlloc>,
+        stack: Box<[u64], TStackAlloc>,
         memory_allocator: TMemAlloc,
     ) -> Result<Self, Error> {
         let module_ref = module.as_ref();
         let mem_len = module_ref.memory_pages.unwrap_or(0) * WASM_PAGE_SIZE;
-        let mem_layout = usize::try_from(mem_len)
-            .ok()
-            .and_then(|size| Layout::from_size_align(size, MEMORY_ALIGN).ok())
-            .ok_or(Error::Allocation)?;
+        let mem_layout = usize::try_from(if module_ref.memory_shared {
+            module_ref.memory_max_pages * WASM_PAGE_SIZE
+        } else {
+            mem_len
+        })
+        .ok()
+        .and_then(|size| Layout::from_size_align(size, MEMORY_ALIGN).ok())
+        .ok_or(Error::Allocation)?;
         let memory = memory_allocator
             .allocate_zeroed(mem_layout)
             .map_err(|_| Error::Allocation)?
             .cast::<u8>();
-        // SAFETY: `memory` was just allocated with `mem_layout`, and is only accessed through
-        // this slice until the end of the loop below.
-        let memory_slice = unsafe { slice::from_raw_parts_mut(memory.as_ptr(), mem_layout.size()) };
+        // SAFETY: `memory` was just allocated with `mem_layout`, whose size is at least `mem_len`,
+        // and is only accessed through this slice until the end of the loop below.
+        let memory_slice = unsafe {
+            slice::from_raw_parts_mut(
+                memory.as_ptr(),
+                usize::try_from(mem_len).unwrap_or_else(|_| unreachable!()),
+            )
+        };
         for (offset, bytes) in &module_ref.data {
             // The validator doesn't check that data segments fit in the memory.
             let Some(dest) = usize::try_from(*offset)
@@ -1267,6 +1409,59 @@ impl<
             dest.copy_from_slice(bytes);
         }
 
+        if module_ref.memory_shared {
+            return Ok(Self::with_memory(
+                module,
+                stack,
+                memory,
+                0,
+                InstanceMemory::Shared(Arc::new(SharedMemory {
+                    base: memory,
+                    layout: mem_layout,
+                    len: AtomicU64::new(mem_len),
+                    allocator: memory_allocator,
+                })),
+            ));
+        }
+        Ok(Self::with_memory(
+            module,
+            stack,
+            memory,
+            mem_len,
+            InstanceMemory::Unshared(memory_allocator),
+        ))
+    }
+
+    /// Creates an instance of the same module that shares its memory with this instance. `stack` is
+    /// used as its Wasm stack. The globals are set to their initial value, and aren't shared.
+    ///
+    /// Returns an error if the memory of the module isn't shared.
+    pub fn new_thread(&self, stack: Box<[u64], TStackAlloc>) -> Result<Self, Error>
+    where
+        TModule: Clone,
+    {
+        let InstanceMemory::Shared(memory) = &self.memory else {
+            return Err(Error::MemoryNotShared);
+        };
+        Ok(Self::with_memory(
+            self.module.clone(),
+            stack,
+            memory.base,
+            0,
+            InstanceMemory::Shared(Arc::clone(memory)),
+        ))
+    }
+
+    /// Common implementation of [`Instance::new`] and [`Instance::new_thread`]. `mem_base` and
+    /// `mem_len` are the values of the fields of the [`VmCtx`], and must match `memory`.
+    fn with_memory(
+        module: TModule,
+        mut stack: Box<[u64], TStackAlloc>,
+        mem_base: NonNull<u8>,
+        mem_len: u64,
+        memory: InstanceMemory<TMemAlloc>,
+    ) -> Self {
+        let module_ref = module.as_ref();
         let mut globals = module_ref
             .globals
             .iter()
@@ -1281,8 +1476,13 @@ impl<
         let mut values = vec![0u64; module_ref.values_len];
 
         let vmctx = Box::into_raw(Box::new(VmCtx {
-            mem_base: memory,
+            mem_base,
             mem_len,
+            // Moving `memory` doesn't move the content of the `Arc`.
+            shared_mem_len: match &memory {
+                InstanceMemory::Shared(memory) => NonNull::from(&memory.len),
+                InstanceMemory::Unshared(_) => NonNull::dangling(),
+            },
             mem_max_pages: module_ref.memory_max_pages,
             globals: globals.as_mut_ptr(),
             values: values.as_mut_ptr(),
@@ -1298,16 +1498,16 @@ impl<
             import_idx: 0,
         }));
 
-        Ok(Instance {
+        Instance {
             module,
             vmctx,
             state: InstanceState::Idle,
             stack,
-            memory_allocator,
+            memory,
             _globals: globals,
             _values: values,
             _code_alloc: PhantomData,
-        })
+        }
     }
 
     /// Returns the module passed to [`Instance::new`].
@@ -1316,30 +1516,111 @@ impl<
         &self.module
     }
 
-    /// Returns the content of the linear memory. Its size is always a multiple of 65536.
-    pub fn memory(&self) -> &[u8] {
-        // SAFETY: the Wasm code isn't running and the memory can't be grown or freed while the
-        // returned slice is alive, as `self` is borrowed. `mem_base` points to `mem_len`
-        // initialized bytes.
-        unsafe {
-            let vmctx = &*self.vmctx;
-            // The memory has been successfully allocated with this size.
-            let len = usize::try_from(vmctx.mem_len).unwrap_or_else(|_| unreachable!());
-            slice::from_raw_parts(vmctx.mem_base.as_ptr(), len)
+    /// Reads `len` bytes of the linear memory starting at `address`. Returns `None` if the range
+    /// is out of bounds.
+    ///
+    /// The bytes are copied only if the memory is shared. If other threads are writing to this
+    /// range at the same time, each byte is either the old or the new one.
+    ///
+    /// As the memory can only grow, a range that is within bounds always stays within bounds.
+    pub fn read_memory(&self, address: u32, len: u32) -> Option<Cow<'_, [u8]>> {
+        let range = self.memory_range(address, len)?;
+        if let InstanceMemory::Unshared(_) = self.memory {
+            // SAFETY: the range is within the bounds of the memory, which is initialized. The Wasm
+            // code isn't running and the memory can't be modified, grown or freed while the
+            // returned slice is alive, as `self` is borrowed.
+            return Some(Cow::Borrowed(unsafe { range.as_ref() }));
+        }
+        // TODO: copying one byte at a time is slow
+        Some(Cow::Owned(
+            // SAFETY: the range is within the bounds of the memory, and a shared memory is only
+            // accessed through atomic operations or by the compiled code.
+            unsafe { &*(range.as_ptr() as *const [AtomicU8]) }
+                .iter()
+                .map(|byte| byte.load(Ordering::Relaxed))
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    /// Returns `true` if the `len` bytes of the linear memory starting at `address` are within
+    /// bounds.
+    #[inline]
+    pub fn is_in_bounds(&self, address: u32, len: u32) -> bool {
+        self.memory_range(address, len).is_some()
+    }
+
+    /// Writes `data` to the linear memory starting at `address`. Returns `None` and doesn't write
+    /// anything if the range is out of bounds.
+    pub fn write_memory(&mut self, address: u32, data: &[u8]) -> Option<()> {
+        let mut range = self.memory_range(address, u32::try_from(data.len()).ok()?)?;
+        if let InstanceMemory::Unshared(_) = self.memory {
+            // SAFETY: the range is within the bounds of the memory, which is initialized. The Wasm
+            // code isn't running and the memory can't be accessed by anything else, as `self` is
+            // borrowed mutably.
+            unsafe { range.as_mut() }.copy_from_slice(data);
+            return Some(());
+        }
+        // SAFETY: the range is within the bounds of the memory, and a shared memory is only
+        // accessed through atomic operations or by the compiled code.
+        let range = unsafe { &*(range.as_ptr() as *const [AtomicU8]) };
+        for (destination, byte) in range.iter().zip(data) {
+            destination.store(*byte, Ordering::Relaxed);
+        }
+        Some(())
+    }
+
+    /// Atomically reads the value at the given address of the linear memory. The value has the same
+    /// type as `like`, which must be a [`Value::I32`] or [`Value::I64`]. Returns `None` if the
+    /// address is out of bounds or isn't a multiple of the size of the value, or if `like` has
+    /// another type.
+    ///
+    /// See [`RunOutcome::AtomicWait`].
+    pub fn atomic_load(&self, address: u32, like: Value) -> Option<Value> {
+        // The start of the memory is aligned on `MEMORY_ALIGN`, thus it is enough to check the
+        // alignment of the native address.
+        match like {
+            Value::I32(_) => {
+                let ptr = self.memory_range(address, 4)?.cast::<AtomicU32>();
+                if !ptr.is_aligned() {
+                    return None;
+                }
+                // SAFETY: the pointer is aligned and within the bounds of the memory.
+                let value = unsafe { ptr.as_ref() }.load(Ordering::SeqCst);
+                Some(Value::I32(value.cast_signed()))
+            }
+            Value::I64(_) => {
+                let ptr = self.memory_range(address, 8)?.cast::<AtomicU64>();
+                if !ptr.is_aligned() {
+                    return None;
+                }
+                // SAFETY: the pointer is aligned and within the bounds of the memory.
+                let value = unsafe { ptr.as_ref() }.load(Ordering::SeqCst);
+                Some(Value::I64(value.cast_signed()))
+            }
+            Value::F32(_) | Value::F64(_) => None,
         }
     }
 
-    /// Returns the content of the linear memory. Its size is always a multiple of 65536.
-    pub fn memory_mut(&mut self) -> &mut [u8] {
-        // SAFETY: the Wasm code isn't running and the memory can't be grown, freed, or
-        // accessed through another reference while the returned slice is alive, as `self` is
-        // borrowed mutably. `mem_base` points to `mem_len` initialized bytes.
-        unsafe {
-            let vmctx = &*self.vmctx;
-            // The memory has been successfully allocated with this size.
-            let len = usize::try_from(vmctx.mem_len).unwrap_or_else(|_| unreachable!());
-            slice::from_raw_parts_mut(vmctx.mem_base.as_ptr(), len)
+    /// Returns the native location of the given range of the linear memory, or `None` if it is out
+    /// of bounds.
+    fn memory_range(&self, address: u32, len: u32) -> Option<NonNull<[u8]>> {
+        // SAFETY: `vmctx` is valid for as long as `self` is alive, and the Wasm code that accesses
+        // it isn't running, as `self` is borrowed.
+        let vmctx = unsafe { &*self.vmctx };
+        let mem_len = match &self.memory {
+            InstanceMemory::Unshared(_) => vmctx.mem_len,
+            InstanceMemory::Shared(memory) => memory.len.load(Ordering::SeqCst),
+        };
+        // Can't overflow, as both numbers fit in 32 bits.
+        if u64::from(address) + u64::from(len) > mem_len {
+            return None;
         }
+        // The VM only supports 64-bit architectures.
+        let address = usize::try_from(address).unwrap_or_else(|_| unreachable!());
+        let len = usize::try_from(len).unwrap_or_else(|_| unreachable!());
+        // SAFETY: `mem_base` points to an allocation of at least `mem_len` bytes.
+        let start = unsafe { vmctx.mem_base.add(address) };
+        Some(NonNull::slice_from_raw_parts(start, len))
     }
 
     /// Starts executing the exported function with the given name.
@@ -1374,9 +1655,10 @@ impl<
         self.run(func_idx)
     }
 
-    /// Resumes the execution suspended in a call to an import or in `memory.grow`, passing the
-    /// given return value of that import or of `memory.grow`. `result` must be `None` if the
-    /// import has no result, and must be a [`Value::I32`] in the case of `memory.grow`.
+    /// Resumes the execution suspended in a call to an import or in an instruction implemented by
+    /// the host, such as `memory.grow`, passing the given return value of that import or
+    /// instruction. `result` must be `None` if the import has no result, and must be a
+    /// [`Value::I32`] in the case of an instruction.
     pub fn resume(&mut self, result: Option<Value>) -> Result<RunOutcome, Error> {
         match self.state {
             InstanceState::Idle => Err(Error::NotSuspended),
@@ -1388,7 +1670,7 @@ impl<
                 self.write_values(&module.funcs[import as usize].results, result.as_slice())?;
                 self.run(export_func)
             }
-            InstanceState::SuspendedMemoryGrow { export_func } => {
+            InstanceState::SuspendedInstruction { export_func } => {
                 self.write_values(&[types::I32], result.as_slice())?;
                 self.run(export_func)
             }
@@ -1399,12 +1681,34 @@ impl<
     /// growth.
     ///
     /// The memory is grown with [`Allocator::grow_zeroed`], meaning that its content might be
-    /// moved. Returns `None` and leaves the memory untouched if the new number of pages would
+    /// moved, except if the memory is shared, in which case it has already been allocated and only
+    /// its size changes, for all the threads. Returns `None` and leaves the memory untouched if the new number of pages would
     /// exceed the maximum allowed by the module, or if the allocation fails.
     ///
     /// This is typically called after a [`RunOutcome::MemoryGrow`], but can be called at any
     /// time, including while the execution is suspended in a call to an import.
     pub fn grow_memory(&mut self, delta: u32) -> Option<u32> {
+        if let InstanceMemory::Shared(memory) = &self.memory {
+            // Can't overflow, as the size is at most 65536 pages, and `delta` fits in 32 bits.
+            let added_len = u64::from(delta) * WASM_PAGE_SIZE;
+            let old_len = memory
+                .len
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |len| {
+                    let new_len = len + added_len;
+                    usize::try_from(new_len)
+                        .is_ok_and(|new_len| new_len <= memory.layout.size())
+                        .then_some(new_len)
+                })
+                .ok()?;
+            // There are at most 65536 pages.
+            return Some(
+                u32::try_from(old_len / WASM_PAGE_SIZE).unwrap_or_else(|_| unreachable!()),
+            );
+        }
+        let InstanceMemory::Unshared(memory_allocator) = &self.memory else {
+            unreachable!()
+        };
+
         // SAFETY: the Wasm code isn't running, as `self` is borrowed mutably.
         let vmctx = unsafe { &mut *self.vmctx };
         let old_len = vmctx.mem_len;
@@ -1434,11 +1738,8 @@ impl<
 
         // SAFETY: `mem_base` was allocated with `memory_allocator` and `old_layout`, and
         // `new_layout` is larger than `old_layout`.
-        let new_memory = unsafe {
-            self.memory_allocator
-                .grow_zeroed(vmctx.mem_base, old_layout, new_layout)
-        }
-        .ok()?;
+        let new_memory =
+            unsafe { memory_allocator.grow_zeroed(vmctx.mem_base, old_layout, new_layout) }.ok()?;
         vmctx.mem_base = new_memory.cast::<u8>();
         vmctx.mem_len = new_len;
         Some(old_pages_u32)
@@ -1474,12 +1775,49 @@ impl<
                 )));
             }
             STATUS_YIELDED if unsafe { (*vmctx).import_idx } == IMPORT_IDX_MEMORY_GROW => {
-                self.state = InstanceState::SuspendedMemoryGrow { export_func };
+                self.state = InstanceState::SuspendedInstruction { export_func };
                 // The compiled code has written the zero-extended delta to the first slot
                 // of the values buffer, which always has at least one slot.
                 let raw_delta = unsafe { (*vmctx).values.read() };
                 return Ok(RunOutcome::MemoryGrow {
                     delta: u32::try_from(raw_delta).unwrap_or_else(|_| unreachable!()),
+                });
+            }
+            STATUS_YIELDED
+                if let import_idx @ (IMPORT_IDX_ATOMIC_WAIT32
+                | IMPORT_IDX_ATOMIC_WAIT64
+                | IMPORT_IDX_ATOMIC_NOTIFY) = unsafe { (*vmctx).import_idx } =>
+            {
+                self.state = InstanceState::SuspendedInstruction { export_func };
+                // The compiled code has written the parameters to the values buffer, which always
+                // has at least three slots. 32-bits values are in the lowest bits of the slot, while
+                // the highest bits are unspecified.
+                return Ok(if import_idx == IMPORT_IDX_ATOMIC_NOTIFY {
+                    let [Value::I32(address), Value::I32(count)] =
+                        self.read_values::<ArrayVec<_, 2>>(&[types::I32, types::I32])[..]
+                    else {
+                        unreachable!()
+                    };
+                    RunOutcome::AtomicNotify {
+                        address: address.cast_unsigned(),
+                        count: count.cast_unsigned(),
+                    }
+                } else {
+                    let expected_ty = if import_idx == IMPORT_IDX_ATOMIC_WAIT32 {
+                        types::I32
+                    } else {
+                        types::I64
+                    };
+                    let [Value::I32(address), expected, Value::I64(timeout)] = self
+                        .read_values::<ArrayVec<_, 3>>(&[types::I32, expected_ty, types::I64])[..]
+                    else {
+                        unreachable!()
+                    };
+                    RunOutcome::AtomicWait {
+                        address: address.cast_unsigned(),
+                        expected,
+                        timeout,
+                    }
                 });
             }
             STATUS_YIELDED => {
@@ -1504,6 +1842,8 @@ impl<
             STATUS_TRAP_INDIRECT_CALL_TO_NULL => Trap::IndirectCallToNull,
             STATUS_TRAP_BAD_SIGNATURE => Trap::BadSignature,
             STATUS_TRAP_INVALID_CONVERSION => Trap::InvalidConversionToInteger,
+            STATUS_TRAP_UNALIGNED_ATOMIC => Trap::UnalignedAtomic,
+            STATUS_TRAP_WAIT_ON_UNSHARED_MEMORY => Trap::WaitOnUnsharedMemory,
             // The compiled code only writes the values above.
             _ => unreachable!(),
         };
@@ -1570,6 +1910,10 @@ impl<
         // The Wasm stack only contains plain numbers, so a suspended execution can simply be
         // discarded.
         let vmctx = unsafe { Box::from_raw(self.vmctx) };
+        // If the memory is shared, it is freed when the last thread is destroyed.
+        let InstanceMemory::Unshared(memory_allocator) = &self.memory else {
+            return;
+        };
         // The memory was successfully allocated or grown with this layout.
         let mem_layout = Layout::from_size_align(
             usize::try_from(vmctx.mem_len).unwrap_or_else(|_| unreachable!()),
@@ -1577,7 +1921,7 @@ impl<
         )
         .unwrap_or_else(|_| unreachable!());
         // SAFETY: `mem_base` was allocated with `memory_allocator` and `mem_layout`.
-        unsafe { self.memory_allocator.deallocate(vmctx.mem_base, mem_layout) };
+        unsafe { memory_allocator.deallocate(vmctx.mem_base, mem_layout) };
     }
 }
 
@@ -1624,6 +1968,8 @@ struct Translator<'a> {
     /// Number of imported functions, which are the first entries of `funcs`.
     num_imports: usize,
     globals: &'a [Value],
+    /// `true` if the memory is shared.
+    memory_shared: bool,
     func_idx: usize,
     /// Entry block of the function. Filled by [`Translator::finish`] with a `br_table` that
     /// jumps to the entry of `resume_blocks` designated by the resume index.
@@ -1677,6 +2023,7 @@ impl<'a> Translator<'a> {
         funcs: &'a [FuncSig],
         num_imports: usize,
         globals: &'a [Value],
+        memory_shared: bool,
         func_idx: usize,
     ) -> Self {
         // The entry block is only filled at the end, but must be the first block of the
@@ -1697,6 +2044,7 @@ impl<'a> Translator<'a> {
             funcs,
             num_imports,
             globals,
+            memory_shared,
             func_idx,
             entry,
             vmctx,
@@ -2137,11 +2485,139 @@ impl<'a> Translator<'a> {
         )
     }
 
+    /// Loads the size in bytes of the linear memory.
+    fn mem_len(&mut self) -> ir::Value {
+        if !self.memory_shared {
+            return self.vmctx_load(offset_of!(VmCtx, mem_len));
+        }
+        // Another thread might grow the memory at any time. This doesn't have to be an atomic load
+        // with an ordering, as the size never decreases, and as a thread that has been told by
+        // another thread that the memory has grown has necessarily executed an atomic instruction,
+        // which prevents loads from being reordered.
+        let ptr = self.vmctx_load(offset_of!(VmCtx, shared_mem_len));
+        self.builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), ptr, 0)
+    }
+
+    /// Same as [`Translator::mem_addr`], but also traps if the address isn't a multiple of
+    /// `access_size`, which must be a power of two inferior or equal to [`MEMORY_ALIGN`].
+    fn atomic_addr(&mut self, memarg: &wasmparser::MemArg, access_size: u64) -> ir::Value {
+        let ptr = self.mem_addr(memarg, access_size);
+        // The start of the memory is aligned on `MEMORY_ALIGN`.
+        let misaligned = self.builder.ins().band_imm_u(ptr, (access_size - 1) as i64);
+        self.trap_if(misaligned, STATUS_TRAP_UNALIGNED_ATOMIC);
+        ptr
+    }
+
+    /// Translates an atomic read-modify-write instruction that accesses a value of type `access_ty`
+    /// and whose operand and result are of type `ty`.
+    fn atomic_rmw(
+        &mut self,
+        memarg: &wasmparser::MemArg,
+        op: AtomicRmwOp,
+        access_ty: ir::Type,
+        ty: ir::Type,
+    ) {
+        let mut operand = self.stack.pop().unwrap_or_else(|| unreachable!());
+        let ptr = self.atomic_addr(memarg, u64::from(access_ty.bytes()));
+        if access_ty != ty {
+            operand = self.builder.ins().ireduce(access_ty, operand);
+        }
+        let mut result =
+            self.builder
+                .ins()
+                .atomic_rmw(access_ty, MemFlagsData::new(), op, ptr, operand);
+        if access_ty != ty {
+            result = self.builder.ins().uextend(ty, result);
+        }
+        self.stack.push(result);
+    }
+
+    /// Same as [`Translator::atomic_rmw`], for the compare-exchange instructions.
+    fn atomic_cmpxchg(&mut self, memarg: &wasmparser::MemArg, access_ty: ir::Type, ty: ir::Type) {
+        let mut replacement = self.stack.pop().unwrap_or_else(|| unreachable!());
+        let expected = self.stack.pop().unwrap_or_else(|| unreachable!());
+        let ptr = self.atomic_addr(memarg, u64::from(access_ty.bytes()));
+        if access_ty == ty {
+            let result =
+                self.builder
+                    .ins()
+                    .atomic_cas(MemFlagsData::new(), ptr, expected, replacement);
+            self.stack.push(result);
+            return;
+        }
+
+        // The value found in memory is compared with all the bits of the expected value. If the
+        // expected value doesn't fit in `access_ty`, they are never equal, in which case the value
+        // found in memory is written back.
+        let narrow_expected = self.builder.ins().ireduce(access_ty, expected);
+        replacement = self.builder.ins().ireduce(access_ty, replacement);
+        let extended = self.builder.ins().uextend(ty, narrow_expected);
+        let fits = self.builder.ins().icmp(IntCC::Equal, extended, expected);
+        // If the comparison can't succeed, this writes the value that is already there.
+        let replacement = self
+            .builder
+            .ins()
+            .select(fits, replacement, narrow_expected);
+        let result =
+            self.builder
+                .ins()
+                .atomic_cas(MemFlagsData::new(), ptr, narrow_expected, replacement);
+        let result = self.builder.ins().uextend(ty, result);
+        self.stack.push(result);
+    }
+
+    /// Pops the address accessed by `memory.atomic.wait32`, `memory.atomic.wait64`, or
+    /// `memory.atomic.notify`, checks it the same way as [`Translator::atomic_addr`], and returns
+    /// it as an `i32` Wasm address that includes the offset.
+    fn checked_atomic_wasm_addr(
+        &mut self,
+        memarg: &wasmparser::MemArg,
+        access_size: u64,
+    ) -> ir::Value {
+        let ptr = self.atomic_addr(memarg, access_size);
+        let base = self.vmctx_load(offset_of!(VmCtx, mem_base));
+        // Fits in 32 bits, as it is within the bounds of the memory.
+        let address = self.builder.ins().isub(ptr, base);
+        self.builder.ins().ireduce(types::I32, address)
+    }
+
+    /// Goes back to the host in order for it to execute the instruction designated by `import_idx`,
+    /// which is one of the `IMPORT_IDX_*` constants, then pushes the result, which is always an
+    /// `i32`, on the operand stack. There must be at most three parameters.
+    fn host_instruction(&mut self, import_idx: u32, params: &[ir::Value]) {
+        // The values buffer always has at least three slots.
+        let values = self.vmctx_load(offset_of!(VmCtx, values));
+        for (i, param) in params.iter().enumerate() {
+            self.builder
+                .ins()
+                .store(MemFlagsData::trusted(), *param, values, (i * 8) as i32);
+        }
+        let import_idx = self.builder.ins().iconst(types::I32, i64::from(import_idx));
+        self.builder.ins().store(
+            MemFlagsData::trusted(),
+            import_idx,
+            self.vmctx,
+            offset_of!(VmCtx, import_idx) as i32,
+        );
+        let (block, resume_idx) = self.save_state();
+        self.yield_to_host(STATUS_YIELDED, resume_idx);
+        self.restore_state(block);
+
+        let values = self.vmctx_load(offset_of!(VmCtx, values));
+        let result = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), values, 0);
+        self.stack.push(result);
+    }
+
     /// Pops a Wasm address, bounds-checks it, and returns the native address to access.
     fn mem_addr(&mut self, memarg: &wasmparser::MemArg, access_size: u64) -> ir::Value {
         let addr = self.stack.pop().unwrap_or_else(|| unreachable!());
         let addr = self.builder.ins().uextend(types::I64, addr);
-        let mem_len = self.vmctx_load(offset_of!(VmCtx, mem_len));
+        let mem_len = self.mem_len();
         // Can't overflow, as `addr` and `memarg.offset` both fit in 32 bits.
         let end = self
             .builder
@@ -2161,7 +2637,7 @@ impl<'a> Translator<'a> {
     /// Wasm address, and returns the native address of the start of the range.
     fn mem_range(&mut self, addr: ir::Value, len: ir::Value) -> ir::Value {
         let addr = self.builder.ins().uextend(types::I64, addr);
-        let mem_len = self.vmctx_load(offset_of!(VmCtx, mem_len));
+        let mem_len = self.mem_len();
         // Can't overflow, as `addr` and `len` both fit in 32 bits.
         let end = self.builder.ins().iadd(addr, len);
         let oob = self
@@ -2637,7 +3113,7 @@ impl<'a> Translator<'a> {
                 b.ins().istore32(f, v, p, 0);
             }),
             Operator::MemorySize { .. } => {
-                let len = self.vmctx_load(offset_of!(VmCtx, mem_len));
+                let len = self.mem_len();
                 let pages = self.builder.ins().ushr_imm_u(len, 16);
                 let v = self.builder.ins().ireduce(i32t, pages);
                 self.stack.push(v);
@@ -2650,31 +3126,7 @@ impl<'a> Translator<'a> {
                 // `mem_base` and `mem_len` are loaded again from the `VmCtx` at each access.
                 let delta = self.stack.pop().unwrap_or_else(|| unreachable!());
                 let delta = self.builder.ins().uextend(i64t, delta);
-                // The values buffer always has at least one slot.
-                let values = self.vmctx_load(offset_of!(VmCtx, values));
-                self.builder
-                    .ins()
-                    .store(MemFlagsData::trusted(), delta, values, 0);
-                let import_idx = self
-                    .builder
-                    .ins()
-                    .iconst(i32t, i64::from(IMPORT_IDX_MEMORY_GROW));
-                self.builder.ins().store(
-                    MemFlagsData::trusted(),
-                    import_idx,
-                    self.vmctx,
-                    offset_of!(VmCtx, import_idx) as i32,
-                );
-                let (block, resume_idx) = self.save_state();
-                self.yield_to_host(STATUS_YIELDED, resume_idx);
-                self.restore_state(block);
-
-                let values = self.vmctx_load(offset_of!(VmCtx, values));
-                let result = self
-                    .builder
-                    .ins()
-                    .load(i32t, MemFlagsData::trusted(), values, 0);
-                self.stack.push(result);
+                self.host_instruction(IMPORT_IDX_MEMORY_GROW, &[delta]);
             }
             Operator::MemoryFill { .. } => {
                 let len = self.stack.pop().unwrap_or_else(|| unreachable!());
@@ -2776,6 +3228,295 @@ impl<'a> Translator<'a> {
                     .jump(backward_header, &[BlockArg::Value(next)]);
 
                 self.builder.switch_to_block(done);
+            }
+
+            Operator::AtomicFence => {
+                self.builder.ins().fence();
+            }
+            Operator::I32AtomicLoad8U { memarg } => {
+                let ptr = self.atomic_addr(&memarg, 1);
+                let value = self
+                    .builder
+                    .ins()
+                    .atomic_load(types::I8, MemFlagsData::new(), ptr);
+                let value = self.builder.ins().uextend(i32t, value);
+                self.stack.push(value);
+            }
+            Operator::I32AtomicStore8 { memarg } => {
+                let value = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let ptr = self.atomic_addr(&memarg, 1);
+                let value = self.builder.ins().ireduce(types::I8, value);
+                self.builder
+                    .ins()
+                    .atomic_store(MemFlagsData::new(), value, ptr);
+            }
+            Operator::I32AtomicRmw8AddU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Add, types::I8, i32t)
+            }
+            Operator::I32AtomicRmw8SubU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Sub, types::I8, i32t)
+            }
+            Operator::I32AtomicRmw8AndU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::And, types::I8, i32t)
+            }
+            Operator::I32AtomicRmw8OrU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Or, types::I8, i32t)
+            }
+            Operator::I32AtomicRmw8XorU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xor, types::I8, i32t)
+            }
+            Operator::I32AtomicRmw8XchgU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xchg, types::I8, i32t)
+            }
+            Operator::I32AtomicRmw8CmpxchgU { memarg } => {
+                self.atomic_cmpxchg(&memarg, types::I8, i32t)
+            }
+            Operator::I32AtomicLoad16U { memarg } => {
+                let ptr = self.atomic_addr(&memarg, 2);
+                let value = self
+                    .builder
+                    .ins()
+                    .atomic_load(types::I16, MemFlagsData::new(), ptr);
+                let value = self.builder.ins().uextend(i32t, value);
+                self.stack.push(value);
+            }
+            Operator::I32AtomicStore16 { memarg } => {
+                let value = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let ptr = self.atomic_addr(&memarg, 2);
+                let value = self.builder.ins().ireduce(types::I16, value);
+                self.builder
+                    .ins()
+                    .atomic_store(MemFlagsData::new(), value, ptr);
+            }
+            Operator::I32AtomicRmw16AddU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Add, types::I16, i32t)
+            }
+            Operator::I32AtomicRmw16SubU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Sub, types::I16, i32t)
+            }
+            Operator::I32AtomicRmw16AndU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::And, types::I16, i32t)
+            }
+            Operator::I32AtomicRmw16OrU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Or, types::I16, i32t)
+            }
+            Operator::I32AtomicRmw16XorU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xor, types::I16, i32t)
+            }
+            Operator::I32AtomicRmw16XchgU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xchg, types::I16, i32t)
+            }
+            Operator::I32AtomicRmw16CmpxchgU { memarg } => {
+                self.atomic_cmpxchg(&memarg, types::I16, i32t)
+            }
+            Operator::I32AtomicLoad { memarg } => {
+                let ptr = self.atomic_addr(&memarg, 4);
+                let value = self
+                    .builder
+                    .ins()
+                    .atomic_load(types::I32, MemFlagsData::new(), ptr);
+                self.stack.push(value);
+            }
+            Operator::I32AtomicStore { memarg } => {
+                let value = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let ptr = self.atomic_addr(&memarg, 4);
+                self.builder
+                    .ins()
+                    .atomic_store(MemFlagsData::new(), value, ptr);
+            }
+            Operator::I32AtomicRmwAdd { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Add, types::I32, i32t)
+            }
+            Operator::I32AtomicRmwSub { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Sub, types::I32, i32t)
+            }
+            Operator::I32AtomicRmwAnd { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::And, types::I32, i32t)
+            }
+            Operator::I32AtomicRmwOr { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Or, types::I32, i32t)
+            }
+            Operator::I32AtomicRmwXor { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xor, types::I32, i32t)
+            }
+            Operator::I32AtomicRmwXchg { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xchg, types::I32, i32t)
+            }
+            Operator::I32AtomicRmwCmpxchg { memarg } => {
+                self.atomic_cmpxchg(&memarg, types::I32, i32t)
+            }
+            Operator::I64AtomicLoad8U { memarg } => {
+                let ptr = self.atomic_addr(&memarg, 1);
+                let value = self
+                    .builder
+                    .ins()
+                    .atomic_load(types::I8, MemFlagsData::new(), ptr);
+                let value = self.builder.ins().uextend(i64t, value);
+                self.stack.push(value);
+            }
+            Operator::I64AtomicStore8 { memarg } => {
+                let value = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let ptr = self.atomic_addr(&memarg, 1);
+                let value = self.builder.ins().ireduce(types::I8, value);
+                self.builder
+                    .ins()
+                    .atomic_store(MemFlagsData::new(), value, ptr);
+            }
+            Operator::I64AtomicRmw8AddU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Add, types::I8, i64t)
+            }
+            Operator::I64AtomicRmw8SubU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Sub, types::I8, i64t)
+            }
+            Operator::I64AtomicRmw8AndU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::And, types::I8, i64t)
+            }
+            Operator::I64AtomicRmw8OrU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Or, types::I8, i64t)
+            }
+            Operator::I64AtomicRmw8XorU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xor, types::I8, i64t)
+            }
+            Operator::I64AtomicRmw8XchgU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xchg, types::I8, i64t)
+            }
+            Operator::I64AtomicRmw8CmpxchgU { memarg } => {
+                self.atomic_cmpxchg(&memarg, types::I8, i64t)
+            }
+            Operator::I64AtomicLoad16U { memarg } => {
+                let ptr = self.atomic_addr(&memarg, 2);
+                let value = self
+                    .builder
+                    .ins()
+                    .atomic_load(types::I16, MemFlagsData::new(), ptr);
+                let value = self.builder.ins().uextend(i64t, value);
+                self.stack.push(value);
+            }
+            Operator::I64AtomicStore16 { memarg } => {
+                let value = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let ptr = self.atomic_addr(&memarg, 2);
+                let value = self.builder.ins().ireduce(types::I16, value);
+                self.builder
+                    .ins()
+                    .atomic_store(MemFlagsData::new(), value, ptr);
+            }
+            Operator::I64AtomicRmw16AddU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Add, types::I16, i64t)
+            }
+            Operator::I64AtomicRmw16SubU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Sub, types::I16, i64t)
+            }
+            Operator::I64AtomicRmw16AndU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::And, types::I16, i64t)
+            }
+            Operator::I64AtomicRmw16OrU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Or, types::I16, i64t)
+            }
+            Operator::I64AtomicRmw16XorU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xor, types::I16, i64t)
+            }
+            Operator::I64AtomicRmw16XchgU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xchg, types::I16, i64t)
+            }
+            Operator::I64AtomicRmw16CmpxchgU { memarg } => {
+                self.atomic_cmpxchg(&memarg, types::I16, i64t)
+            }
+            Operator::I64AtomicLoad32U { memarg } => {
+                let ptr = self.atomic_addr(&memarg, 4);
+                let value = self
+                    .builder
+                    .ins()
+                    .atomic_load(types::I32, MemFlagsData::new(), ptr);
+                let value = self.builder.ins().uextend(i64t, value);
+                self.stack.push(value);
+            }
+            Operator::I64AtomicStore32 { memarg } => {
+                let value = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let ptr = self.atomic_addr(&memarg, 4);
+                let value = self.builder.ins().ireduce(types::I32, value);
+                self.builder
+                    .ins()
+                    .atomic_store(MemFlagsData::new(), value, ptr);
+            }
+            Operator::I64AtomicRmw32AddU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Add, types::I32, i64t)
+            }
+            Operator::I64AtomicRmw32SubU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Sub, types::I32, i64t)
+            }
+            Operator::I64AtomicRmw32AndU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::And, types::I32, i64t)
+            }
+            Operator::I64AtomicRmw32OrU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Or, types::I32, i64t)
+            }
+            Operator::I64AtomicRmw32XorU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xor, types::I32, i64t)
+            }
+            Operator::I64AtomicRmw32XchgU { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xchg, types::I32, i64t)
+            }
+            Operator::I64AtomicRmw32CmpxchgU { memarg } => {
+                self.atomic_cmpxchg(&memarg, types::I32, i64t)
+            }
+            Operator::I64AtomicLoad { memarg } => {
+                let ptr = self.atomic_addr(&memarg, 8);
+                let value = self
+                    .builder
+                    .ins()
+                    .atomic_load(types::I64, MemFlagsData::new(), ptr);
+                self.stack.push(value);
+            }
+            Operator::I64AtomicStore { memarg } => {
+                let value = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let ptr = self.atomic_addr(&memarg, 8);
+                self.builder
+                    .ins()
+                    .atomic_store(MemFlagsData::new(), value, ptr);
+            }
+            Operator::I64AtomicRmwAdd { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Add, types::I64, i64t)
+            }
+            Operator::I64AtomicRmwSub { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Sub, types::I64, i64t)
+            }
+            Operator::I64AtomicRmwAnd { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::And, types::I64, i64t)
+            }
+            Operator::I64AtomicRmwOr { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Or, types::I64, i64t)
+            }
+            Operator::I64AtomicRmwXor { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xor, types::I64, i64t)
+            }
+            Operator::I64AtomicRmwXchg { memarg } => {
+                self.atomic_rmw(&memarg, AtomicRmwOp::Xchg, types::I64, i64t)
+            }
+            Operator::I64AtomicRmwCmpxchg { memarg } => {
+                self.atomic_cmpxchg(&memarg, types::I64, i64t)
+            }
+            Operator::MemoryAtomicWait32 { memarg } | Operator::MemoryAtomicWait64 { memarg } => {
+                if !self.memory_shared {
+                    let trap = self.trap_block(STATUS_TRAP_WAIT_ON_UNSHARED_MEMORY);
+                    self.builder.ins().jump(trap, &[]);
+                    self.reachable = false;
+                    return Ok(());
+                }
+                let timeout = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let expected = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let (size, import_idx) = if self.builder.func.dfg.value_type(expected) == types::I32
+                {
+                    (4, IMPORT_IDX_ATOMIC_WAIT32)
+                } else {
+                    (8, IMPORT_IDX_ATOMIC_WAIT64)
+                };
+                let address = self.checked_atomic_wasm_addr(&memarg, size);
+                self.host_instruction(import_idx, &[address, expected, timeout]);
+            }
+            Operator::MemoryAtomicNotify { memarg } => {
+                let count = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let address = self.checked_atomic_wasm_addr(&memarg, 4);
+                self.host_instruction(IMPORT_IDX_ATOMIC_NOTIFY, &[address, count]);
             }
 
             Operator::I32Const { value } => {

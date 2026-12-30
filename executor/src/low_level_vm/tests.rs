@@ -127,6 +127,9 @@ fn random_operations() {
                     instance.resume(Some(Value::I32(x.wrapping_mul(3))))
                 }
                 RunOutcome::ImportCall { .. } => panic!(),
+                RunOutcome::AtomicWait { .. } | RunOutcome::AtomicNotify { .. } => {
+                    unreachable!()
+                }
                 RunOutcome::MemoryGrow { delta } => {
                     let result = match instance.grow_memory(delta) {
                         Some(pages) => i32::try_from(pages).unwrap_or_else(|_| panic!()),
@@ -277,7 +280,12 @@ fn random_operations() {
                     Err(Error::Trap(Trap::OutOfBounds)) => assert!(!in_bounds),
                     Err(err) => panic!("{err}"),
                 }
-                assert_eq!(instance.memory(), &memory[..]);
+                let memory_len = u32::try_from(memory.len()).unwrap_or_else(|_| unreachable!());
+                assert_eq!(
+                    instance.read_memory(0, memory_len).as_deref(),
+                    Some(&memory[..])
+                );
+                assert!(!instance.is_in_bounds(1, memory_len));
             }
             6 => {
                 let delta = a % 3;
@@ -378,7 +386,12 @@ fn random_operations() {
                     Err(Error::Trap(Trap::OutOfBounds)) => assert!(!in_bounds),
                     Err(err) => panic!("{err}"),
                 }
-                assert_eq!(instance.memory(), &memory[..]);
+                let memory_len = u32::try_from(memory.len()).unwrap_or_else(|_| unreachable!());
+                assert_eq!(
+                    instance.read_memory(0, memory_len).as_deref(),
+                    Some(&memory[..])
+                );
+                assert!(!instance.is_in_bounds(1, memory_len));
             }
             11 => {
                 let expected = a_i32
@@ -964,6 +977,451 @@ fn random_float_operations() {
             }
             (result, expected) => {
                 panic!("{export} {args:?}: got {result:?}, expected {expected:?}")
+            }
+        }
+    }
+}
+
+/// Executes random atomic instructions from multiple threads that share their memory, one
+/// instruction at a time, and compares the outcome with a simple model. Also checks that these
+/// instructions work the same way on a memory that isn't shared, except for the waits.
+#[test]
+fn random_atomic_operations() {
+    // All the functions take an address, an operand, and the replacement value of `cmpxchg`.
+    let mut wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (memory 1 5 shared)
+          (global $calls (mut i32) (i32.const 0))
+          (data (i32.const 65532) "abcd")
+
+          (func (export "i32.atomic.load8_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.load8_u offset=16 (local.get 0))))
+          (func (export "i32.atomic.store8") (param i32 i64 i64) (result i64)
+            (i32.atomic.store8 offset=16 (local.get 0) (i32.wrap_i64 (local.get 1))) (i64.const 0))
+          (func (export "i32.atomic.rmw8.add_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw8.add_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw8.sub_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw8.sub_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw8.and_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw8.and_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw8.or_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw8.or_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw8.xor_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw8.xor_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw8.xchg_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw8.xchg_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw8.cmpxchg_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw8.cmpxchg_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)) (i32.wrap_i64 (local.get 2)))))
+          (func (export "i32.atomic.load16_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.load16_u offset=16 (local.get 0))))
+          (func (export "i32.atomic.store16") (param i32 i64 i64) (result i64)
+            (i32.atomic.store16 offset=16 (local.get 0) (i32.wrap_i64 (local.get 1))) (i64.const 0))
+          (func (export "i32.atomic.rmw16.add_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw16.add_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw16.sub_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw16.sub_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw16.and_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw16.and_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw16.or_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw16.or_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw16.xor_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw16.xor_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw16.xchg_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw16.xchg_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw16.cmpxchg_u") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw16.cmpxchg_u offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)) (i32.wrap_i64 (local.get 2)))))
+          (func (export "i32.atomic.load") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.load offset=16 (local.get 0))))
+          (func (export "i32.atomic.store") (param i32 i64 i64) (result i64)
+            (i32.atomic.store offset=16 (local.get 0) (i32.wrap_i64 (local.get 1))) (i64.const 0))
+          (func (export "i32.atomic.rmw.add") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw.add offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw.sub") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw.sub offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw.and") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw.and offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw.or") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw.or offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw.xor") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw.xor offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw.xchg") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw.xchg offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "i32.atomic.rmw.cmpxchg") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (i32.atomic.rmw.cmpxchg offset=16 (local.get 0) (i32.wrap_i64 (local.get 1)) (i32.wrap_i64 (local.get 2)))))
+          (func (export "i64.atomic.load8_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.load8_u offset=16 (local.get 0)))
+          (func (export "i64.atomic.store8") (param i32 i64 i64) (result i64)
+            (i64.atomic.store8 offset=16 (local.get 0) (local.get 1)) (i64.const 0))
+          (func (export "i64.atomic.rmw8.add_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw8.add_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw8.sub_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw8.sub_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw8.and_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw8.and_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw8.or_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw8.or_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw8.xor_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw8.xor_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw8.xchg_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw8.xchg_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw8.cmpxchg_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw8.cmpxchg_u offset=16 (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "i64.atomic.load16_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.load16_u offset=16 (local.get 0)))
+          (func (export "i64.atomic.store16") (param i32 i64 i64) (result i64)
+            (i64.atomic.store16 offset=16 (local.get 0) (local.get 1)) (i64.const 0))
+          (func (export "i64.atomic.rmw16.add_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw16.add_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw16.sub_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw16.sub_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw16.and_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw16.and_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw16.or_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw16.or_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw16.xor_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw16.xor_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw16.xchg_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw16.xchg_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw16.cmpxchg_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw16.cmpxchg_u offset=16 (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "i64.atomic.load32_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.load32_u offset=16 (local.get 0)))
+          (func (export "i64.atomic.store32") (param i32 i64 i64) (result i64)
+            (i64.atomic.store32 offset=16 (local.get 0) (local.get 1)) (i64.const 0))
+          (func (export "i64.atomic.rmw32.add_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw32.add_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw32.sub_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw32.sub_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw32.and_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw32.and_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw32.or_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw32.or_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw32.xor_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw32.xor_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw32.xchg_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw32.xchg_u offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw32.cmpxchg_u") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw32.cmpxchg_u offset=16 (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "i64.atomic.load") (param i32 i64 i64) (result i64)
+            (i64.atomic.load offset=16 (local.get 0)))
+          (func (export "i64.atomic.store") (param i32 i64 i64) (result i64)
+            (i64.atomic.store offset=16 (local.get 0) (local.get 1)) (i64.const 0))
+          (func (export "i64.atomic.rmw.add") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw.add offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw.sub") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw.sub offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw.and") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw.and offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw.or") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw.or offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw.xor") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw.xor offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw.xchg") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw.xchg offset=16 (local.get 0) (local.get 1)))
+          (func (export "i64.atomic.rmw.cmpxchg") (param i32 i64 i64) (result i64)
+            (i64.atomic.rmw.cmpxchg offset=16 (local.get 0) (local.get 1) (local.get 2)))
+
+          (func (export "wait32") (param i32 i64 i64) (result i64)
+            (atomic.fence)
+            (i64.extend_i32_u (memory.atomic.wait32 offset=16
+              (local.get 0) (i32.wrap_i64 (local.get 1)) (local.get 2))))
+          (func (export "wait64") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (memory.atomic.wait64 offset=16
+              (local.get 0) (local.get 1) (local.get 2))))
+          (func (export "notify") (param i32 i64 i64) (result i64)
+            (i64.extend_i32_u (memory.atomic.notify offset=16
+              (local.get 0) (i32.wrap_i64 (local.get 1)))))
+          (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0)))
+          (func (export "size") (result i32) (memory.size))
+          (func (export "count_calls") (result i32)
+            (global.set $calls (i32.add (global.get $calls) (i32.const 1)))
+            (global.get $calls)))
+        "#
+    );
+    // Name of each function, operation, size in bytes of the memory access, and size in bytes of
+    // the operands.
+    let operations = [
+        ("i32.atomic.load8_u", "load", 1, 4),
+        ("i32.atomic.store8", "store", 1, 4),
+        ("i32.atomic.rmw8.add_u", "add", 1, 4),
+        ("i32.atomic.rmw8.sub_u", "sub", 1, 4),
+        ("i32.atomic.rmw8.and_u", "and", 1, 4),
+        ("i32.atomic.rmw8.or_u", "or", 1, 4),
+        ("i32.atomic.rmw8.xor_u", "xor", 1, 4),
+        ("i32.atomic.rmw8.xchg_u", "xchg", 1, 4),
+        ("i32.atomic.rmw8.cmpxchg_u", "cmpxchg", 1, 4),
+        ("i32.atomic.load16_u", "load", 2, 4),
+        ("i32.atomic.store16", "store", 2, 4),
+        ("i32.atomic.rmw16.add_u", "add", 2, 4),
+        ("i32.atomic.rmw16.sub_u", "sub", 2, 4),
+        ("i32.atomic.rmw16.and_u", "and", 2, 4),
+        ("i32.atomic.rmw16.or_u", "or", 2, 4),
+        ("i32.atomic.rmw16.xor_u", "xor", 2, 4),
+        ("i32.atomic.rmw16.xchg_u", "xchg", 2, 4),
+        ("i32.atomic.rmw16.cmpxchg_u", "cmpxchg", 2, 4),
+        ("i32.atomic.load", "load", 4, 4),
+        ("i32.atomic.store", "store", 4, 4),
+        ("i32.atomic.rmw.add", "add", 4, 4),
+        ("i32.atomic.rmw.sub", "sub", 4, 4),
+        ("i32.atomic.rmw.and", "and", 4, 4),
+        ("i32.atomic.rmw.or", "or", 4, 4),
+        ("i32.atomic.rmw.xor", "xor", 4, 4),
+        ("i32.atomic.rmw.xchg", "xchg", 4, 4),
+        ("i32.atomic.rmw.cmpxchg", "cmpxchg", 4, 4),
+        ("i64.atomic.load8_u", "load", 1, 8),
+        ("i64.atomic.store8", "store", 1, 8),
+        ("i64.atomic.rmw8.add_u", "add", 1, 8),
+        ("i64.atomic.rmw8.sub_u", "sub", 1, 8),
+        ("i64.atomic.rmw8.and_u", "and", 1, 8),
+        ("i64.atomic.rmw8.or_u", "or", 1, 8),
+        ("i64.atomic.rmw8.xor_u", "xor", 1, 8),
+        ("i64.atomic.rmw8.xchg_u", "xchg", 1, 8),
+        ("i64.atomic.rmw8.cmpxchg_u", "cmpxchg", 1, 8),
+        ("i64.atomic.load16_u", "load", 2, 8),
+        ("i64.atomic.store16", "store", 2, 8),
+        ("i64.atomic.rmw16.add_u", "add", 2, 8),
+        ("i64.atomic.rmw16.sub_u", "sub", 2, 8),
+        ("i64.atomic.rmw16.and_u", "and", 2, 8),
+        ("i64.atomic.rmw16.or_u", "or", 2, 8),
+        ("i64.atomic.rmw16.xor_u", "xor", 2, 8),
+        ("i64.atomic.rmw16.xchg_u", "xchg", 2, 8),
+        ("i64.atomic.rmw16.cmpxchg_u", "cmpxchg", 2, 8),
+        ("i64.atomic.load32_u", "load", 4, 8),
+        ("i64.atomic.store32", "store", 4, 8),
+        ("i64.atomic.rmw32.add_u", "add", 4, 8),
+        ("i64.atomic.rmw32.sub_u", "sub", 4, 8),
+        ("i64.atomic.rmw32.and_u", "and", 4, 8),
+        ("i64.atomic.rmw32.or_u", "or", 4, 8),
+        ("i64.atomic.rmw32.xor_u", "xor", 4, 8),
+        ("i64.atomic.rmw32.xchg_u", "xchg", 4, 8),
+        ("i64.atomic.rmw32.cmpxchg_u", "cmpxchg", 4, 8),
+        ("i64.atomic.load", "load", 8, 8),
+        ("i64.atomic.store", "store", 8, 8),
+        ("i64.atomic.rmw.add", "add", 8, 8),
+        ("i64.atomic.rmw.sub", "sub", 8, 8),
+        ("i64.atomic.rmw.and", "and", 8, 8),
+        ("i64.atomic.rmw.or", "or", 8, 8),
+        ("i64.atomic.rmw.xor", "xor", 8, 8),
+        ("i64.atomic.rmw.xchg", "xchg", 8, 8),
+        ("i64.atomic.rmw.cmpxchg", "cmpxchg", 8, 8),
+        ("wait32", "wait", 4, 4),
+        ("wait64", "wait", 8, 8),
+        ("notify", "notify", 4, 4),
+    ];
+
+    let mut rng = 0x2545_f491_4f6c_dd1du64;
+    for shared in [true, false] {
+        if !shared {
+            // Content of the memory section: one memory with a maximum of 5 pages. The flags are
+            // `3` if the memory is shared, and `1` if it isn't.
+            let [offset] = wasm
+                .windows(6)
+                .enumerate()
+                .filter(|(_, bytes)| *bytes == [5, 4, 1, 3, 1, 5])
+                .map(|(offset, _)| offset)
+                .collect::<Vec<_>>()[..]
+            else {
+                panic!()
+            };
+            wasm[offset + 3] = 1;
+        }
+
+        let module = Mmap::read_write_exec()
+            .with_jit_write_access(|alloc| Builder::new(&wasm, alloc).build())
+            .unwrap_or_else(|err| panic!("{err}"));
+        let module = alloc::sync::Arc::new(module);
+        assert_eq!(module.has_shared_memory(), shared);
+
+        let first = Instance::new(
+            module,
+            Box::new_in([0u64; 1024], Mmap::read_write()),
+            Mmap::read_write(),
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+        let second = first.new_thread(Box::new_in([0u64; 1024], Mmap::read_write()));
+        let mut threads = vec![first];
+        match second {
+            Ok(second) => {
+                assert!(shared);
+                threads.push(second);
+            }
+            Err(Error::MemoryNotShared) => assert!(!shared),
+            Err(err) => panic!("{err}"),
+        }
+
+        let mut num_calls = vec![0i32; threads.len()];
+        let mut memory = vec![0u8; 65536];
+        memory[65532..].copy_from_slice(b"abcd");
+
+        for step in 0..100_000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let thread_index = usize::try_from((rng >> 40) % 1024)
+                .unwrap_or_else(|_| unreachable!())
+                % threads.len();
+            let thread = &mut threads[thread_index];
+
+            // The globals aren't shared between the threads.
+            num_calls[thread_index] += 1;
+            assert!(matches!(
+                thread.call("count_calls", &[]),
+                Ok(RunOutcome::Return(values))
+                    if values == [Value::I32(num_calls[thread_index])]
+            ));
+
+            // The size of the memory is.
+            if step % 30_000 == 29_999 {
+                let old_pages = memory.len() / 65536;
+                let Ok(RunOutcome::MemoryGrow { delta: 2 }) = thread.call("grow", &[Value::I32(2)])
+                else {
+                    panic!()
+                };
+                let result = thread.grow_memory(2);
+                if old_pages + 2 <= 5 {
+                    assert_eq!(
+                        result.and_then(|n| usize::try_from(n).ok()),
+                        Some(old_pages)
+                    );
+                    memory.resize(memory.len() + 2 * 65536, 0);
+                } else {
+                    assert_eq!(result, None);
+                }
+                let pages = i32::try_from(memory.len() / 65536).unwrap_or_else(|_| unreachable!());
+                for thread in &mut threads {
+                    assert!(matches!(
+                        thread.call("size", &[]),
+                        Ok(RunOutcome::Return(values)) if values == [Value::I32(pages)]
+                    ));
+                }
+                continue;
+            }
+
+            let (name, operation, access_size, operand_size) =
+                operations[usize::try_from((rng >> 20) % 65536).unwrap_or_else(|_| unreachable!())
+                    % operations.len()];
+            // Most of the time, either at the start or around the end of the memory, and aligned.
+            let mut address = usize::try_from(rng % 32).unwrap_or_else(|_| unreachable!());
+            if (rng >> 5) % 4 == 0 {
+                address += memory.len() - 32;
+            }
+            if (rng >> 7) % 8 != 0 {
+                address -= address % 8;
+            }
+            let operand_mask = u64::MAX >> (64 - operand_size * 8);
+            let access_mask = u64::MAX >> (64 - access_size * 8);
+            // The instructions have an offset of 16.
+            let range = address + 16..address + 16 + access_size;
+            let current = memory.get(range.clone()).map(|bytes| {
+                let mut value = [0; 8];
+                value[..access_size].copy_from_slice(bytes);
+                u64::from_le_bytes(value)
+            });
+            // Small values, as otherwise the comparisons would never succeed.
+            let mut operand = rng.rotate_left(17);
+            if (rng >> 10) % 2 == 0
+                && let Some(current) = current
+            {
+                operand = current;
+            }
+            let replacement = rng.rotate_left(39);
+
+            let outcome = thread.call(
+                name,
+                &[
+                    Value::I32(i32::try_from(address).unwrap_or_else(|_| unreachable!())),
+                    Value::I64(operand.cast_signed()),
+                    Value::I64(replacement.cast_signed()),
+                ],
+            );
+
+            if operation == "wait" && !shared {
+                assert!(matches!(
+                    outcome,
+                    Err(Error::Trap(Trap::WaitOnUnsharedMemory))
+                ));
+                continue;
+            }
+            let Some(current) = current else {
+                assert!(matches!(outcome, Err(Error::Trap(Trap::OutOfBounds))));
+                continue;
+            };
+            if range.start % access_size != 0 {
+                assert!(matches!(outcome, Err(Error::Trap(Trap::UnalignedAtomic))));
+                continue;
+            }
+
+            let operand = operand & operand_mask;
+            let start = u32::try_from(range.start).unwrap_or_else(|_| unreachable!());
+            let (new_value, expected_result) = match operation {
+                "load" => (current, current),
+                "store" => (operand, 0),
+                "add" => (current.wrapping_add(operand), current),
+                "sub" => (current.wrapping_sub(operand), current),
+                "and" => (current & operand, current),
+                "or" => (current | operand, current),
+                "xor" => (current ^ operand, current),
+                "xchg" => (operand, current),
+                "cmpxchg" if current == operand => (replacement, current),
+                "cmpxchg" => (current, current),
+                "wait" | "notify" => (current, 1),
+                _ => unreachable!(),
+            };
+
+            let outcome = match outcome {
+                Ok(RunOutcome::AtomicWait {
+                    address,
+                    expected,
+                    timeout,
+                }) => {
+                    assert_eq!(operation, "wait");
+                    assert_eq!(address, start);
+                    assert_eq!(timeout, replacement.cast_signed());
+                    let actual = match expected {
+                        Value::I32(value) => u64::from(value.cast_unsigned()),
+                        Value::I64(value) => value.cast_unsigned(),
+                        _ => panic!(),
+                    };
+                    assert_eq!(actual, operand);
+                    assert_eq!(
+                        thread.atomic_load(address, expected) == Some(expected),
+                        current == operand
+                    );
+                    assert_eq!(thread.atomic_load(address + 1, expected), None);
+                    thread.resume(Some(Value::I32(1)))
+                }
+                Ok(RunOutcome::AtomicNotify { address, count }) => {
+                    assert_eq!(operation, "notify");
+                    assert_eq!(address, start);
+                    assert_eq!(u64::from(count), operand);
+                    thread.resume(Some(Value::I32(1)))
+                }
+                outcome => outcome,
+            };
+            let Ok(RunOutcome::Return(values)) = outcome else {
+                panic!()
+            };
+            assert_eq!(
+                values,
+                [Value::I64(expected_result.cast_signed())],
+                "{name}"
+            );
+            memory[range].copy_from_slice(&(new_value & access_mask).to_le_bytes()[..access_size]);
+
+            // The bytes around must not have been modified, no matter which thread reads them.
+            let around = start.saturating_sub(16);
+            let around_len =
+                32.min(u32::try_from(memory.len()).unwrap_or_else(|_| unreachable!()) - around);
+            for thread in &threads {
+                assert_eq!(
+                    thread.read_memory(around, around_len).as_deref(),
+                    Some(
+                        &memory[usize::try_from(around).unwrap_or_else(|_| unreachable!())..]
+                            [..usize::try_from(around_len).unwrap_or_else(|_| unreachable!())]
+                    ),
+                    "{name}"
+                );
             }
         }
     }

@@ -1,8 +1,12 @@
 //! Collection of Wasm instances and scheduling of their execution.
 //!
-//! The [`Executor`] holds a queue of instances that are ready to execute. Instances are added
-//! to it with [`InstanceBuilder::build`], and [`Executor::run`] pops an instance from the queue
-//! and runs it until it parks itself.
+//! Each instance consists in one or more threads, which share the same memory and the same queue of
+//! messages. The [`Executor`] holds a queue of threads that are ready to execute. Threads are added
+//! to it with [`InstanceBuilder::build`], and [`Executor::run`] pops a thread from the queue
+//! and runs it until it parks itself. Nothing ever interrupts a thread that doesn't park itself.
+//!
+//! In order to use multiple CPU cores, call [`Executor::run_thread`] in a loop on each of them. The
+//! events that the host must handle are then obtained with [`Executor::next_event`].
 //!
 //! Programs that don't run in the executor, called external programs, can be registered with
 //! [`Executor::register_external_program`]. Instances exchange messages with them the same way
@@ -22,30 +26,42 @@ mod test_alloc_mmap;
 mod tests;
 
 use alloc::{
+    borrow::Cow,
     boxed::Box,
     collections::VecDeque,
     string::String,
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{alloc::Allocator, fmt};
+use core::{
+    alloc::Allocator,
+    fmt,
+    sync::atomic::{AtomicUsize, Ordering},
+    task::Waker,
+};
 use program_mailbox::{Delivery, DeliveryKind};
 
-/// Queue of Wasm instances that are ready to execute.
+/// Queue of threads of Wasm instances that are ready to execute.
 pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
-    /// Instances that are ready to unpark, alongside with what to do when unparking them.
-    ready: crossbeam_queue::SegQueue<ReadyInstance<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+    /// Threads that are ready to unpark, alongside with what to do when unparking them.
+    /// [`Executor::threads_waker`] must be woken up after pushing to this queue.
+    ready: crossbeam_queue::SegQueue<ReadyThread<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+    /// See [`ExecutorBuilder::set_threads_waker`].
+    threads_waker: Waker,
     /// Interfaces implemented natively by the host, with the public key of their handler. See
     /// [`ExecutorBuilder::register_native_interface`].
     native_interfaces: hashbrown::HashMap<[u8; 32], [u8; 32], fnv::FnvBuildHasher>,
-    /// Events that don't come from the execution of an instance and that must be returned by
-    /// [`Executor::run`]. Never [`RunOutcome::Idle`] nor [`RunOutcome::Ran`].
+    /// Events that must be returned by [`Executor::next_event`]. Never [`RunOutcome::Idle`] nor
+    /// [`RunOutcome::Ran`]. [`Executor::events_waker`] must be woken up after pushing to this queue.
     host_events: crossbeam_queue::SegQueue<RunOutcome>,
+    /// See [`ExecutorBuilder::set_events_waker`].
+    events_waker: Waker,
     /// Mailbox of each instance that hasn't been destroyed yet and of each external program,
     /// indexed by public key.
     ///
     /// If both this lock and the one of [`Executor::external_programs`] are held at the same
-    /// time, this one must be locked first.
+    /// time, this one must be locked first. The lock of a [`Mailbox`] must always be locked last,
+    /// and the locks of two different [`Mailbox`]es must never be held at the same time.
     // TODO: do better than a spin::Mutex
     mailboxes: spin::Mutex<
         hashbrown::HashMap<
@@ -69,6 +85,10 @@ pub struct Executor<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
 pub struct ExecutorBuilder {
     /// See [`Executor::native_interfaces`].
     native_interfaces: hashbrown::HashMap<[u8; 32], [u8; 32], fnv::FnvBuildHasher>,
+    /// See [`ExecutorBuilder::set_threads_waker`].
+    threads_waker: Waker,
+    /// See [`ExecutorBuilder::set_events_waker`].
+    events_waker: Waker,
 }
 
 impl ExecutorBuilder {
@@ -77,7 +97,27 @@ impl ExecutorBuilder {
     pub fn new() -> Self {
         ExecutorBuilder {
             native_interfaces: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
+            threads_waker: Waker::noop().clone(),
+            events_waker: Waker::noop().clone(),
         }
+    }
+
+    /// Sets the [`Waker`] that is woken up every time a thread becomes ready to be run by
+    /// [`Executor::run_thread`]. It is woken up once per thread.
+    ///
+    /// The waker can be woken up while locks of the executor are held, and must thus not call any
+    /// method of the [`Executor`].
+    #[inline]
+    pub fn set_threads_waker(&mut self, waker: Waker) {
+        self.threads_waker = waker;
+    }
+
+    /// Sets the [`Waker`] that is woken up every time an event is ready to be returned by
+    /// [`Executor::next_event`]. The restrictions are the same as for
+    /// [`ExecutorBuilder::set_threads_waker`].
+    #[inline]
+    pub fn set_events_waker(&mut self, waker: Waker) {
+        self.events_waker = waker;
     }
 
     /// Registers the given interface as being implemented natively by the host, for all the
@@ -109,8 +149,10 @@ impl ExecutorBuilder {
     ) -> Executor<TCodeAlloc, TStackAlloc, TMemAlloc> {
         Executor {
             ready: crossbeam_queue::SegQueue::new(),
+            threads_waker: self.threads_waker,
             native_interfaces: self.native_interfaces,
             host_events: crossbeam_queue::SegQueue::new(),
+            events_waker: self.events_waker,
             mailboxes: spin::Mutex::new(hashbrown::HashMap::with_hasher(
                 fnv::FnvBuildHasher::default(),
             )),
@@ -139,41 +181,53 @@ impl fmt::Display for RegisterNativeInterfaceError {
 }
 
 /// Entry in [`Executor::ready`].
-struct ReadyInstance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
-    /// The instance ready to unpark.
-    instance: Instance<TCodeAlloc, TStackAlloc, TMemAlloc>,
-    /// How to unpark the instance.
+struct ReadyThread<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
+    /// The thread ready to unpark. If its instance is being destroyed, the thread must be destroyed
+    /// instead of being run.
+    thread: Thread<TCodeAlloc, TStackAlloc, TMemAlloc>,
+    /// How to unpark the thread.
     status: ReadyStatus,
 }
 
-/// How to unpark an instance in [`Executor::ready`].
+/// How to unpark a thread in [`Executor::ready`].
 enum ReadyStatus {
-    /// The instance has never been executed. Its `main` function must be called.
-    NotStarted,
-    /// The instance is suspended in a call to an imported function of type
+    /// The thread has never been executed. The `main` function must be called.
+    NotStarted {
+        /// Identifier to pass as parameter to `main`, or `None` if the memory of the instance
+        /// isn't shared.
+        thread_id: Option<u32>,
+    },
+    /// The thread is suspended in a call to an imported function of type
     /// [`ModuleImport::Request`], [`ModuleImport::Notification`], or [`ModuleImport::Respond`],
     /// and the message has been delivered, discarded, or handed to the host. The call must
     /// return.
     MessageDelivered,
-    /// The instance is suspended in a call to an imported function of type
+    /// The thread is suspended in a `memory.atomic.wait32` or `memory.atomic.wait64` instruction,
+    /// and has been woken up by a `memory.atomic.notify` instruction.
+    Notified,
+    /// The thread is suspended in a call to an imported function of type
     /// [`ModuleImport::WaitForMessage`], [`ModuleImport::WaitForResponse`], or
-    /// [`ModuleImport::WaitForInterfaceMessage`]. Unless the instance is parked or must terminate, a
-    /// message that matches the filter is ready to be delivered to it, either in [`Instance::undelivered`] or
-    /// in the queue of its [`Mailbox`].
-    WaitingForMessage {
-        /// Messages that the instance is waiting for.
-        filter: MessageFilter,
-        /// Offset in the linear memory of the instance of the buffer where to write the
-        /// message.
-        buffer_ptr: u32,
-        /// Size in bytes of the buffer where to write the message. The range
-        /// `buffer_ptr..buffer_ptr + buffer_len` is always within the bounds of the linear
-        /// memory, as the linear memory can only grow.
-        buffer_len: u32,
-    },
+    /// [`ModuleImport::WaitForInterfaceMessage`], and must check whether [`MailboxState::queue`]
+    /// contains a message that matches the filter. There might be none, if another thread of the
+    /// same instance has received the message in the meantime.
+    WaitingForMessage(MessageWait),
 }
 
-/// Messages that an instance is waiting for.
+/// Parameters of a call to an imported function of type [`ModuleImport::WaitForMessage`],
+/// [`ModuleImport::WaitForResponse`], or [`ModuleImport::WaitForInterfaceMessage`].
+#[derive(Debug, Clone, Copy)]
+struct MessageWait {
+    /// Messages that the thread is waiting for.
+    filter: MessageFilter,
+    /// Offset in the linear memory of the instance of the buffer where to write the message.
+    buffer_ptr: u32,
+    /// Size in bytes of the buffer where to write the message. The range
+    /// `buffer_ptr..buffer_ptr + buffer_len` is always within the bounds of the linear memory, as
+    /// the linear memory can only grow.
+    buffer_len: u32,
+}
+
+/// Messages that a thread is waiting for.
 #[derive(Debug, Clone, Copy)]
 enum MessageFilter {
     /// Any message.
@@ -187,49 +241,63 @@ enum MessageFilter {
 }
 
 /// Messages waiting to be delivered to an instance or an external program, alongside with the
-/// instance itself if it is waiting for one of these messages.
+/// threads of the instance that are parked.
 struct Mailbox<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
     /// Public key of the instance or external program owning the mailbox.
     public_key: [u8; 32],
-    /// Messages waiting to be delivered, in order.
-    queue: crossbeam_queue::SegQueue<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-    /// State of the instance or external program owning the mailbox.
-    ///
-    /// In order to avoid missing a wake-up, the instance checks whether [`Mailbox::queue`]
-    /// contains a message that it is waiting for while holding the lock before parking itself, and senders hold the lock while
-    /// pushing to [`Mailbox::queue`], unless they know that the instance isn't parked.
-    /// Nothing is ever pushed to [`Mailbox::queue`] after the switch to
-    /// [`MailboxOwner::Destroyed`].
-    owner: spin::Mutex<MailboxOwner<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+    /// Everything that is modified after the creation of the mailbox.
+    // TODO: do better than a spin::Mutex
+    state: spin::Mutex<MailboxState<TCodeAlloc, TStackAlloc, TMemAlloc>>,
 }
 
-/// See [`Mailbox::owner`].
+/// See [`Mailbox::state`].
+struct MailboxState<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
+    /// Messages waiting to be delivered, in order. Always empty if the owner is
+    /// [`MailboxOwner::Destroyed`].
+    queue: VecDeque<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+    /// Requests delivered to the owner of the mailbox and not answered yet, indexed by public key
+    /// of the sender and request identifier. The value contains the mailbox of the sender of each
+    /// of these requests, in order of delivery, as a sender can use the same identifier multiple
+    /// times. Never contains any empty list. Always empty if the owner is
+    /// [`MailboxOwner::Destroyed`].
+    pending_responses: hashbrown::HashMap<
+        ([u8; 32], u32),
+        VecDeque<Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
+        fnv::FnvBuildHasher,
+    >,
+    /// Instance or external program owning the mailbox.
+    owner: MailboxOwner<TCodeAlloc, TStackAlloc, TMemAlloc>,
+}
+
+/// See [`MailboxState::owner`].
 enum MailboxOwner<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
-    /// The instance owning the mailbox is either in [`Executor::ready`], or being executed, or
-    /// suspended sending a message that hasn't been received yet, in which case it is in the
-    /// [`DeliverySource::Instance`] of this message.
-    Running {
-        /// `true` if [`Executor::terminate_instance`] has been called. The instance must be
-        /// destroyed instead of being run.
-        terminate: bool,
+    /// The mailbox is owned by an instance. The threads that aren't in the lists below are either
+    /// in [`Executor::ready`], or being executed, or suspended sending a message that hasn't been
+    /// received yet, in which case they are in the [`DeliverySource::Thread`] of this message, or
+    /// have returned from their `main` function.
+    Instance {
+        /// Threads that are waiting for a message, ordered by when they have started waiting.
+        /// [`MailboxState::queue`] never contains any message that matches the filter of one of
+        /// these threads, except for messages that didn't fit in the buffer of another thread.
+        message_waiters: VecDeque<(Thread<TCodeAlloc, TStackAlloc, TMemAlloc>, MessageWait)>,
+        /// Threads suspended in a `memory.atomic.wait32` or `memory.atomic.wait64` instruction,
+        /// alongside with the address, ordered by when they have started waiting.
+        // TODO: finding the threads to notify is `O(n)`; this only matters if there are many cores
+        atomic_waiters: VecDeque<(Thread<TCodeAlloc, TStackAlloc, TMemAlloc>, u32)>,
     },
-    /// The instance owning the mailbox is suspended in a call to an imported function of type
-    /// [`ModuleImport::WaitForMessage`], [`ModuleImport::WaitForResponse`], or
-    /// [`ModuleImport::WaitForInterfaceMessage`], and hasn't received any message that matches the
-    /// filter. Its status is always [`ReadyStatus::WaitingForMessage`].
-    Parked(ReadyInstance<TCodeAlloc, TStackAlloc, TMemAlloc>),
     /// The mailbox is owned by an external program.
     External {
         /// `true` if [`RunOutcome::ExternalMessageReady`] must be generated when a message is
-        /// pushed to [`Mailbox::queue`].
+        /// pushed to [`MailboxState::queue`].
         notify: bool,
     },
-    /// The instance or external program owning the mailbox no longer exists. Messages sent to it
-    /// must be discarded, and requests must fail. This state is final.
+    /// The instance or external program owning the mailbox no longer exists, or is an instance
+    /// whose remaining threads must be destroyed instead of being run. Messages sent to it must be
+    /// discarded, and requests must fail. This state is final.
     Destroyed,
 }
 
-/// Entry in [`Mailbox::queue`].
+/// Entry in [`MailboxState::queue`].
 struct PendingDelivery<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
     /// Where the message comes from.
     source: DeliverySource<TCodeAlloc, TStackAlloc, TMemAlloc>,
@@ -239,17 +307,13 @@ struct PendingDelivery<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc:
 
 /// See [`PendingDelivery::source`].
 enum DeliverySource<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
-    /// The message is a request or a notification that has been sent by an instance.
-    Instance {
-        /// Instance that has sent the message. Suspended in a call to an imported function of
+    /// The message is a request or a notification that has been sent by a thread of an instance.
+    Thread {
+        /// Thread that has sent the message. Suspended in a call to an imported function of
         /// type [`ModuleImport::Request`] or [`ModuleImport::Notification`].
-        instance: Instance<TCodeAlloc, TStackAlloc, TMemAlloc>,
-        /// Offset in the linear memory of `instance` of the buffer containing the message.
-        buffer_ptr: u32,
-        /// Size in bytes of the buffer containing the message. The range
-        /// `buffer_ptr..buffer_ptr + buffer_len` is always within the bounds of the linear
-        /// memory of `instance`, as the linear memory can only grow.
-        buffer_len: u32,
+        thread: Thread<TCodeAlloc, TStackAlloc, TMemAlloc>,
+        /// Where the message is.
+        message: ThreadMessage,
     },
     /// The message has been passed to [`Executor::send_external_message`].
     External {
@@ -275,6 +339,22 @@ enum DeliverySource<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Al
     },
 }
 
+/// Message sent by a thread. See [`DeliverySource::Thread`].
+enum ThreadMessage {
+    /// The message is in the linear memory of the thread, which isn't shared, and thus can't be
+    /// modified while the thread is suspended.
+    InMemory {
+        /// Offset in the linear memory of the buffer containing the message.
+        buffer_ptr: u32,
+        /// Size in bytes of the buffer containing the message. The range
+        /// `buffer_ptr..buffer_ptr + buffer_len` is always within the bounds of the linear
+        /// memory, as the linear memory can only grow.
+        buffer_len: u32,
+    },
+    /// Copy of the message, as the other threads might modify the linear memory.
+    Copied(Vec<u8>),
+}
+
 /// Program registered with [`Executor::register_external_program`].
 struct ExternalProgram<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
     /// Interfaces that the external program uses, in no particular order and without duplicates.
@@ -289,29 +369,27 @@ struct ExternalProgram<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc:
     >,
     /// Messages waiting to be delivered to the external program.
     mailbox: Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-    /// Same as [`Instance::pending_responses`].
-    pending_responses: hashbrown::HashMap<
-        ([u8; 32], u32),
-        VecDeque<Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
-        fnv::FnvBuildHasher,
-    >,
 }
 
-/// Instantiated [`Module`].
-struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
-    /// The low-level instance.
+/// Thread of an instance.
+struct Thread<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
+    /// The low-level instance. If the instance has multiple threads, they share their memory.
     vm: low_level_vm::Instance<
         Arc<low_level_vm::Module<TCodeAlloc>>,
         TCodeAlloc,
         TStackAlloc,
         TMemAlloc,
     >,
+    /// Instance that the thread belongs to.
+    instance: Arc<Instance<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+}
+
+/// Instantiated [`Module`]. Shared between all its threads.
+struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
     /// Imported functions of the module, ordered by import index. See [`Module::imports`].
     imports: Arc<[ModuleImport]>,
     /// See [`Module::used_interfaces`].
     used_interfaces: Arc<[[u8; 32]]>,
-    /// Public key of the instance.
-    public_key: [u8; 32],
     /// Mailbox of the instance or external program handling each interface used by the module,
     /// indexed by interface. Doesn't contain the interfaces that are handled by their native
     /// implementation. All the other interfaces used by the module are in this list, which is
@@ -321,124 +399,177 @@ struct Instance<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Alloca
         Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
         fnv::FnvBuildHasher,
     >,
-    /// Messages waiting to be delivered to this instance.
+    /// Messages waiting to be delivered to this instance, and parked threads.
     mailbox: Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-    /// Messages that have been extracted from [`Instance::mailbox`] but not delivered yet, in
-    /// order, either because the instance was waiting for other messages, or because they didn't
-    /// fit in the buffer. They are older than the ones in [`Instance::mailbox`].
-    undelivered: VecDeque<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-    /// Requests delivered to this instance and not answered yet, indexed by public key of the
-    /// sender and request identifier. The value contains the mailbox of the sender of each of
-    /// these requests, in order of delivery, as a sender can use the same identifier multiple
-    /// times. Never contains any empty list.
-    pending_responses: hashbrown::HashMap<
-        ([u8; 32], u32),
-        VecDeque<Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
-        fnv::FnvBuildHasher,
-    >,
+    /// Number of threads that haven't been destroyed yet.
+    num_threads: AtomicUsize,
 }
 
 impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     Executor<TCodeAlloc, TStackAlloc, TMemAlloc>
 {
-    /// Pops an instance from the queue of instances that are ready, and runs it until it parks
-    /// itself, sends a message on an interface implemented natively, returns from its `main`
-    /// function, or fails. In the last two cases, the instance is destroyed.
+    /// Equivalent to calling [`Executor::next_event`], then, if there is no event,
+    /// [`Executor::run_thread`], then [`Executor::next_event`] again.
     ///
-    /// If [`Executor::terminate_instance`] has been called for this instance, it is destroyed
-    /// without being run.
-    ///
-    /// Before that, if an instance that uses an interface implemented natively has been created
-    /// or destroyed, or if an external program has received a message or has sent a message on an
-    /// interface implemented natively, returns the corresponding outcome instead, without running
-    /// any instance.
-    ///
-    /// Returns [`RunOutcome::Idle`] if no instance is ready. Instances become ready again when
-    /// a message is delivered to them, which includes calls to [`Executor::respond_native`].
+    /// Returns [`RunOutcome::Ran`] if a thread has been run and there is no event, or
+    /// [`RunOutcome::Idle`] if there is no event and no thread is ready.
     pub fn run(&self) -> RunOutcome {
-        if let Some(event) = self.host_events.pop() {
+        if let Some(event) = self.next_event() {
             return event;
         }
-
-        let Some(ReadyInstance {
-            mut instance,
-            status,
-        }) = self.ready.pop()
-        else {
+        if !self.run_thread() {
             return RunOutcome::Idle;
+        }
+        self.next_event().unwrap_or(RunOutcome::Ran)
+    }
+
+    /// Returns the next event that the host must handle, if any. Never returns
+    /// [`RunOutcome::Idle`] nor [`RunOutcome::Ran`].
+    ///
+    /// The events that concern a given instance or external program are returned in the order in
+    /// which they have happened. If [`Executor::next_event`] or [`Executor::run`] are called by
+    /// multiple CPU cores at the same time, the host is responsible for preserving this order.
+    #[inline]
+    pub fn next_event(&self) -> Option<RunOutcome> {
+        self.host_events.pop()
+    }
+
+    /// Pops a thread from the queue of threads that are ready, and runs it until it parks itself,
+    /// sends a message, returns from its `main` function, or fails.
+    ///
+    /// When a thread returns from its `main` function, only this thread is destroyed. The instance
+    /// is destroyed once all its threads have returned. When a thread fails, the whole instance is
+    /// destroyed.
+    ///
+    /// If the instance of the thread is being destroyed, either because another thread has failed or
+    /// because [`Executor::terminate_instance`] has been called, the thread is destroyed without
+    /// being run.
+    ///
+    /// Returns `false` if no thread is ready. Threads become ready again when a message is
+    /// delivered to them, which includes calls to [`Executor::respond_native`], or when another
+    /// thread notifies them. See [`ExecutorBuilder::set_threads_waker`].
+    ///
+    /// This function can be called by multiple CPU cores at the same time, in which case they run
+    /// different threads. [`low_level_vm::Builder::build`] describes what is necessary in order for
+    /// a CPU core to run a module that has been compiled by another one.
+    pub fn run_thread(&self) -> bool {
+        let Some(ReadyThread { mut thread, status }) = self.ready.pop() else {
+            return false;
         };
 
         let must_terminate = matches!(
-            *instance.mailbox.owner.lock(),
-            MailboxOwner::Running { terminate: true }
+            thread.instance.mailbox.state.lock().owner,
+            MailboxOwner::Destroyed
         );
         if must_terminate {
-            self.destroy(instance);
-            return RunOutcome::Ran;
+            self.destroy_thread(thread);
+            return true;
         }
 
         let mut outcome = match status {
-            ReadyStatus::NotStarted => instance.vm.call("main", &[]),
-            ReadyStatus::MessageDelivered => instance.vm.resume(None),
-            ReadyStatus::WaitingForMessage {
-                filter,
-                buffer_ptr,
-                buffer_len,
-            } => {
-                // An instance is only pushed with this status if a message that matches the
-                // filter is available, and nothing else than the instance itself pops from its
-                // mailbox.
-                let Some(delivery_index) = instance.find_message(&filter) else {
-                    unreachable!()
+            ReadyStatus::NotStarted { thread_id: None } => thread.vm.call("main", &[]),
+            ReadyStatus::NotStarted {
+                thread_id: Some(thread_id),
+            } => thread
+                .vm
+                .call("main", &[low_level_vm::Value::I32(thread_id.cast_signed())]),
+            ReadyStatus::MessageDelivered => thread.vm.resume(None),
+            ReadyStatus::Notified => thread.vm.resume(Some(low_level_vm::Value::I32(0))),
+            ReadyStatus::WaitingForMessage(wait) => {
+                let Some((unparked, message_len)) = self.receive(thread, wait) else {
+                    return true;
                 };
-
-                let encoded = instance.undelivered[delivery_index].as_delivery();
-                let total_len = encoded.encoded_len();
-                // If the encoded message doesn't fit in a `u32`, it doesn't fit in the buffer
-                // either, and returning `u32::MAX` conveys that.
-                let total_len_u32 = u32::try_from(total_len).unwrap_or(u32::MAX);
-                if total_len_u32 <= buffer_len {
-                    // The buffer is within the bounds of the memory, as checked when the instance
-                    // started waiting, and the memory can only grow.
-                    let Some(destination) = usize::try_from(buffer_ptr).ok().and_then(|ptr| {
-                        instance
-                            .vm
-                            .memory_mut()
-                            .get_mut(ptr..)?
-                            .get_mut(..total_len)
-                    }) else {
-                        unreachable!()
-                    };
-                    let mut written = 0;
-                    encoded.encode_into(|bytes| {
-                        destination[written..][..bytes.len()].copy_from_slice(bytes);
-                        written += bytes.len();
-                    });
-                    let Some(delivery) = instance.undelivered.remove(delivery_index) else {
-                        unreachable!()
-                    };
-                    self.finish_delivery(&mut instance.pending_responses, delivery);
-                }
-
-                instance
+                thread = unparked;
+                thread
                     .vm
-                    .resume(Some(low_level_vm::Value::I32(total_len_u32.cast_signed())))
+                    .resume(Some(low_level_vm::Value::I32(message_len.cast_signed())))
             }
         };
 
         loop {
             match outcome {
                 // TODO: report the error somehow
-                Err(_) | Ok(low_level_vm::RunOutcome::Return(_)) => {
-                    self.destroy(instance);
-                    return RunOutcome::Ran;
+                Err(_) => break,
+                Ok(low_level_vm::RunOutcome::Return(_)) => {
+                    self.destroy_thread(thread);
+                    return true;
+                }
+                Ok(low_level_vm::RunOutcome::MemoryGrow { delta }) => {
+                    let result = match thread.vm.grow_memory(delta) {
+                        // The number of pages is at most 65536, and thus always fits in an `i32`.
+                        Some(old_pages) => {
+                            i32::try_from(old_pages).unwrap_or_else(|_| unreachable!())
+                        }
+                        None => -1,
+                    };
+                    outcome = thread.vm.resume(Some(low_level_vm::Value::I32(result)));
+                }
+                Ok(low_level_vm::RunOutcome::AtomicWait {
+                    address,
+                    expected,
+                    timeout,
+                }) => {
+                    // The executor has no notion of time. Programs that need a timeout must use an
+                    // interface that provides one.
+                    // TODO: support timeouts? this would let programs measure time without having
+                    // access to any interface
+                    // TODO: report the error somehow
+                    if timeout >= 0 {
+                        break;
+                    }
+
+                    let instance = Arc::clone(&thread.instance);
+                    let mut state = instance.mailbox.state.lock();
+                    // The value must be read while the lock is held, as otherwise another thread
+                    // could modify it and execute `memory.atomic.notify` before this thread is
+                    // added to the list.
+                    // The low-level VM only reports valid addresses.
+                    let Some(value) = thread.vm.atomic_load(address, expected) else {
+                        unreachable!()
+                    };
+                    if value == expected {
+                        if let MailboxOwner::Instance { atomic_waiters, .. } = &mut state.owner {
+                            atomic_waiters.push_back((thread, address));
+                        } else {
+                            drop(state);
+                            self.destroy_thread(thread);
+                        }
+                        return true;
+                    }
+                    drop(state);
+                    outcome = thread.vm.resume(Some(low_level_vm::Value::I32(1)));
+                }
+                Ok(low_level_vm::RunOutcome::AtomicNotify { address, count }) => {
+                    let mut num_notified = 0u32;
+                    if let MailboxOwner::Instance { atomic_waiters, .. } =
+                        &mut thread.instance.mailbox.state.lock().owner
+                    {
+                        while num_notified < count
+                            && let Some(index) = atomic_waiters
+                                .iter()
+                                .position(|(_, waited)| *waited == address)
+                        {
+                            let Some((notified, _)) = atomic_waiters.remove(index) else {
+                                unreachable!()
+                            };
+                            self.ready.push(ReadyThread {
+                                thread: notified,
+                                status: ReadyStatus::Notified,
+                            });
+                            self.threads_waker.wake_by_ref();
+                            num_notified += 1;
+                        }
+                    }
+                    outcome = thread
+                        .vm
+                        .resume(Some(low_level_vm::Value::I32(num_notified.cast_signed())));
                 }
                 Ok(low_level_vm::RunOutcome::ImportCall { import, args }) => {
                     // The low-level VM only reports imports that exist in the module, and
-                    // `instance.imports` contains all the imports of the module.
+                    // `imports` contains all the imports of the module.
                     let import = usize::try_from(import)
                         .ok()
-                        .and_then(|import| instance.imports.get(import))
+                        .and_then(|import| thread.instance.imports.get(import))
                         .copied()
                         .unwrap_or_else(|| unreachable!());
                     // The parameters of all the imports are only `i32`s and end with a pointer
@@ -453,75 +584,70 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                     };
                     let buffer_ptr = buffer_ptr.cast_unsigned();
                     let buffer_len = buffer_len.cast_unsigned();
-                    // TODO: report the error somehow
-                    let Some(buffer) = usize::try_from(buffer_ptr)
-                        .ok()
-                        .zip(usize::try_from(buffer_len).ok())
-                        .and_then(|(ptr, len)| instance.vm.memory().get(ptr..)?.get(..len))
-                    else {
-                        self.destroy(instance);
-                        return RunOutcome::Ran;
-                    };
+
                     match import {
                         ModuleImport::Request { interface }
-                            if !instance.interface_handlers.contains_key(&interface) =>
-                        {
-                            let [low_level_vm::Value::I32(id)] = *extra_args else {
-                                unreachable!()
-                            };
-                            let outcome = RunOutcome::NativeRequest {
-                                interface,
-                                sender: instance.public_key,
-                                id: id.cast_unsigned(),
-                                message: buffer.to_vec(),
-                            };
-                            self.ready.push(ReadyInstance {
-                                instance,
-                                status: ReadyStatus::MessageDelivered,
-                            });
-                            return outcome;
-                        }
-                        ModuleImport::Notification { interface }
-                            if !instance.interface_handlers.contains_key(&interface) =>
-                        {
-                            let outcome = RunOutcome::NativeNotification {
-                                interface,
-                                sender: instance.public_key,
-                                message: buffer.to_vec(),
-                            };
-                            self.ready.push(ReadyInstance {
-                                instance,
-                                status: ReadyStatus::MessageDelivered,
-                            });
-                            return outcome;
-                        }
-                        ModuleImport::Request { interface }
                         | ModuleImport::Notification { interface } => {
-                            let mailbox = Arc::clone(
-                                instance
-                                    .interface_handlers
-                                    .get(&interface)
-                                    .unwrap_or_else(|| unreachable!()),
-                            );
-                            let kind = match *extra_args {
-                                [low_level_vm::Value::I32(id)] => DeliveryKind::Request {
-                                    interface,
-                                    id: id.cast_unsigned(),
-                                },
-                                [] => DeliveryKind::Notification { interface },
+                            // TODO: report the error somehow
+                            let Some(message) = thread.vm.read_memory(buffer_ptr, buffer_len)
+                            else {
+                                break;
+                            };
+                            let id = match *extra_args {
+                                [low_level_vm::Value::I32(id)] => Some(id.cast_unsigned()),
+                                [] => None,
                                 _ => unreachable!(),
                             };
-                            self.deliver(
-                                &mailbox,
-                                PendingDelivery {
-                                    source: DeliverySource::Instance {
-                                        instance,
-                                        buffer_ptr,
-                                        buffer_len,
+
+                            let Some(handler) = thread
+                                .instance
+                                .interface_handlers
+                                .get(&interface)
+                                .map(Arc::clone)
+                            else {
+                                // The interface is implemented natively.
+                                let sender = thread.instance.mailbox.public_key;
+                                let message = message.into_owned();
+                                self.host_events.push(match id {
+                                    Some(id) => RunOutcome::NativeRequest {
+                                        interface,
+                                        sender,
+                                        id,
+                                        message,
                                     },
-                                    kind,
+                                    None => RunOutcome::NativeNotification {
+                                        interface,
+                                        sender,
+                                        message,
+                                    },
+                                });
+                                self.events_waker.wake_by_ref();
+                                self.ready.push(ReadyThread {
+                                    thread,
+                                    status: ReadyStatus::MessageDelivered,
+                                });
+                                self.threads_waker.wake_by_ref();
+                                return true;
+                            };
+
+                            let message = match message {
+                                Cow::Borrowed(_) => ThreadMessage::InMemory {
+                                    buffer_ptr,
+                                    buffer_len,
+                                },
+                                Cow::Owned(message) => ThreadMessage::Copied(message),
+                            };
+                            self.deliver(
+                                &handler,
+                                PendingDelivery {
+                                    source: DeliverySource::Thread { thread, message },
+                                    kind: match id {
+                                        Some(id) => DeliveryKind::Request { interface, id },
+                                        None => DeliveryKind::Notification { interface },
+                                    },
                                 },
                             );
+                            return true;
                         }
                         ModuleImport::Respond => {
                             let [
@@ -532,59 +658,69 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                                 unreachable!()
                             };
                             let id = id.cast_unsigned();
-                            let Some(requester) = usize::try_from(requester_ptr.cast_unsigned())
-                                .ok()
-                                .and_then(|ptr| instance.vm.memory().get(ptr..)?.get(..32))
-                            else {
-                                // TODO: report the error somehow
-                                self.destroy(instance);
-                                return RunOutcome::Ran;
-                            };
-                            let requester =
-                                <[u8; 32]>::try_from(requester).unwrap_or_else(|_| unreachable!());
-
-                            // Only requests that have been delivered and not answered yet can be
-                            // answered.
-                            let hashbrown::hash_map::Entry::Occupied(mut entry) =
-                                instance.pending_responses.entry((requester, id))
-                            else {
-                                // TODO: report the error somehow
-                                self.destroy(instance);
-                                return RunOutcome::Ran;
-                            };
-                            let mailbox = entry
-                                .get_mut()
-                                .pop_front()
-                                .unwrap_or_else(|| unreachable!());
-                            if entry.get().is_empty() {
-                                entry.remove();
-                            }
-
-                            // The response is copied, so that the instance doesn't have to wait for
+                            // The response is copied, so that the thread doesn't have to wait for
                             // the requester to receive it. Otherwise, the two instances would wait
                             // for each other if the requester is itself suspended sending another
                             // message to this instance.
+                            // TODO: report the error somehow
+                            let (Some(response), Some(requester)) = (
+                                thread.vm.read_memory(buffer_ptr, buffer_len),
+                                thread.vm.read_memory(requester_ptr.cast_unsigned(), 32),
+                            ) else {
+                                break;
+                            };
+                            let response = response.into_owned();
+                            let requester = <[u8; 32]>::try_from(&requester[..])
+                                .unwrap_or_else(|_| unreachable!());
+
+                            // Only requests that have been delivered and not answered yet can be
+                            // answered. The lock is released at the end of the block, before
+                            // delivering the response.
+                            let mailbox = {
+                                let mut state = thread.instance.mailbox.state.lock();
+                                let hashbrown::hash_map::Entry::Occupied(mut entry) =
+                                    state.pending_responses.entry((requester, id))
+                                else {
+                                    // TODO: report the error somehow
+                                    break;
+                                };
+                                let mailbox = entry
+                                    .get_mut()
+                                    .pop_front()
+                                    .unwrap_or_else(|| unreachable!());
+                                if entry.get().is_empty() {
+                                    entry.remove();
+                                }
+                                mailbox
+                            };
+
                             // If the requester has been destroyed, the response is discarded.
                             if let Some(mailbox) = mailbox.upgrade() {
                                 self.deliver(
                                     &mailbox,
                                     PendingDelivery {
                                         source: DeliverySource::Host {
-                                            sender_public_key: instance.public_key,
-                                            message: buffer.to_vec(),
+                                            sender_public_key: thread.instance.mailbox.public_key,
+                                            message: response,
                                         },
                                         kind: DeliveryKind::Response { id },
                                     },
                                 );
                             }
-                            self.ready.push(ReadyInstance {
-                                instance,
+                            self.ready.push(ReadyThread {
+                                thread,
                                 status: ReadyStatus::MessageDelivered,
                             });
+                            self.threads_waker.wake_by_ref();
+                            return true;
                         }
                         ModuleImport::WaitForMessage
                         | ModuleImport::WaitForResponse
                         | ModuleImport::WaitForInterfaceMessage => {
+                            // TODO: report the error somehow
+                            if !thread.vm.is_in_bounds(buffer_ptr, buffer_len) {
+                                break;
+                            }
                             let filter = match (import, extra_args) {
                                 (ModuleImport::WaitForMessage, []) => MessageFilter::Any,
                                 (ModuleImport::WaitForResponse, [low_level_vm::Value::I32(id)]) => {
@@ -596,56 +732,120 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                                     ModuleImport::WaitForInterfaceMessage,
                                     [low_level_vm::Value::I32(interface_ptr)],
                                 ) => {
+                                    // TODO: report the error somehow
                                     let Some(interface) =
-                                        usize::try_from(interface_ptr.cast_unsigned())
-                                            .ok()
-                                            .and_then(|ptr| {
-                                                instance.vm.memory().get(ptr..)?.get(..32)
-                                            })
+                                        thread.vm.read_memory(interface_ptr.cast_unsigned(), 32)
                                     else {
-                                        // TODO: report the error somehow
-                                        self.destroy(instance);
-                                        return RunOutcome::Ran;
+                                        break;
                                     };
                                     MessageFilter::Interface {
-                                        interface: <[u8; 32]>::try_from(interface)
+                                        interface: <[u8; 32]>::try_from(&interface[..])
                                             .unwrap_or_else(|_| unreachable!()),
                                     }
                                 }
                                 _ => unreachable!(),
                             };
 
-                            let mailbox = Arc::clone(&instance.mailbox);
-                            let mut owner = mailbox.owner.lock();
-                            let status = ReadyStatus::WaitingForMessage {
+                            let wait = MessageWait {
                                 filter,
                                 buffer_ptr,
                                 buffer_len,
                             };
-                            // If the instance must terminate, the next call to `run` destroys it.
-                            if !matches!(*owner, MailboxOwner::Running { terminate: true })
-                                && instance.find_message(&filter).is_none()
+                            let instance = Arc::clone(&thread.instance);
+                            let mut state = instance.mailbox.state.lock();
+                            let has_message = state
+                                .queue
+                                .iter()
+                                .any(|delivery| delivery.matches(&wait.filter));
+                            if !has_message
+                                && let MailboxOwner::Instance {
+                                    message_waiters, ..
+                                } = &mut state.owner
                             {
-                                *owner = MailboxOwner::Parked(ReadyInstance { instance, status });
+                                message_waiters.push_back((thread, wait));
                             } else {
-                                self.ready.push(ReadyInstance { instance, status });
+                                // If there is a message, the thread goes back to the end of the
+                                // queue, so that the other threads get a chance to run.
+                                // If the instance is being destroyed, the thread will be as well.
+                                self.ready.push(ReadyThread {
+                                    thread,
+                                    status: ReadyStatus::WaitingForMessage(wait),
+                                });
+                                self.threads_waker.wake_by_ref();
                             }
+                            return true;
                         }
                     }
-                    return RunOutcome::Ran;
-                }
-                Ok(low_level_vm::RunOutcome::MemoryGrow { delta }) => {
-                    let result = match instance.vm.grow_memory(delta) {
-                        // The number of pages is at most 65536, and thus always fits in an `i32`.
-                        Some(old_pages) => {
-                            i32::try_from(old_pages).unwrap_or_else(|_| unreachable!())
-                        }
-                        None => -1,
-                    };
-                    outcome = instance.vm.resume(Some(low_level_vm::Value::I32(result)));
                 }
             }
         }
+
+        // Reached if the thread has failed.
+        self.terminate(&thread.instance.mailbox);
+        self.destroy_thread(thread);
+        true
+    }
+
+    /// Writes the oldest message that matches the filter to the memory of the given thread, and
+    /// returns the thread and the size of the message. If the message doesn't fit in the buffer,
+    /// nothing is written and the message stays in the queue.
+    ///
+    /// If there is no such message, the thread is parked and `None` is returned.
+    fn receive(
+        &self,
+        mut thread: Thread<TCodeAlloc, TStackAlloc, TMemAlloc>,
+        wait: MessageWait,
+    ) -> Option<(Thread<TCodeAlloc, TStackAlloc, TMemAlloc>, u32)> {
+        let instance = Arc::clone(&thread.instance);
+        let mut state = instance.mailbox.state.lock();
+
+        let Some(index) = state
+            .queue
+            .iter()
+            .position(|delivery| delivery.matches(&wait.filter))
+        else {
+            if let MailboxOwner::Instance {
+                message_waiters, ..
+            } = &mut state.owner
+            {
+                message_waiters.push_back((thread, wait));
+            } else {
+                drop(state);
+                self.destroy_thread(thread);
+            }
+            return None;
+        };
+
+        // If the encoded message doesn't fit in a `u32`, it doesn't fit in the buffer either, and
+        // returning `u32::MAX` conveys that.
+        let encoded_len = state.queue[index].as_delivery().encoded_len();
+        let encoded_len_u32 = u32::try_from(encoded_len).unwrap_or(u32::MAX);
+        if encoded_len_u32 > wait.buffer_len {
+            return Some((thread, encoded_len_u32));
+        }
+
+        let Some(delivery) = state.queue.remove(index) else {
+            unreachable!()
+        };
+        // This is done before releasing the lock, so that the request fails if the instance is
+        // destroyed by another thread in the meantime.
+        state.add_pending_response(&delivery);
+        drop(state);
+
+        let mut address = wait.buffer_ptr;
+        delivery.as_delivery().encode_into(|bytes| {
+            // The buffer is within the bounds of the memory, as checked when the thread started
+            // waiting, and the memory can only grow.
+            thread
+                .vm
+                .write_memory(address, bytes)
+                .unwrap_or_else(|| unreachable!());
+            // Can only overflow after the last byte of the address space has been written.
+            address =
+                address.wrapping_add(u32::try_from(bytes.len()).unwrap_or_else(|_| unreachable!()));
+        });
+        self.resume_sender(delivery);
+        Some((thread, encoded_len_u32))
     }
 
     /// Delivers a response to a request that the instance whose public key is `requester` has
@@ -684,8 +884,8 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         );
     }
 
-    /// Pushes a message to the queue of the given mailbox, and marks the instance owning this
-    /// mailbox as ready if it is waiting for this message.
+    /// Pushes a message to the queue of the given mailbox, and marks one of the threads that are
+    /// waiting for this message, if any, as ready.
     ///
     /// If the mailbox is owned by an external program, [`RunOutcome::ExternalMessageReady`] is
     /// generated if necessary.
@@ -697,208 +897,124 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         mailbox: &Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>,
         delivery: PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>,
     ) {
-        let mut owner = mailbox.owner.lock();
-
-        if let MailboxOwner::Destroyed = *owner {
-            drop(owner);
-            self.fail_delivery(&mailbox.public_key, delivery);
-            return;
-        }
-
-        let is_waited_for = match &*owner {
-            MailboxOwner::Parked(ReadyInstance {
-                status: ReadyStatus::WaitingForMessage { filter, .. },
-                ..
-            }) => delivery.matches(filter),
-            _ => false,
-        };
-
-        mailbox.queue.push(delivery);
-        match &mut *owner {
-            MailboxOwner::Running { .. } => {}
-            MailboxOwner::Parked(_) if !is_waited_for => {}
-            MailboxOwner::Parked(_) => {
-                let MailboxOwner::Parked(parked) =
-                    core::mem::replace(&mut *owner, MailboxOwner::Running { terminate: false })
-                else {
-                    unreachable!()
-                };
-                self.ready.push(parked);
+        let mut state = mailbox.state.lock();
+        match &mut state.owner {
+            MailboxOwner::Destroyed => {
+                drop(state);
+                self.fail_delivery(&mailbox.public_key, delivery);
+                return;
+            }
+            MailboxOwner::Instance {
+                message_waiters, ..
+            } => {
+                if let Some((thread, wait)) = message_waiters
+                    .iter()
+                    .position(|(_, wait)| delivery.matches(&wait.filter))
+                    .and_then(|index| message_waiters.remove(index))
+                {
+                    self.ready.push(ReadyThread {
+                        thread,
+                        status: ReadyStatus::WaitingForMessage(wait),
+                    });
+                    self.threads_waker.wake_by_ref();
+                }
             }
             MailboxOwner::External { notify } => {
                 if core::mem::replace(notify, false) {
                     self.host_events.push(RunOutcome::ExternalMessageReady {
                         program: mailbox.public_key,
                     });
+                    self.events_waker.wake_by_ref();
                 }
             }
-            // Checked above.
-            MailboxOwner::Destroyed => unreachable!(),
         }
+        // The thread or the host that has been woken up needs the lock in order to access the
+        // queue, and thus necessarily sees the message.
+        state.queue.push_back(delivery);
     }
 
-    /// Must be called after a message has been copied to its recipient, whose requests waiting
-    /// for an answer are `pending_responses`.
-    ///
-    /// If the message is a request, it is added to `pending_responses`. If the message has been
-    /// sent by an instance, this instance continues its execution.
-    fn finish_delivery(
-        &self,
-        pending_responses: &mut hashbrown::HashMap<
-            ([u8; 32], u32),
-            VecDeque<Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
-            fnv::FnvBuildHasher,
-        >,
-        delivery: PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>,
-    ) {
-        if let DeliveryKind::Request { id, .. } = delivery.kind {
-            let sender = match &delivery.source {
-                DeliverySource::Instance { instance, .. } => &instance.mailbox,
-                DeliverySource::External { sender, .. } => sender,
-                // The host never sends requests.
-                DeliverySource::Host { .. } => unreachable!(),
-            };
-            pending_responses
-                .entry((sender.public_key, id))
-                .or_default()
-                .push_back(Arc::downgrade(sender));
-        }
-
-        if let DeliverySource::Instance { instance, .. } = delivery.source {
-            self.ready.push(ReadyInstance {
-                instance,
+    /// Must be called after a message has been copied to its recipient. If the message has been
+    /// sent by a thread, this thread continues its execution.
+    fn resume_sender(&self, delivery: PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>) {
+        if let DeliverySource::Thread { thread, .. } = delivery.source {
+            self.ready.push(ReadyThread {
+                thread,
                 status: ReadyStatus::MessageDelivered,
             });
+            self.threads_waker.wake_by_ref();
         }
     }
 
     /// Discards a message sent to the instance or external program whose public key is
     /// `recipient`, which no longer exists.
     ///
-    /// If the message has been sent by an instance, this instance continues its execution. If it
+    /// If the message has been sent by a thread, this thread continues its execution. If it
     /// is a request, [`DeliveryKind::HandlerTerminated`] is additionally delivered to its sender.
     fn fail_delivery(
         &self,
         recipient: &[u8; 32],
         delivery: PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>,
     ) {
-        let failure = if let DeliveryKind::Request { id, .. } = delivery.kind {
-            Some(PendingDelivery {
-                source: DeliverySource::Host {
-                    sender_public_key: *recipient,
-                    message: Vec::new(),
+        if let DeliveryKind::Request { id, .. } = delivery.kind
+            && let Some(sender) = delivery.sender_mailbox()
+        {
+            self.deliver(
+                sender,
+                PendingDelivery {
+                    source: DeliverySource::Host {
+                        sender_public_key: *recipient,
+                        message: Vec::new(),
+                    },
+                    kind: DeliveryKind::HandlerTerminated { id },
                 },
-                kind: DeliveryKind::HandlerTerminated { id },
-            })
-        } else {
-            None
-        };
-
-        match delivery.source {
-            DeliverySource::Instance { instance, .. } => {
-                if let Some(failure) = failure {
-                    // The sender is suspended in the call that sends the request, and thus isn't
-                    // parked.
-                    instance.mailbox.queue.push(failure);
-                }
-                self.ready.push(ReadyInstance {
-                    instance,
-                    status: ReadyStatus::MessageDelivered,
-                });
-            }
-            DeliverySource::External { sender, .. } => {
-                if let Some(failure) = failure {
-                    self.deliver(&sender, failure);
-                }
-            }
-            DeliverySource::Host { .. } => {}
+            );
         }
+        self.resume_sender(delivery);
     }
 
     /// Makes the instance whose public key is `public_key` terminate, no matter what it is doing.
-    /// This has the same consequences as if its execution had failed.
+    /// This has the same consequences as if the execution of one of its threads had failed.
     ///
-    /// The instance is destroyed by a later call to [`Executor::run`], and doesn't execute any code
-    /// in the meantime, except if it is currently being run by a different thread. If the instance
-    /// is suspended sending a message to another instance or to an external program, it is only
-    /// destroyed once this message has been received, or once the recipient has terminated.
+    /// The messages waiting to be delivered to the instance are immediately discarded, and the
+    /// requests that it hasn't answered immediately fail. Its threads are destroyed by later calls
+    /// to [`Executor::run_thread`], and don't execute any code in the meantime, except for the ones
+    /// that are currently being run by a different CPU core. A thread that is suspended sending a
+    /// message to another instance or to an external program is only destroyed once this message has
+    /// been received, or once the recipient has terminated. The instance is destroyed once all its
+    /// threads are.
     ///
     /// Does nothing if there is no such instance, or if it is an external program.
     pub fn terminate_instance(&self, public_key: &[u8; 32]) {
         let Some(mailbox) = self.mailboxes.lock().get(public_key).map(Arc::clone) else {
             return;
         };
-
-        let mut owner = mailbox.owner.lock();
-        match &mut *owner {
-            MailboxOwner::Running { terminate } => *terminate = true,
-            MailboxOwner::Parked(_) => {
-                let MailboxOwner::Parked(parked) =
-                    core::mem::replace(&mut *owner, MailboxOwner::Running { terminate: true })
-                else {
-                    unreachable!()
-                };
-                self.ready.push(parked);
-            }
-            MailboxOwner::External { .. } | MailboxOwner::Destroyed => {}
+        let is_external = matches!(mailbox.state.lock().owner, MailboxOwner::External { .. });
+        if !is_external {
+            self.terminate(&mailbox);
         }
     }
 
-    /// Destroys the given instance.
+    /// Switches the given mailbox to [`MailboxOwner::Destroyed`]. The messages waiting to be
+    /// delivered to it are discarded, and the threads that have sent them continue their execution.
+    /// All the requests sent to it and not answered yet fail with
+    /// [`DeliveryKind::HandlerTerminated`].
     ///
-    /// The messages waiting to be delivered to it are discarded, and the instances that have
-    /// sent them continue their execution. All the requests sent to it and that it hasn't
-    /// answered fail with [`DeliveryKind::HandlerTerminated`]. The handlers of the interfaces it
-    /// uses are notified with [`DeliveryKind::UserTerminated`] or
-    /// [`RunOutcome::NativeUserTerminated`].
-    fn destroy(&self, instance: Instance<TCodeAlloc, TStackAlloc, TMemAlloc>) {
-        let Instance {
-            vm,
-            used_interfaces,
-            interface_handlers,
-            mailbox,
-            undelivered,
-            pending_responses,
-            ..
-        } = instance;
+    /// If the mailbox is owned by an instance, its parked threads are marked as ready, in order for
+    /// them to be destroyed.
+    ///
+    /// Does nothing if the owner of the mailbox is already destroyed.
+    fn terminate(&self, mailbox: &Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>) {
+        // The lock is released at the end of the block.
+        let (queue, pending_responses, owner) = {
+            let mut state = mailbox.state.lock();
+            (
+                core::mem::take(&mut state.queue),
+                core::mem::take(&mut state.pending_responses),
+                core::mem::replace(&mut state.owner, MailboxOwner::Destroyed),
+            )
+        };
 
-        // The memory of the instance is no longer needed.
-        drop(vm);
-
-        self.terminate(
-            &used_interfaces,
-            &interface_handlers,
-            &mailbox,
-            undelivered,
-            pending_responses,
-        );
-    }
-
-    /// Common implementation of [`Executor::destroy`] and
-    /// [`Executor::unregister_external_program`]. The parameters are the properties of the
-    /// instance or external program.
-    fn terminate(
-        &self,
-        used_interfaces: &[[u8; 32]],
-        interface_handlers: &hashbrown::HashMap<
-            [u8; 32],
-            Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-            fnv::FnvBuildHasher,
-        >,
-        mailbox: &Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>,
-        undelivered: VecDeque<PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>>,
-        pending_responses: hashbrown::HashMap<
-            ([u8; 32], u32),
-            VecDeque<Weak<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>>,
-            fnv::FnvBuildHasher,
-        >,
-    ) {
-        // Nothing can be pushed to the queue anymore after this. See `Mailbox::owner`.
-        *mailbox.owner.lock() = MailboxOwner::Destroyed;
-        for delivery in undelivered
-            .into_iter()
-            .chain(core::iter::from_fn(|| mailbox.queue.pop()))
-        {
+        for delivery in queue {
             self.fail_delivery(&mailbox.public_key, delivery);
         }
 
@@ -918,6 +1034,59 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             }
         }
 
+        if let MailboxOwner::Instance {
+            message_waiters,
+            atomic_waiters,
+        } = owner
+        {
+            for thread in message_waiters
+                .into_iter()
+                .map(|(thread, _)| thread)
+                .chain(atomic_waiters.into_iter().map(|(thread, _)| thread))
+            {
+                self.ready.push(ReadyThread {
+                    thread,
+                    // Doesn't matter, as the thread isn't going to be run.
+                    status: ReadyStatus::MessageDelivered,
+                });
+                self.threads_waker.wake_by_ref();
+            }
+        }
+    }
+
+    /// Destroys the given thread. If it was the last thread of its instance, the instance is
+    /// destroyed as well.
+    fn destroy_thread(&self, thread: Thread<TCodeAlloc, TStackAlloc, TMemAlloc>) {
+        let Thread { vm, instance } = thread;
+        // The memory of the thread is no longer needed.
+        drop(vm);
+
+        // All the messages sent by the threads must have been delivered before the end of the
+        // instance is reported, hence the ordering.
+        if instance.num_threads.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.terminate(&instance.mailbox);
+            self.unregister(
+                &instance.used_interfaces,
+                &instance.interface_handlers,
+                &instance.mailbox,
+            );
+        }
+    }
+
+    /// Must be called after [`Executor::terminate`], once the instance or external program can't
+    /// send any message anymore. Notifies the handlers of the interfaces it uses with
+    /// [`DeliveryKind::UserTerminated`] or [`RunOutcome::NativeUserTerminated`], then makes its
+    /// public key available again.
+    fn unregister(
+        &self,
+        used_interfaces: &[[u8; 32]],
+        interface_handlers: &hashbrown::HashMap<
+            [u8; 32],
+            Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>,
+            fnv::FnvBuildHasher,
+        >,
+        mailbox: &Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>,
+    ) {
         for interface in used_interfaces {
             match interface_handlers.get(interface) {
                 Some(handler) => self.deliver(
@@ -932,10 +1101,13 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 ),
                 // Interfaces without a handler are always implemented natively, as checked when
                 // the instance or external program was created.
-                None => self.host_events.push(RunOutcome::NativeUserTerminated {
-                    interface: *interface,
-                    user: mailbox.public_key,
-                }),
+                None => {
+                    self.host_events.push(RunOutcome::NativeUserTerminated {
+                        interface: *interface,
+                        user: mailbox.public_key,
+                    });
+                    self.events_waker.wake_by_ref();
+                }
             }
         }
 
@@ -1005,8 +1177,11 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
 
         let mailbox = Arc::new(Mailbox {
             public_key,
-            queue: crossbeam_queue::SegQueue::new(),
-            owner: spin::Mutex::new(MailboxOwner::External { notify: true }),
+            state: spin::Mutex::new(MailboxState {
+                queue: VecDeque::new(),
+                pending_responses: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
+                owner: MailboxOwner::External { notify: true },
+            }),
         });
         mailboxes.insert(public_key, Arc::clone(&mailbox));
 
@@ -1025,10 +1200,13 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         kind: DeliveryKind::UserConnected,
                     },
                 ),
-                None => self.host_events.push(RunOutcome::NativeUserConnected {
-                    interface: *interface,
-                    user: public_key,
-                }),
+                None => {
+                    self.host_events.push(RunOutcome::NativeUserConnected {
+                        interface: *interface,
+                        user: public_key,
+                    });
+                    self.events_waker.wake_by_ref();
+                }
             }
         }
         external_programs.insert(
@@ -1037,7 +1215,6 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 used_interfaces,
                 interface_handlers: handlers,
                 mailbox,
-                pending_responses: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
             },
         );
 
@@ -1057,19 +1234,13 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             used_interfaces,
             interface_handlers,
             mailbox,
-            pending_responses,
         }) = self.external_programs.lock().remove(public_key)
         else {
             return;
         };
 
-        self.terminate(
-            &used_interfaces,
-            &interface_handlers,
-            &mailbox,
-            VecDeque::new(),
-            pending_responses,
-        );
+        self.terminate(&mailbox);
+        self.unregister(&used_interfaces, &interface_handlers, &mailbox);
     }
 
     /// Returns the next message delivered to the given external program, in the format described
@@ -1080,20 +1251,21 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// return [`RunOutcome::ExternalMessageReady`]. Also returns `None` if there is no such
     /// external program.
     pub fn next_external_message(&self, public_key: &[u8; 32]) -> Option<Vec<u8>> {
-        let mut external_programs = self.external_programs.lock();
-        let program = external_programs.get_mut(public_key)?;
+        let external_programs = self.external_programs.lock();
+        let program = external_programs.get(public_key)?;
 
-        let mut owner = program.mailbox.owner.lock();
-        let Some(delivery) = program.mailbox.queue.pop() else {
-            *owner = MailboxOwner::External { notify: true };
+        let mut state = program.mailbox.state.lock();
+        let Some(delivery) = state.queue.pop_front() else {
+            state.owner = MailboxOwner::External { notify: true };
             return None;
         };
-        drop(owner);
+        state.add_pending_response(&delivery);
+        drop(state);
 
         let encoded = delivery.as_delivery();
         let mut message = Vec::with_capacity(encoded.encoded_len());
         encoded.encode_into(|bytes| message.extend_from_slice(bytes));
-        self.finish_delivery(&mut program.pending_responses, delivery);
+        self.resume_sender(delivery);
         Some(message)
     }
 
@@ -1120,8 +1292,8 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         requester: Option<&[u8; 32]>,
         message: Delivery<'_>,
     ) -> Result<(), SendExternalMessageError> {
-        let mut external_programs = self.external_programs.lock();
-        let Some(program) = external_programs.get_mut(message.sender_public_key) else {
+        let external_programs = self.external_programs.lock();
+        let Some(program) = external_programs.get(message.sender_public_key) else {
             return Err(SendExternalMessageError::UnknownSender);
         };
 
@@ -1155,6 +1327,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                                 }
                             },
                         );
+                        self.events_waker.wake_by_ref();
                         return Ok(());
                     }
                 }
@@ -1166,8 +1339,9 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                 DeliveryKind::Response { id } | DeliveryKind::HandlerTerminated { id },
                 Some(requester),
             ) => {
+                let mut state = program.mailbox.state.lock();
                 let hashbrown::hash_map::Entry::Occupied(mut entry) =
-                    program.pending_responses.entry((*requester, id))
+                    state.pending_responses.entry((*requester, id))
                 else {
                     return Err(SendExternalMessageError::NoSuchRequest);
                 };
@@ -1204,38 +1378,39 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
 }
 
 impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
-    Instance<TCodeAlloc, TStackAlloc, TMemAlloc>
+    MailboxState<TCodeAlloc, TStackAlloc, TMemAlloc>
 {
-    /// Returns the index within [`Instance::undelivered`] of the oldest message that matches the
-    /// filter, or `None` if there isn't any.
-    ///
-    /// Moves messages from [`Instance::mailbox`] to [`Instance::undelivered`] until one of them
-    /// matches the filter.
-    fn find_message(&mut self, filter: &MessageFilter) -> Option<usize> {
-        if let Some(index) = self
-            .undelivered
-            .iter()
-            .position(|delivery| delivery.matches(filter))
-        {
-            return Some(index);
+    /// Must be called when a message is removed from the queue in order to be received. If the
+    /// message is a request, adds it to [`MailboxState::pending_responses`].
+    fn add_pending_response(
+        &mut self,
+        delivery: &PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>,
+    ) {
+        if let DeliveryKind::Request { id, .. } = delivery.kind {
+            // The host never sends requests.
+            let sender = delivery.sender_mailbox().unwrap_or_else(|| unreachable!());
+            self.pending_responses
+                .entry((sender.public_key, id))
+                .or_default()
+                .push_back(Arc::downgrade(sender));
         }
-
-        while let Some(delivery) = self.mailbox.queue.pop() {
-            let matches = delivery.matches(filter);
-            self.undelivered.push_back(delivery);
-            if matches {
-                return Some(self.undelivered.len() - 1);
-            }
-        }
-
-        None
     }
 }
 
 impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     PendingDelivery<TCodeAlloc, TStackAlloc, TMemAlloc>
 {
-    /// Returns `true` if an instance that is waiting for the messages described by the filter must
+    /// Returns the mailbox of the instance or external program that has sent the message, or `None`
+    /// if it has been sent by the host.
+    fn sender_mailbox(&self) -> Option<&Arc<Mailbox<TCodeAlloc, TStackAlloc, TMemAlloc>>> {
+        match &self.source {
+            DeliverySource::Thread { thread, .. } => Some(&thread.instance.mailbox),
+            DeliverySource::External { sender, .. } => Some(sender),
+            DeliverySource::Host { .. } => None,
+        }
+    }
+
+    /// Returns `true` if a thread that is waiting for the messages described by the filter must
     /// receive this message.
     fn matches(&self, filter: &MessageFilter) -> bool {
         match (filter, self.kind) {
@@ -1262,20 +1437,27 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// Returns the message in the form that its recipient must receive.
     fn as_delivery(&self) -> Delivery<'_> {
         let (sender_public_key, message) = match &self.source {
-            // The range is within the bounds of the memory of the sender, as it has been checked
-            // when the sender sent the message and the memory can only grow.
-            DeliverySource::Instance {
-                instance,
-                buffer_ptr,
-                buffer_len,
-            } => (
-                &instance.public_key,
-                usize::try_from(*buffer_ptr)
-                    .ok()
-                    .zip(usize::try_from(*buffer_len).ok())
-                    .and_then(|(ptr, len)| instance.vm.memory().get(ptr..)?.get(..len))
-                    .unwrap_or_else(|| unreachable!()),
-            ),
+            DeliverySource::Thread {
+                thread,
+                message:
+                    ThreadMessage::InMemory {
+                        buffer_ptr,
+                        buffer_len,
+                    },
+            } => {
+                // The range is within the bounds of the memory of the sender, as it has been checked
+                // when the sender sent the message and the memory can only grow. The memory isn't
+                // shared, and thus isn't copied.
+                let Some(Cow::Borrowed(message)) = thread.vm.read_memory(*buffer_ptr, *buffer_len)
+                else {
+                    unreachable!()
+                };
+                (&thread.instance.mailbox.public_key, message)
+            }
+            DeliverySource::Thread {
+                thread,
+                message: ThreadMessage::Copied(message),
+            } => (&thread.instance.mailbox.public_key, &message[..]),
             DeliverySource::External { sender, message } => (&sender.public_key, &message[..]),
             DeliverySource::Host {
                 sender_public_key,
@@ -1360,13 +1542,12 @@ impl fmt::Display for SendExternalMessageError {
     }
 }
 
-/// Outcome of [`Executor::run`].
+/// Outcome of [`Executor::run`], or event returned by [`Executor::next_event`].
 #[derive(Debug)]
 pub enum RunOutcome {
-    /// No instance was ready.
+    /// No thread was ready.
     Idle,
-    /// An instance has run, and has parked itself, returned from its `main` function, or
-    /// failed.
+    /// A thread has run, and has parked itself, returned from its `main` function, or failed.
     Ran,
     /// An instance or external program has sent a request on an interface implemented natively.
     /// The host is expected to call [`Executor::respond_native`] later. The instance continues
@@ -1393,8 +1574,7 @@ pub enum RunOutcome {
         message: Vec<u8>,
     },
     /// An instance or external program that uses an interface implemented natively has been
-    /// created. If [`Executor::run`] isn't called by multiple threads at the same
-    /// time, this is reported before any request or notification that this instance sends on
+    /// created. This is reported before any request or notification that this instance sends on
     /// this interface.
     NativeUserConnected {
         /// Interface used by the instance.
@@ -1403,8 +1583,7 @@ pub enum RunOutcome {
         user: [u8; 32],
     },
     /// An instance or external program that uses an interface implemented natively has been
-    /// destroyed. If [`Executor::run`] isn't called by multiple threads at the same
-    /// time, this is reported after all the requests and notifications that this instance has
+    /// destroyed. This is reported after all the requests and notifications that this instance has
     /// sent on this interface.
     /// Calling [`Executor::respond_native`] with this instance as the requester does nothing.
     NativeUserTerminated {
@@ -1453,6 +1632,19 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     /// `request` function `(i32, i32, i32) -> ()`, the `notification` function
     /// `(i32, i32) -> ()`, and the `respond` function `(i32, i32, i32, i32) -> ()`.
     ///
+    /// The module must export a function named `main`. If the memory of the module isn't shared, the
+    /// instance has a single thread, and `main` must have the signature `() -> ()`. If the memory is
+    /// shared, the instance has one thread per CPU core, and `main` must have the signature
+    /// `(i32) -> ()`. Each thread calls `main` once and passes its identifier, which goes from 0 to
+    /// the number of threads minus one. Each thread has its own globals. No thread can be created
+    /// afterwards. A thread that returns from `main` no longer exists, and the instance is destroyed
+    /// once all its threads have returned. If a thread traps, the entire instance is destroyed.
+    ///
+    /// The threads of an instance are never interrupted. A thread that has nothing to do must either
+    /// wait for a message or use the `memory.atomic.wait32` or `memory.atomic.wait64` instruction.
+    /// The timeout of these two instructions must be negative, meaning infinite, otherwise the
+    /// instance is destroyed. All the functions below only suspend the thread that calls them.
+    ///
     /// The parameters of `notification` are a pointer and a length of a buffer containing the
     /// message. The parameters of `request` are the same, preceded with an identifier of the
     /// request, whose meaning is decided by the caller and is opaque to everyone else.
@@ -1474,7 +1666,12 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     /// of the interface as a `bstr`, then the message itself as a `bstr`. The function
     /// returns the length in bytes of this CBOR sequence, interpreted as a `u32`. If this length
     /// is greater than the size of the buffer, nothing is written, and the same message will be
-    /// returned at the next call.
+    /// returned at the next call, except if another thread receives it first.
+    ///
+    /// All the threads of an instance receive messages from the same queue. Each message is received
+    /// by a single thread, which can be any of the threads waiting for this message. A request can
+    /// be answered by a different thread than the one that has received it, and the response to a
+    /// request can be received by a different thread than the one that has sent it.
     ///
     /// The `wait_for_response` and `wait_for_interface_message` functions are the same as
     /// `wait_for_message`, except that they only return some of the messages. The other messages
@@ -1677,6 +1874,13 @@ impl<TCodeAlloc: Allocator> Module<TCodeAlloc> {
     pub fn used_interfaces_unordered(&self) -> impl ExactSizeIterator<Item = &[u8; 32]> {
         self.used_interfaces.iter()
     }
+
+    /// Returns `true` if the memory of the module is shared, meaning that its instances can have
+    /// multiple threads. See [`InstanceBuilder::add_thread`].
+    #[inline]
+    pub fn is_multithreaded(&self) -> bool {
+        self.inner.has_shared_memory()
+    }
 }
 
 impl<TCodeAlloc: Allocator> Clone for Module<TCodeAlloc> {
@@ -1725,8 +1929,10 @@ pub struct InstanceBuilder<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAl
     /// [`InstanceBuilder::register_interface_handler`], in order of registration. Might contain
     /// duplicate interfaces, which are reported by [`InstanceBuilder::build`].
     interface_handlers: Vec<([u8; 32], [u8; 32])>,
-    /// Wasm stack of the instance.
+    /// Wasm stack of the first thread.
     stack: Box<[u64], TStackAlloc>,
+    /// Wasm stack of each thread other than the first one, ordered by thread identifier.
+    additional_stacks: Vec<Box<[u64], TStackAlloc>>,
     /// Allocator of the linear memory of the instance.
     memory_allocator: TMemAlloc,
 }
@@ -1737,7 +1943,9 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// Initializes a new builder for an instance of the given module, whose public key is
     /// `public_key`.
     ///
-    /// `stack` is used as the Wasm stack of the instance, and its linear memory is allocated
+    /// The instance initially has a single thread. See [`InstanceBuilder::add_thread`].
+    ///
+    /// `stack` is used as the Wasm stack of this thread, and its linear memory is allocated
     /// with `memory_allocator`. The size of `stack` never changes, and the instance traps if
     /// the Wasm stack overflows. See [`low_level_vm::Instance::new`] for more details.
     ///
@@ -1754,8 +1962,19 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             public_key,
             interface_handlers: Vec::new(),
             stack,
+            additional_stacks: Vec::new(),
             memory_allocator,
         }
+    }
+
+    /// Adds a thread to the instance, whose Wasm stack is `stack`. The identifier of each thread is
+    /// the number of threads that were present before it was added.
+    ///
+    /// Programs expect one thread per CPU core. Threads can only be added if
+    /// [`Module::is_multithreaded`] returns `true`, which is checked by [`InstanceBuilder::build`].
+    #[inline]
+    pub fn add_thread(&mut self, stack: Box<[u64], TStackAlloc>) {
+        self.additional_stacks.push(stack);
     }
 
     /// Registers the program whose public key is `handler_public_key` as the handler of the
@@ -1779,16 +1998,17 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             .push((interface, handler_public_key));
     }
 
-    /// Instantiates the module and pushes the new instance to the queue of instances that are
-    /// ready in the given executor. The `main` function of the instance will be called by
-    /// [`Executor::run`].
+    /// Instantiates the module and pushes the threads of the new instance to the queue of threads
+    /// that are ready in the given executor. The `main` function of the instance will be called by
+    /// [`Executor::run_thread`], once per thread.
     ///
     /// Returns an error if an interface has been registered multiple times with
     /// [`InstanceBuilder::register_interface_handler`], or if an interface used by the module
     /// is neither implemented natively nor registered, or if the handler of an interface is
     /// neither an instance nor an external program, or if an instance or external program with
     /// the same public key already exists or is the public key of the handler of an
-    /// interface implemented natively. Also returns an error if allocating the
+    /// interface implemented natively. Also returns an error if threads have been added while the
+    /// memory of the module isn't shared, or if allocating the
     /// linear memory of the instance fails, or if a data segment of the module doesn't fit in
     /// its linear memory.
     pub fn build(
@@ -1841,17 +2061,30 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             }
         }
 
+        let is_multithreaded = self.module.is_multithreaded();
         let vm = low_level_vm::Instance::new(self.module.inner, self.stack, self.memory_allocator)
+            .map_err(InstanceBuilderError::Vm)?;
+        let additional_vms = self
+            .additional_stacks
+            .into_iter()
+            .map(|stack| vm.new_thread(stack))
+            .collect::<Result<Vec<_>, _>>()
             .map_err(InstanceBuilderError::Vm)?;
 
         let mailbox = Arc::new(Mailbox {
             public_key: self.public_key,
-            queue: crossbeam_queue::SegQueue::new(),
-            owner: spin::Mutex::new(MailboxOwner::Running { terminate: false }),
+            state: spin::Mutex::new(MailboxState {
+                queue: VecDeque::new(),
+                pending_responses: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
+                owner: MailboxOwner::Instance {
+                    message_waiters: VecDeque::new(),
+                    atomic_waiters: VecDeque::new(),
+                },
+            }),
         });
         mailboxes.insert(self.public_key, Arc::clone(&mailbox));
 
-        // The handlers are notified before the instance is pushed to the queue of instances
+        // The handlers are notified before the threads are pushed to the queue of threads
         // that are ready, so that they are notified before receiving any message from it.
         for interface in self.module.used_interfaces.iter() {
             match interface_handlers.get(interface) {
@@ -1865,26 +2098,37 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
                         kind: DeliveryKind::UserConnected,
                     },
                 ),
-                None => executor.host_events.push(RunOutcome::NativeUserConnected {
-                    interface: *interface,
-                    user: self.public_key,
-                }),
+                None => {
+                    executor.host_events.push(RunOutcome::NativeUserConnected {
+                        interface: *interface,
+                        user: self.public_key,
+                    });
+                    executor.events_waker.wake_by_ref();
+                }
             }
         }
 
-        executor.ready.push(ReadyInstance {
-            instance: Instance {
-                vm,
-                imports: self.module.imports,
-                used_interfaces: self.module.used_interfaces,
-                public_key: self.public_key,
-                interface_handlers,
-                mailbox,
-                undelivered: VecDeque::new(),
-                pending_responses: hashbrown::HashMap::with_hasher(fnv::FnvBuildHasher::default()),
-            },
-            status: ReadyStatus::NotStarted,
+        let instance = Arc::new(Instance {
+            imports: self.module.imports,
+            used_interfaces: self.module.used_interfaces,
+            interface_handlers,
+            mailbox,
+            num_threads: AtomicUsize::new(1 + additional_vms.len()),
         });
+        for (thread_id, vm) in core::iter::once(vm).chain(additional_vms).enumerate() {
+            executor.ready.push(ReadyThread {
+                thread: Thread {
+                    vm,
+                    instance: Arc::clone(&instance),
+                },
+                status: ReadyStatus::NotStarted {
+                    // There can't be as many threads, as each of them has a stack.
+                    thread_id: is_multithreaded
+                        .then(|| u32::try_from(thread_id).unwrap_or_else(|_| unreachable!())),
+                },
+            });
+            executor.threads_waker.wake_by_ref();
+        }
 
         Ok(())
     }
