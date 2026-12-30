@@ -39,14 +39,9 @@ fn main() {
 
     // The characters are drawn in advance, so that the compositor doesn't have to contain the font
     // and the code that reads it.
-    let font_path = source_dir
-        .join("..")
-        .join("blitz-browser")
-        .join("fonts")
-        .join("LiberationSans-Regular.ttf");
-    println!("cargo::rerun-if-changed={}", font_path.display());
-    let font = fs::read(&font_path)
-        .unwrap_or_else(|err| panic!("failed to read {}: {err}", font_path.display()));
+    println!("cargo::rerun-if-changed=fonts/LiberationSans-Regular.ttf");
+    let font = fs::read(source_dir.join("fonts").join("LiberationSans-Regular.ttf"))
+        .unwrap_or_else(|err| panic!("failed to read the font: {err}"));
     let font = fontdue::Font::from_bytes(font, fontdue::FontSettings::default())
         .unwrap_or_else(|err| panic!("failed to parse the font: {err}"));
     // One byte per pixel, for all the characters one after the other.
