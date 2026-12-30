@@ -109,6 +109,11 @@
 //! named `_start` is also exported under the name `main`, which is the entry point of
 //! Redshirt programs.
 //!
+//! Programs that have multiple threads, such as the ones built for the `wasm32-wasip1-threads` target
+//! of Rust, aren't supported.
+// TODO: support them; they import their memory and call `wasi.thread-spawn`, while Redshirt starts a
+// fixed number of threads that all call `main`
+//!
 //! Custom sections other than `name`, `producers`, and `target_features` are removed, as
 //! they might refer to function indices or code offsets that are no longer valid (for
 //! example DWARF debug information).

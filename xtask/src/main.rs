@@ -532,6 +532,7 @@ fn main() {
             command
                 .arg("-m")
                 .arg("1G")
+                .args(["-smp", "4"])
                 .arg("-drive")
                 .arg(format!(
                     "if=pflash,format=raw,readonly=on,file={}",

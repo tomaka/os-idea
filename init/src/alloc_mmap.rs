@@ -17,6 +17,8 @@ use core::{
 pub struct Mmap {
     /// Protection flags passed to `mmap`.
     prot: usize,
+    /// Flags passed to `mmap`.
+    flags: usize,
 }
 
 impl Mmap {
@@ -25,6 +27,7 @@ impl Mmap {
     const PROT_EXEC: usize = 0x4;
     const MAP_PRIVATE: usize = 0x02;
     const MAP_ANONYMOUS: usize = 0x20;
+    const MAP_NORESERVE: usize = 0x4000;
     const MREMAP_MAYMOVE: usize = 0x1;
     const PAGE_SIZE: usize = 4096;
 
@@ -33,6 +36,18 @@ impl Mmap {
     pub fn read_write() -> Self {
         Mmap {
             prot: Self::PROT_READ | Self::PROT_WRITE,
+            flags: Self::MAP_PRIVATE | Self::MAP_ANONYMOUS,
+        }
+    }
+
+    /// Same as [`Mmap::read_write`], but the kernel doesn't check whether enough memory is available
+    /// for the entire allocation. Must be used for large allocations of which only a small part is
+    /// expected to be accessed.
+    #[inline]
+    pub fn read_write_no_reserve() -> Self {
+        Mmap {
+            prot: Self::PROT_READ | Self::PROT_WRITE,
+            flags: Self::MAP_PRIVATE | Self::MAP_ANONYMOUS | Self::MAP_NORESERVE,
         }
     }
 
@@ -46,6 +61,7 @@ impl Mmap {
     pub fn read_write_exec() -> Self {
         Mmap {
             prot: Self::PROT_READ | Self::PROT_WRITE | Self::PROT_EXEC,
+            flags: Self::MAP_PRIVATE | Self::MAP_ANONYMOUS,
         }
     }
 }
@@ -73,7 +89,7 @@ unsafe impl Allocator for Mmap {
                 0usize,
                 layout.size(),
                 self.prot,
-                Self::MAP_PRIVATE | Self::MAP_ANONYMOUS,
+                self.flags,
                 usize::MAX, // fd = -1
                 0usize
             )

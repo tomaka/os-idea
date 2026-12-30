@@ -12,6 +12,10 @@
 //! [`next_response`] and [`next_interface_message`] only extract the messages that they are asked
 //! for. The other messages are left in the queue of the program, and can be received later.
 //!
+//! If the program has multiple threads, any of them can receive any message, answer any request, and
+//! receive the response to a request sent by another thread. Waiting for a message only suspends the
+//! thread that waits. See the documentation of `ModuleBuilder::build` in the `executor` crate.
+//!
 //! The functions of the standard library that use WASI, for example in order to read the clock, also
 //! send requests, and use the identifier `0` for them. Programs must consequently not call them while
 //! one of their own requests whose identifier is `0` is in progress.
