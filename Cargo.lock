@@ -1812,18 +1812,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "startup-programs-document-exec"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "interface-bindings",
- "program-mailbox",
- "startup-programs-document",
- "wasm-encoder 0.263.0",
- "wasmi",
-]
-
-[[package]]
 name = "string-interner"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2789,7 +2777,6 @@ dependencies = [
  "rusty-s3",
  "serde_json",
  "startup-programs-document",
- "startup-programs-document-exec",
  "tar",
  "tempfile",
  "tokio",

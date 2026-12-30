@@ -6,8 +6,8 @@
 //! registered each program, and of the requests that are waiting for a message or for a program to
 //! be fetched.
 //!
-//! This interface isn't directly accessible by programs, but only through the `init-startup`
-//! interface. See the `init_startup` module.
+//! `init` itself uses this interface in order to start the programs of the startup programs document.
+//! See the `programs` module.
 //!
 //! The user is expected to pass to it the requests of the `executor` interface, to send the responses
 //! that it returns, and to call [`ExecutorInterface::on_message_ready`] when the executor generates
@@ -404,15 +404,6 @@ impl ExecutorInterface {
             requester: program.requester,
             id: program.id,
             message,
-        })
-    }
-
-    /// Returns `true` if the given program has been started by the given user. The program might
-    /// have terminated.
-    #[inline]
-    pub fn has_started(&self, user: &[u8; 32], program: &[u8; 32]) -> bool {
-        self.programs.get(program).is_some_and(|program| {
-            program.owner == *user && matches!(program.kind, ProgramKind::Local)
         })
     }
 

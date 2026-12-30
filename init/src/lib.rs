@@ -6,10 +6,10 @@ mod display;
 mod executor_interface;
 mod files_disks;
 mod gpu;
-mod init_startup;
 mod input;
 mod kernel_modules;
 mod network;
+mod programs;
 pub mod udp;
 mod vulkan;
 
@@ -55,9 +55,10 @@ struct Timex {
     _unused2: [i64; 19],
 }
 
-/// Entry point of the init program. Starts `init2.wasm`, which is found on the boot partition and is
-/// expected to start all the other programs through the `init-startup` interface, then runs the
-/// programs forever.
+/// Entry point of the init program. Starts the programs described in `startup-programs.toml`, which
+/// is found on the boot partition, then runs the programs forever.
+///
+/// See the documentation of the `startup_programs_document` crate for the format of this file.
 ///
 /// The public key of the init program is different every time it starts.
 pub fn run() -> ! {
@@ -236,7 +237,7 @@ pub fn run() -> ! {
         let mut executor_builder = executor::ExecutorBuilder::new();
         executor_builder
             .register_native_interface(
-                init_startup::bindings::init_startup::HASH,
+                executor_interface::bindings::executor::HASH,
                 x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
             )
             .unwrap_or_else(|_| unreachable!());
@@ -292,24 +293,34 @@ pub fn run() -> ! {
         executor_builder.build()
     };
 
-    // `init2.wasm` is the only program started by `init` itself. It only has access to the
-    // `init-startup` interface.
-    match std::fs::read("/boot/init2.wasm") {
-        Ok(wasm) => {
-            if let Err(err) = executor_interface::start_program(
-                &executor,
-                x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
-                &wasm,
-                &alloc::collections::BTreeMap::from([(
-                    init_startup::bindings::init_startup::HASH,
-                    x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
-                )]),
-            ) {
-                println!("Failed to start /boot/init2.wasm: {err}");
-            }
+    // If the document can't be used, the system is left without any program.
+    let startup_programs = match std::fs::read_to_string("/boot/startup-programs.toml") {
+        Ok(source) => startup_programs_document::parse(&source)
+            .and_then(|document| document.validate().map(|()| document))
+            .map_err(|err| {
+                println!(
+                    "Invalid /boot/startup-programs.toml: {}",
+                    startup_programs_document::Diagnostic {
+                        source: &source,
+                        span: err.span.clone(),
+                        message: &err,
+                    }
+                );
+            })
+            .ok(),
+        Err(err) => {
+            println!("Failed to read /boot/startup-programs.toml: {err}");
+            None
         }
-        Err(err) => println!("Failed to read /boot/init2.wasm: {err}"),
     }
+    .unwrap_or_else(|| startup_programs_document::Document {
+        programs: alloc::collections::BTreeMap::new(),
+        programs_fetch_handler: None,
+    });
+    let mut programs = programs::Programs::new(
+        x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+        &startup_programs,
+    );
 
     // Requests sent on the timer interface and not answered yet, indexed by the moment when
     // they must be answered. The `u64` is a counter that makes keys unique.
@@ -318,8 +329,6 @@ pub fn run() -> ! {
     let mut next_timer_key = 0u64;
 
     let mut udp = udp::Udp::new();
-    let mut init_startup =
-        init_startup::InitStartup::new(x25519_dalek::PublicKey::from(&secret_key).to_bytes());
     let mut files_disks = files_disks::FilesDisks::new(
         // It is built from a `String`.
         boot_device.to_str().unwrap_or_else(|_| unreachable!()),
@@ -361,15 +370,19 @@ pub fn run() -> ! {
             );
         }
 
+        // `true` if some programs can still be started, in which case the loop must not sleep.
+        let starting_programs = programs.make_progress(&executor, load_program_from_disk);
+
         match executor.run() {
             outcome @ (executor::RunOutcome::Ran | executor::RunOutcome::Idle) => {
                 // If the executor is idle, sleep until the next timer deadline, until a UDP socket
                 // that a request is waiting for has received a datagram, until a GPU helper has
                 // answered a request, until a monitor shows a new image, until the user uses the
                 // keyboard or the mouse, or until something has happened on a disk. Otherwise, check
-                // for the same events without waiting, as the executor might never be idle.
+                // for the same events without waiting, as the executor might never be idle. Same if
+                // there are still programs to start.
                 // Mirror of the `timespec` structure: seconds and nanoseconds.
-                let timeout = if let executor::RunOutcome::Ran = outcome {
+                let timeout = if starting_programs || matches!(outcome, executor::RunOutcome::Ran) {
                     Some([0, 0])
                 } else {
                     timers.first_key_value().map(|((deadline, _), _)| {
@@ -499,27 +512,12 @@ pub fn run() -> ! {
                 sender,
                 id,
                 message,
-            } if interface == init_startup::bindings::init_startup::HASH => {
-                match init_startup.request(&executor, sender, id, &message, |hash| {
-                    // The programs are stored at the root of the boot partition.
-                    let mut path = String::from("/boot/");
-                    for byte in hash {
-                        path.push_str(&format!("{byte:02x}"));
-                    }
-                    path.push_str(".wasm");
-                    std::fs::read(&path).map_err(|err| {
-                        println!("Failed to read {path}: {err}");
-                        if err.kind() == std::io::ErrorKind::OutOfMemory {
-                            executor_interface::LoadProgramError::OutOfMemory
-                        } else {
-                            executor_interface::LoadProgramError::NotFound
-                        }
-                    })
-                }) {
+            } if interface == executor_interface::bindings::executor::HASH => {
+                match programs.request(&executor, sender, id, &message, load_program_from_disk) {
                     Ok(responses) => {
                         for response in responses {
                             executor.respond_native(
-                                &init_startup::bindings::init_startup::HASH,
+                                &executor_interface::bindings::executor::HASH,
                                 &response.requester,
                                 response.id,
                                 response.message,
@@ -528,26 +526,26 @@ pub fn run() -> ! {
                     }
                     // TODO: kill the sender?
                     Err(executor_interface::InvalidMessage) => {
-                        println!("Invalid init-startup request");
+                        println!("Invalid executor request");
                     }
                 }
             }
-            // The `init-startup` interface doesn't have any notification.
+            // The `executor` interface doesn't have any notification.
             // TODO: kill the sender?
             executor::RunOutcome::NativeNotification { interface, .. }
-                if interface == init_startup::bindings::init_startup::HASH =>
+                if interface == executor_interface::bindings::executor::HASH =>
             {
-                println!("Invalid notification on the init-startup interface");
+                println!("Invalid notification on the executor interface");
             }
             executor::RunOutcome::NativeUserTerminated { interface, user }
-                if interface == init_startup::bindings::init_startup::HASH =>
+                if interface == executor_interface::bindings::executor::HASH =>
             {
-                init_startup.user_terminated(&executor, &user);
+                programs.user_terminated(&executor, &user);
             }
             executor::RunOutcome::ExternalMessageReady { program } => {
-                for response in init_startup.on_message_ready(&executor, &program) {
+                for response in programs.on_message_ready(&executor, &program) {
                     executor.respond_native(
-                        &init_startup::bindings::init_startup::HASH,
+                        &executor_interface::bindings::executor::HASH,
                         &response.requester,
                         response.id,
                         response.message,
@@ -896,7 +894,7 @@ pub fn run() -> ! {
                 println!("Invalid notification on the random interface");
             }
             // None of the `test`, `realtime-clock`, and `random` interfaces needs to track its users,
-            // and the `init-startup`, `timer`, `vulkan`, `input`, and `files-disks` interfaces don't need
+            // and the `executor`, `timer`, `vulkan`, `input`, and `files-disks` interfaces don't need
             // to know when a user connects.
             executor::RunOutcome::NativeUserConnected { .. }
             | executor::RunOutcome::NativeUserTerminated { .. } => {}
@@ -905,4 +903,24 @@ pub fn run() -> ! {
             | executor::RunOutcome::NativeNotification { .. } => unreachable!(),
         }
     }
+}
+
+/// Reads the Wasm code of the program with the given hash from the boot partition.
+fn load_program_from_disk(
+    hash: &[u8; 32],
+) -> Result<Vec<u8>, executor_interface::LoadProgramError> {
+    // The programs are stored at the root of the boot partition.
+    let mut path = String::from("/boot/");
+    for byte in hash {
+        path.push_str(&format!("{byte:02x}"));
+    }
+    path.push_str(".wasm");
+    std::fs::read(&path).map_err(|err| {
+        println!("Failed to read {path}: {err}");
+        if err.kind() == std::io::ErrorKind::OutOfMemory {
+            executor_interface::LoadProgramError::OutOfMemory
+        } else {
+            executor_interface::LoadProgramError::NotFound
+        }
+    })
 }

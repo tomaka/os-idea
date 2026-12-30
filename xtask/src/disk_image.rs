@@ -22,7 +22,7 @@ pub const CACHES_VOLUME_ID: u32 = 0x9d3f_61c7;
 ///   content of `gpu_firmware_dir` in `firmware`.
 /// - Then, the base image is copied to `disk_image_path`, and the programs compiled from this
 ///   repository are added to the copy: the `initramfs.cpio.gz` containing `init`,
-///   `init2.wasm`, `gpu/init-gpu-helper`, and the Wasm programs at the root.
+///   `startup-programs.toml`, `gpu/init-gpu-helper`, and the Wasm programs at the root.
 ///
 /// With UEFI, the kernel is at `EFI/BOOT/BOOTX64.EFI` or `EFI/BOOT/BOOTAA64.EFI` depending on the
 /// architecture. On the Raspberry Pis, it is at `kernel8.img`, the image also contains the
@@ -49,7 +49,7 @@ pub fn build_disk_image(
     kernel_modules_dir: impl AsRef<Path>,
     device_trees: Vec<PathBuf>,
     init_program_path: impl AsRef<Path>,
-    init2_program: Vec<u8>,
+    startup_programs: String,
     gpu_helper_path: impl AsRef<Path>,
     gpu_libraries_dir: impl AsRef<Path>,
     gpu_firmware_dir: impl AsRef<Path>,
@@ -175,8 +175,8 @@ pub fn build_disk_image(
             FileContent::Memory(initramfs(&fs::read(init_program_path)?)),
         ),
         (
-            String::from("init2.wasm"),
-            FileContent::Memory(init2_program),
+            String::from("startup-programs.toml"),
+            FileContent::Memory(startup_programs.into_bytes()),
         ),
         (
             String::from("gpu/init-gpu-helper"),
