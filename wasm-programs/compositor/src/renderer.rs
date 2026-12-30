@@ -392,6 +392,15 @@ impl Renderer {
         self.next_frame
     }
 
+    /// Returns the number of the frame whose end guarantees that the next call to
+    /// [`Renderer::draw`] is visible on the screen, provided that all the frames in between are drawn.
+    pub fn next_frame_visible_after(&self) -> u64 {
+        // The images are shown one after the other, and an image can only be drawn again once
+        // another one has replaced it on the screen. Drawing as many frames as there are images
+        // requires the image that comes before the next frame to have been replaced.
+        self.next_frame + u64::try_from(self.images.len()).unwrap_or_else(|_| unreachable!()) - 1
+    }
+
     /// Must be called with the response to [`PendingRequest::AcquireImage`]. Stops the program in
     /// case of error.
     pub fn on_image_acquired(&mut self, response: &[u8]) {

@@ -272,7 +272,7 @@ fn main() {
 
         if let Some(program) = windows.take_program_to_start() {
             windows.set_notice(format!("Starting {}...", program_names[program]));
-            launcher.start_after_frame(program, renderer.next_frame());
+            launcher.start_after_frame(program, renderer.next_frame_visible_after());
         }
 
         for response in clients.take_responses() {
@@ -286,7 +286,9 @@ fn main() {
 
         // It isn't possible to draw while all the images are being shown. Drawing as late as
         // possible also avoids drawing things that are never visible.
-        if renderer.can_draw() && (clients.has_changed() || windows.has_changed()) {
+        if renderer.can_draw()
+            && (clients.has_changed() || windows.has_changed() || launcher.is_waiting())
+        {
             let contents = clients.next_contents(renderer.next_frame());
             for client in windows
                 .windows_from_lowest()

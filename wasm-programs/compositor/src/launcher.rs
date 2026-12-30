@@ -154,10 +154,16 @@ impl Launcher {
         }
     }
 
+    /// Returns `true` if a program passed to [`Launcher::start_after_frame`] hasn't been started yet.
+    #[inline]
+    pub fn is_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// Starts a program once the GPU has finished drawing the given frame. `program` is an index in
     /// [`Launcher::program_names_by_index`].
     // TODO: the system doesn't do anything else while it compiles the program, which is the reason
-    // why a frame must be shown beforehand
+    // why the user must be told beforehand that the program is starting
     pub fn start_after_frame(&mut self, program: usize, frame: u64) {
         self.waiting.push((program, frame));
     }
