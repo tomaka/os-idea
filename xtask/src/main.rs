@@ -66,7 +66,7 @@ enum Command {
     /// Runs the nodes listed in `bootstrap-nodes.toml` on Scaleway. Builds one disk image and creates
     /// one Instance per node. The nodes that already exist are replaced one after the other if their
     /// image has changed, and the ones that are no longer in the list are removed. Shows the changes
-    /// and asks for confirmation first.
+    /// and asks for confirmation first, unless `--yes` is passed.
     BootnodesDeployScaleway {
         /// Path to a TOML file containing the `access_key` and `secret_key` of a Scaleway API key,
         /// and the `project_id` of the Scaleway project to use.
@@ -81,14 +81,9 @@ enum Command {
         /// replaced.
         #[arg(long, default_value = "DEV1-S")]
         scaleway_instance_type: String,
-        /// Writes the list of changes to the given file, and exits without making them. The file is
-        /// empty if there is nothing to change.
+        /// Makes the changes without asking for confirmation.
         #[arg(long)]
-        save_changes_path: Option<PathBuf>,
-        /// Path to a file created with `--save-changes-path`. Rather than asking for confirmation,
-        /// makes the changes if they are exactly the ones in this file, and fails otherwise.
-        #[arg(long, conflicts_with = "save_changes_path")]
-        approved_changes_path: Option<PathBuf>,
+        yes: bool,
     },
     /// Removes everything that `bootnodes-deploy-scaleway` has created on Scaleway. Asks for
     /// confirmation first.
@@ -270,7 +265,7 @@ fn main() {
         } => {
             let client = open_scaleway(scaleway_credentials_path);
             // The type of the Instances is irrelevant, as none is created.
-            run_deployment(&client, "", &[], Confirmation::Ask);
+            run_deployment(&client, "", &[], true);
             if let Err(err) = client.object_storage(scaleway::ObjectStorageRequest::DeleteBucket) {
                 eprintln!("Error: {err}");
                 process::exit(1);
@@ -480,8 +475,7 @@ fn main() {
         Command::Build { .. } => {}
         Command::BootnodesDeployScaleway {
             scaleway_instance_type,
-            save_changes_path,
-            approved_changes_path,
+            yes,
             ..
         } => {
             let Some(client) = scaleway else {
@@ -495,12 +489,7 @@ fn main() {
                     image_path,
                 })
                 .collect::<Vec<_>>();
-            let confirmation = match (save_changes_path, approved_changes_path) {
-                (Some(path), _) => Confirmation::Save(path),
-                (None, Some(path)) => Confirmation::Approved(path),
-                (None, None) => Confirmation::Ask,
-            };
-            run_deployment(&client, &scaleway_instance_type, &nodes, confirmation);
+            run_deployment(&client, &scaleway_instance_type, &nodes, !yes);
         }
         Command::BootnodesDestroyScaleway { .. } | Command::GenerateP2pPrivateKey { .. } => {
             unreachable!()
@@ -718,23 +707,14 @@ fn open_scaleway(credentials_path: &Path) -> scaleway::Client {
     })
 }
 
-/// How to decide whether to make the changes found by [`run_deployment`].
-enum Confirmation {
-    /// Ask the user.
-    Ask,
-    /// Write the changes to the given file, and don't make them.
-    Save(PathBuf),
-    /// Make the changes if they are the ones in the given file.
-    Approved(PathBuf),
-}
-
-/// Makes Scaleway run exactly the given nodes, if this is confirmed. If the changes aren't confirmed
-/// or if an error happens, prints a message and exits the current process.
+/// Makes Scaleway run exactly the given nodes. If `ask_confirmation` is `true`, asks the user to
+/// confirm the changes first. If the changes aren't confirmed or if an error happens, prints a
+/// message and exits the current process.
 fn run_deployment(
     client: &scaleway::Client,
     instance_type: &str,
     nodes: &[deploy::Node],
-    confirmation: Confirmation,
+    ask_confirmation: bool,
 ) {
     let plan = match deploy::plan(client, instance_type, nodes) {
         Ok(plan) => plan,
@@ -743,47 +723,19 @@ fn run_deployment(
             process::exit(1);
         }
     };
-    let changes = plan.to_string();
     if plan.is_empty() {
         println!("Everything is already up to date.");
-    } else {
-        println!("The following changes are necessary:\n{changes}");
-    }
-
-    match confirmation {
-        Confirmation::Save(path) => {
-            if let Err(err) = fs::write(&path, changes) {
-                eprintln!("Failed to write `{}`: {err}", path.display());
-                process::exit(1);
-            }
-            return;
-        }
-        Confirmation::Approved(path) => match fs::read_to_string(&path) {
-            Ok(approved) if approved == changes => {}
-            Ok(approved) => {
-                eprintln!(
-                    "These aren't the changes that have been approved. Nothing has been changed. \
-                     The approved changes are:\n{approved}"
-                );
-                process::exit(1);
-            }
-            Err(err) => {
-                eprintln!("Failed to read `{}`: {err}", path.display());
-                process::exit(1);
-            }
-        },
-        Confirmation::Ask if plan.is_empty() => {}
-        Confirmation::Ask => {
-            println!("Type `yes` to continue:");
-            let mut answer = String::new();
-            if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
-                eprintln!("Nothing has been changed.");
-                process::exit(1);
-            }
-        }
-    }
-    if plan.is_empty() {
         return;
+    }
+    println!("The following changes are necessary:\n{plan}");
+
+    if ask_confirmation {
+        println!("Type `yes` to continue:");
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
+            eprintln!("Nothing has been changed.");
+            process::exit(1);
+        }
     }
 
     if let Err(err) = deploy::apply(client, plan) {
