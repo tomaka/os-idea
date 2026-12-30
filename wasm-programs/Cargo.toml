@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "blitz-browser",
     "compositor",
     "doom",
     "filesystem-coordinator",

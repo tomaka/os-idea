@@ -1,0 +1,28 @@
+[package]
+name = "blitz-browser"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyrender = "0.16.0"
+anyrender_vello_cpu = { version = "0.20.0", default-features = false }
+blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = ["floats", "scrollbars", "svg", "woff"] }
+blitz-html = { version = "=0.3.0-beta.8", default-features = false }
+blitz-paint = { version = "=0.3.0-beta.8", default-features = false, features = ["scrollbars", "svg"] }
+blitz-traits = { version = "=0.3.0-beta.8", default-features = false }
+data-url = "0.3"
+encoding_rs = "0.8.44"
+html-escape = "0.2.15"
+httparse = { version = "1", default-features = false }
+# Only used by `blitz-dom`. Listed here in order to choose the formats of images that are supported.
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+interface-bindings = { path = "../../interface-bindings" }
+kernel-bindings = { path = "../../kernel-bindings" }
+keyboard-types = "0.8.3"
+parley = { version = "0.14.0", default-features = false, features = ["std"] }
+peniko = { version = "0.6.1", default-features = false }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["std", "tls12", "zeroize"] }
+url = "2.5.9"
+webpki-roots = "1.0.12"

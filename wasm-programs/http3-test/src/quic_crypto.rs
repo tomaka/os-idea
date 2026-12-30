@@ -37,6 +37,9 @@ pub static TLS13_AES_128_GCM_SHA256: rustls::Tls13CipherSuite =
             aead_alg: suite.aead_alg,
             quic: Some(&Aes128GcmPacketProtection),
         },
+        // There is another variant if a program of the workspace enables TLS 1.2 in `rustls`.
+        #[allow(unreachable_patterns)]
+        _ => unreachable!(),
     };
 
 /// Protection of QUIC packets with AES-128-GCM, as defined by RFC 9001.
