@@ -18,6 +18,14 @@ use core::{
 /// have a node must then know all the nodes of the other machines.
 #[test]
 fn fuzz_network() {
+    /// Returns a number between 0 and `max` excluded.
+    fn random(rng: &mut u64, max: u64) -> u64 {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        (*rng >> 16) % max
+    }
+
     struct Machine {
         address: Ipv4Addr,
         mdns: Mdns,
@@ -34,14 +42,8 @@ fn fuzz_network() {
         println!("seed: {seed}");
         // State of the xorshift random number generator.
         let mut rng = seed | 1;
-        let mut random = |max: u64| {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            (rng >> 16) % max
-        };
 
-        let num_machines = 1 + random(6);
+        let num_machines = 1 + random(&mut rng, 6);
         let mut machines = (0..num_machines)
             .map(|index| Machine {
                 address: Ipv4Addr::new(192, 168, 0, 1 + u8::try_from(index).unwrap()),
@@ -52,12 +54,12 @@ fn fuzz_network() {
             })
             .collect::<Vec<_>>();
 
-        let mut now = Duration::from_millis(random(1_000_000_000));
+        let mut now = Duration::from_millis(random(&mut rng, 1_000_000_000));
         // The keys are the time of arrival and a unique number. The values are the source, the index
         // of the destination, and the payload.
         let mut network = BTreeMap::<(Duration, u64), (SocketAddrV4, usize, Vec<u8>)>::new();
         let mut num_datagrams = 0u64;
-        let mut remaining_actions = random(60);
+        let mut remaining_actions = random(&mut rng, 60);
         let mut next_action = now;
         // End of the second phase, once it has started.
         let mut end = None::<Duration>;
@@ -75,8 +77,8 @@ fn fuzz_network() {
             }
 
             if next_action <= now && end.is_none() {
-                next_action = now + Duration::from_millis(random(3_000));
-                let index = usize::try_from(random(num_machines)).unwrap();
+                next_action = now + Duration::from_millis(random(&mut rng, 3_000));
+                let index = usize::try_from(random(&mut rng, num_machines)).unwrap();
                 let machine = &mut machines[index];
                 if remaining_actions == 0 {
                     // Start the second phase. Restarting a node of each machine makes them all look
@@ -89,9 +91,11 @@ fn fuzz_network() {
                             machine.mdns.add_node(now, *public_key, *port);
                         }
                     }
-                } else if random(3) != 0 {
-                    let public_key = core::array::from_fn(|_| u8::try_from(random(256)).unwrap());
-                    let port = NonZero::new(1 + u16::try_from(random(65535)).unwrap()).unwrap();
+                } else if random(&mut rng, 3) != 0 {
+                    let public_key =
+                        core::array::from_fn(|_| u8::try_from(random(&mut rng, 256)).unwrap());
+                    let port =
+                        NonZero::new(1 + u16::try_from(random(&mut rng, 65535)).unwrap()).unwrap();
                     machine.mdns.add_node(now, public_key, port);
                     machine.nodes.insert(public_key, port);
                 } else if let Some((public_key, _)) = machine.nodes.pop_first() {
@@ -113,18 +117,23 @@ fn fuzz_network() {
                             for destination in 0..machines.len() {
                                 let mut payload = payload.clone();
                                 if end.is_none() {
-                                    if random(5) == 0 {
+                                    if random(&mut rng, 5) == 0 {
                                         continue;
                                     }
-                                    if random(5) == 0 {
-                                        let index =
-                                            usize::try_from(random(1200)).unwrap() % payload.len();
-                                        payload[index] = u8::try_from(random(256)).unwrap();
+                                    if random(&mut rng, 5) == 0 {
+                                        let index = usize::try_from(random(&mut rng, 1200))
+                                            .unwrap()
+                                            % payload.len();
+                                        payload[index] =
+                                            u8::try_from(random(&mut rng, 256)).unwrap();
                                     }
                                 }
                                 num_datagrams += 1;
                                 network.insert(
-                                    (now + Duration::from_micros(random(20_000)), num_datagrams),
+                                    (
+                                        now + Duration::from_micros(random(&mut rng, 20_000)),
+                                        num_datagrams,
+                                    ),
                                     (source, destination, payload),
                                 );
                             }
@@ -193,14 +202,28 @@ fn fuzz_network() {
 /// Sends queries and responses as other implementations of multicast DNS do, and random datagrams.
 #[test]
 fn fuzz_messages() {
+    /// Returns a number between 0 and `max` excluded.
+    fn random(rng: &mut u64, max: u64) -> u64 {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        (*rng >> 16) % max
+    }
+
+    /// Encodes a query that contains one question.
+    fn query(name: &[u8], records: &[Record]) -> Vec<u8> {
+        message::encode(&Message {
+            is_response: false,
+            questions: Vec::from([Question {
+                name: name.to_vec(),
+                record_type: message::TYPE_PTR,
+            }]),
+            records: records.to_vec(),
+        })
+    }
+
     // State of the xorshift random number generator.
     let mut rng = 0x2545_f491_4f6c_dd1du64;
-    let mut random = |max: u64| {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        (rng >> 16) % max
-    };
 
     let instance = [
         &b"\x20abababababababababababababababab"[..],
@@ -208,14 +231,8 @@ fn fuzz_messages() {
     ]
     .concat();
     let host = b"\x20abababababababababababababababab\x05local\x00".to_vec();
-    let known_instance = |ttl| Record {
-        name: super::SERVICE_NAME.to_vec(),
-        ttl,
-        data: RecordData::Ptr(instance.clone()),
-    };
-
     for _ in 0..20_000 {
-        let mut now = Duration::from_secs(random(1_000_000));
+        let mut now = Duration::from_secs(random(&mut rng, 1_000_000));
         let mut mdns = Mdns::new();
         let port = NonZero::new(7467).unwrap();
         mdns.add_node(now, [0xab; 32], port);
@@ -251,57 +268,51 @@ fn fuzz_messages() {
 
         // Each element is a source, a datagram, and whether the node must be announced in response.
         let other = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 5353);
-        let question = |name: &[u8]| Question {
-            name: name.to_vec(),
-            record_type: message::TYPE_PTR,
-        };
-        let query = |questions: &[Question], records: &[Record]| {
-            message::encode(&Message {
-                is_response: false,
-                questions: questions.to_vec(),
-                records: records.to_vec(),
-            })
-        };
         // Upper case, and compressed: the second question is a label followed with a pointer to the
         // first one.
-        let mut compressed = query(&[question(b"\x04_UDP\x05LOCAL\x00")], &[]);
+        let mut compressed = query(b"\x04_UDP\x05LOCAL\x00", &[]);
         compressed[5] = 2;
         compressed.extend_from_slice(b"\x09_RedShirt\xc0\x0c\x00\x0c\x80\x01");
-        let mut wrong_class = query(&[question(super::SERVICE_NAME)], &[]);
+        let mut wrong_class = query(super::SERVICE_NAME, &[]);
         *wrong_class.last_mut().unwrap() = 3;
-        let mut random_datagram = (0..random(100))
-            .map(|_| u8::try_from(random(256)).unwrap())
+        let mut random_datagram = (0..random(&mut rng, 100))
+            .map(|_| u8::try_from(random(&mut rng, 256)).unwrap())
             .collect::<Vec<_>>();
         if let Some(flags) = random_datagram.get_mut(2) {
             // Never a valid query.
             *flags |= 0x80;
         }
-        let service = question(super::SERVICE_NAME);
-        let (source, datagram, expected) = match random(14) {
-            0 => (other, query(&[service], &[]), true),
-            1 => (other, query(&[service], &[known_instance(4500)]), false),
-            2 => (other, query(&[service], &[known_instance(100)]), true),
-            3 => (other, query(&[question(&instance)], &[]), true),
-            4 => (other, query(&[question(&host)], &[]), true),
-            5 => (other, query(&[question(b"\x05local\x00")], &[]), false),
+        // The sender of the query already knows the node.
+        let [known, expiring] = [4500, 100].map(|ttl| Record {
+            name: super::SERVICE_NAME.to_vec(),
+            ttl,
+            data: RecordData::Ptr(instance.clone()),
+        });
+        let (source, datagram, expected) = match random(&mut rng, 14) {
+            0 => (other, query(super::SERVICE_NAME, &[]), true),
+            1 => (other, query(super::SERVICE_NAME, &[known]), false),
+            2 => (other, query(super::SERVICE_NAME, &[expiring]), true),
+            3 => (other, query(&instance, &[]), true),
+            4 => (other, query(&host, &[]), true),
+            5 => (other, query(b"\x05local\x00", &[]), false),
             6 => (other, compressed, true),
             7 => (other, wrong_class, false),
             // Must be answered directly to its sender.
             8 => (
                 SocketAddrV4::new(*other.ip(), 40000),
-                query(&[service], &[]),
+                query(super::SERVICE_NAME, &[]),
                 false,
             ),
             // Comes from the Internet.
             9 => (
                 SocketAddrV4::new(Ipv4Addr::new(80, 0, 0, 1), 5353),
-                query(&[service], &[]),
+                query(super::SERVICE_NAME, &[]),
                 false,
             ),
             // Comes from the machine itself.
             10 => (
                 SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 5353),
-                query(&[service], &[]),
+                query(super::SERVICE_NAME, &[]),
                 false,
             ),
             // Pointer to itself.
@@ -337,11 +348,7 @@ fn fuzz_messages() {
                 super::announcement(&[0xab; 32], port, Some(Ipv4Addr::new(10, 0, 0, 1)), false)
             );
             // The same query sent again right after is only answered one second later.
-            mdns.inject_datagram(
-                wake_up,
-                source,
-                &query(&[question(super::SERVICE_NAME)], &[]),
-            );
+            mdns.inject_datagram(wake_up, source, &query(super::SERVICE_NAME, &[]));
             let Output::Idle {
                 wake_up: Some(second),
             } = mdns.poll(wake_up)

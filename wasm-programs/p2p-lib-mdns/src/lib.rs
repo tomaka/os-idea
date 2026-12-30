@@ -95,6 +95,10 @@ pub struct Mdns {
 #[derive(Debug)]
 struct LocalNode {
     port: NonZero<u16>,
+    /// How long to wait before sending something that other machines might send at the same time.
+    /// RFC 6762 recommends a random value between 20ms and 120ms. This is calculated from the public
+    /// key instead, which has the same effect as it is different on each machine.
+    jitter: Duration,
     /// When to announce the node, if this is planned.
     next_announcement: Option<Duration>,
     /// When the node was last announced, if it ever was.
@@ -148,15 +152,17 @@ impl Mdns {
     /// If there is already a local node with this public key, it is replaced.
     pub fn add_node(&mut self, now: Duration, public_key: [u8; 32], port: NonZero<u16>) {
         self.now = self.now.max(now);
+        let jitter = Duration::from_millis(20 + u64::from(public_key[0]) % 100);
         self.nodes.insert(
             public_key,
             LocalNode {
                 port,
+                jitter,
                 next_announcement: Some(self.now),
                 last_announcement: None,
             },
         );
-        self.next_query = self.now.saturating_add(jitter(&public_key));
+        self.next_query = self.now.saturating_add(jitter);
         self.query_delay = MIN_INTERVAL;
     }
 
@@ -267,7 +273,7 @@ impl Mdns {
                 if !is_concerned {
                     continue;
                 }
-                let mut time = self.now.saturating_add(jitter(public_key));
+                let mut time = self.now.saturating_add(node.jitter);
                 if let Some(last_announcement) = node.last_announcement {
                     time = time.max(last_announcement.saturating_add(MIN_INTERVAL));
                 }
@@ -338,13 +344,6 @@ impl Default for Mdns {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Returns how long to wait before sending something that other machines might send at the same time.
-/// RFC 6762 recommends a random value between 20ms and 120ms. Using the public key instead has the
-/// same effect, as it is different on each machine.
-fn jitter(public_key: &[u8; 32]) -> Duration {
-    Duration::from_millis(20 + u64::from(public_key[0]) % 100)
 }
 
 /// Returns the name of the service instance that corresponds to a node, and the name of the machine
