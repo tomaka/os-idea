@@ -43,6 +43,8 @@ pub struct FilesDisks {
     next_disk_id: u64,
     /// Incremented every time that the response to `list-disks-request` changes.
     version: u64,
+    /// See [`worker::Worker::boot_device`].
+    boot_device: Arc<str>,
     /// See [`worker::Worker::next_filesystem_id`].
     next_filesystem_id: Arc<AtomicU64>,
 
@@ -139,13 +141,16 @@ pub enum FdSource {
 impl FilesDisks {
     /// Starts looking for disks.
     ///
+    /// `boot_device` is the path to the block device of the partition that the system has started from,
+    /// in the form `/dev/name`. It is part of the list of disks, but users can't access its content.
+    ///
     /// Requires `/sys`, `/proc`, and `/dev` to be mounted.
     ///
     /// # Panic
     ///
     /// Panics if the kernel refuses to create an `eventfd`, which only happens if there isn't enough
     /// memory.
-    pub fn new() -> Self {
+    pub fn new(boot_device: &str) -> Self {
         for (path, value) in [
             // Interval in milliseconds at which to check whether a disc or memory card has been
             // inserted. By default, the kernel doesn't check.
@@ -190,6 +195,7 @@ impl FilesDisks {
             disks: BTreeMap::new(),
             next_disk_id: 0,
             version: 0,
+            boot_device: Arc::from(boot_device),
             next_filesystem_id: Arc::new(AtomicU64::new(0)),
             pending_requests: hashbrown::HashMap::default(),
             next_request_id: 0,
@@ -499,6 +505,7 @@ impl FilesDisks {
             let worker = worker::Worker {
                 disk_id: id,
                 disk_name: name.clone(),
+                boot_device: Arc::clone(&self.boot_device),
                 commands: commands_receiver,
                 outcomes: self.outcomes_sender.clone(),
                 wake_up: Arc::clone(&self.wake_up),

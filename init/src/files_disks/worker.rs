@@ -113,6 +113,9 @@ pub struct Worker {
     pub disk_id: u64,
     /// Name of the disk in `/sys/class/block`.
     pub disk_name: String,
+    /// Path to the block device of the partition that the system has started from, whose content must
+    /// not be accessible. It doesn't necessarily belong to this disk.
+    pub boot_device: Arc<str>,
     /// Where the commands come from. The thread stops when it is disconnected.
     pub commands: mpsc::Receiver<Command>,
     /// Where to send the answers.
@@ -131,6 +134,9 @@ struct KnownFilesystem {
     device: String,
     /// Offset and size of the block device within the disk, in bytes.
     location: (u64, u64),
+    /// `true` if this is the filesystem that the system has started from. It is never mounted by this
+    /// module, and all the requests that concern it are denied.
+    is_boot: bool,
     /// Value that is different for each medium that is inserted in the drive.
     medium_sequence: String,
     /// Root directory, if the filesystem is currently mounted. The filesystem is unmounted when it
@@ -139,10 +145,6 @@ struct KnownFilesystem {
     /// `true` if it was impossible to mount the filesystem in a way that allows modifying it.
     /// Irrelevant if [`KnownFilesystem::root`] is `None`.
     is_read_only: bool,
-    /// `true` if the filesystem is also mounted by `init` itself, which is the case of the boot
-    /// partition. Closing [`KnownFilesystem::root`] then doesn't unmount it. Irrelevant if
-    /// [`KnownFilesystem::root`] is `None`.
-    is_shared: bool,
     /// `true` if the filesystem is temporarily mounted as read-only, as it isn't being modified.
     /// Irrelevant if [`KnownFilesystem::root`] is `None`.
     is_suspended: bool,
@@ -200,8 +202,9 @@ impl Worker {
                             println!("Failed to flush {}: {err}", filesystem.device);
                         }
                         filesystem.watches.retain(|watch| watch.strong_count() != 0);
-                        if (filesystem.is_shared || !filesystem.watches.is_empty())
-                            && !filesystem.is_read_only
+                        if filesystem.watches.is_empty() {
+                            filesystem.root = None;
+                        } else if !filesystem.is_read_only
                             && !filesystem.is_suspended
                             && filesystem.root.is_some()
                         {
@@ -211,13 +214,8 @@ impl Worker {
                                 Ok(()) => filesystem.is_suspended = true,
                                 Err(err) => {
                                     println!("Failed to suspend {}: {err}", filesystem.device);
-                                    // Try again later.
-                                    continue;
                                 }
                             }
-                        }
-                        if filesystem.watches.is_empty() {
-                            filesystem.root = None;
                         }
                     }
                     continue;
@@ -346,12 +344,12 @@ impl Worker {
                         info,
                         is_supported,
                     },
+                    is_boot: *device == *self.boot_device,
                     device,
                     location,
                     medium_sequence: medium_sequence.clone(),
                     root: None,
                     is_read_only: false,
-                    is_shared: false,
                     is_suspended: false,
                     is_dirty: false,
                     watches: Vec::new(),
@@ -389,21 +387,10 @@ impl KnownFilesystem {
             ));
         }
         if self.root.is_none() {
-            self.is_shared = false;
-            self.is_suspended = false;
             let root = match self.mount(false) {
                 // The disk is read-only.
                 Err(Errno::ROFS | Errno::ACCESS) => {
                     self.is_read_only = true;
-                    self.mount(true)
-                }
-                // The filesystem is already mounted as read-only, which is the case of the boot
-                // partition. This is the same situation as if it was suspended. The mount point of
-                // `init` itself always remains read-only.
-                Err(Errno::BUSY) => {
-                    self.is_read_only = false;
-                    self.is_shared = true;
-                    self.is_suspended = true;
                     self.mount(true)
                 }
                 // The kernel refuses to modify an NTFS filesystem that wasn't properly unmounted, or
@@ -417,6 +404,7 @@ impl KnownFilesystem {
                     outcome
                 }
             };
+            self.is_suspended = false;
             self.root = Some(root.map_err(|err| {
                 println!("Failed to mount {}: {err}", self.device);
                 match err {
@@ -447,8 +435,7 @@ impl KnownFilesystem {
             | MountAttrFlags::MOUNT_ATTR_NOSUID
             | MountAttrFlags::MOUNT_ATTR_NOEXEC
             | MountAttrFlags::MOUNT_ATTR_NOATIME;
-        // If the filesystem is suspended, it becomes writable later.
-        if read_only && !self.is_suspended {
+        if read_only {
             attributes |= MountAttrFlags::MOUNT_ATTR_RDONLY;
         }
         rustix::mount::fsmount(&context, FsMountFlags::FSMOUNT_CLOEXEC, attributes)
@@ -669,17 +656,24 @@ fn handle_request(filesystems: &mut [KnownFilesystem], id: u64, message: &[u8]) 
     }
 }
 
-/// Finds the filesystem with the given identifier.
+/// Finds the filesystem with the given identifier. Returns an error if its content must not be
+/// accessible.
 fn find(
     filesystems: &mut [KnownFilesystem],
     id: u64,
 ) -> Result<&mut KnownFilesystem, FailureReason> {
-    filesystems
+    let filesystem = filesystems
         .iter_mut()
         .find(|filesystem| filesystem.filesystem.id == id)
         .ok_or(FailureReason::FilesystemNotFound(
             files_disks::FilesystemNotFound { tag: () },
-        ))
+        ))?;
+    if filesystem.is_boot {
+        return Err(FailureReason::AccessDenied(files_disks::AccessDenied {
+            tag: (),
+        }));
+    }
+    Ok(filesystem)
 }
 
 /// Performs an operation that modifies the filesystem with the given identifier. `operation` is
@@ -692,14 +686,7 @@ fn modify(
     let filesystem = find(filesystems, id)?;
     filesystem.root()?;
     if filesystem.is_suspended {
-        filesystem.reconfigure("rw").map_err(|err| {
-            // The boot partition can be on a read-only disk.
-            if let Errno::ROFS | Errno::ACCESS = err {
-                filesystem.is_read_only = true;
-                filesystem.is_suspended = false;
-            }
-            files::to_failure(err)
-        })?;
+        filesystem.reconfigure("rw").map_err(files::to_failure)?;
         filesystem.is_suspended = false;
     }
     filesystem.is_dirty = !filesystem.is_read_only;

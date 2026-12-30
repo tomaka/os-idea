@@ -320,7 +320,10 @@ pub fn run() -> ! {
     let mut udp = udp::Udp::new();
     let mut init_startup =
         init_startup::InitStartup::new(x25519_dalek::PublicKey::from(&secret_key).to_bytes());
-    let mut files_disks = files_disks::FilesDisks::new();
+    let mut files_disks = files_disks::FilesDisks::new(
+        // It is built from a `String`.
+        boot_device.to_str().unwrap_or_else(|_| unreachable!()),
+    );
     let mut input_devices = input::devices::Devices::open(monotonic_origin);
     let mut input = input::Input::new(
         displays

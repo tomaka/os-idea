@@ -1,7 +1,8 @@
 ; Gives access to the disks of the machine, and to the files that they contain.
 ;
-; Any number of programs can use this interface. All of them see the same disks and the same files,
-; including the ones of the system itself.
+; Any number of programs can use this interface. All of them see the same disks and the same files.
+; The filesystem that the system has started from is in the list of disks, but its content can't be
+; accessed.
 ;
 ; There is no concept of mounting or unmounting. The files of a filesystem can be accessed as soon
 ; as the disk is connected, and the user can disconnect a disk at any time.
@@ -44,6 +45,7 @@ failure = [
 failure-reason =
     filesystem-not-found /
     filesystem-not-supported /
+    access-denied /
     not-found /
     already-exists /
     not-a-file /
@@ -66,6 +68,11 @@ filesystem-not-found = [
 ; of `filesystem`.
 filesystem-not-supported = [
     tag: 0x7a385417188b7001,
+]
+
+; The filesystem is the one that the system has started from. All the requests that concern it fail.
+access-denied = [
+    tag: 0xd1d36c57f94471b7,
 ]
 
 ; There is nothing at the given path.
