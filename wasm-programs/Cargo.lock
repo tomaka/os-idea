@@ -191,6 +191,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "blitz-browser"
+version = "0.1.0"
+dependencies = [
+ "anyrender",
+ "anyrender_vello_cpu",
+ "blitz-dom",
+ "blitz-html",
+ "blitz-paint",
+ "blitz-traits",
+ "data-url",
+ "encoding_rs",
+ "html-escape",
+ "httparse",
+ "image",
+ "interface-bindings",
+ "kernel-bindings",
+ "keyboard-types",
+ "parley",
+ "peniko",
+ "rustls",
+ "rustls-rustcrypto",
+ "url",
+ "webpki-roots",
+]
+
+[[package]]
 name = "blitz-dom"
 version = "0.3.0-beta.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3377,32 +3403,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "web-browser"
-version = "0.1.0"
-dependencies = [
- "anyrender",
- "anyrender_vello_cpu",
- "blitz-dom",
- "blitz-html",
- "blitz-paint",
- "blitz-traits",
- "data-url",
- "encoding_rs",
- "html-escape",
- "httparse",
- "image",
- "interface-bindings",
- "kernel-bindings",
- "keyboard-types",
- "parley",
- "peniko",
- "rustls",
- "rustls-rustcrypto",
- "url",
- "webpki-roots",
 ]
 
 [[package]]

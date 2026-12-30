@@ -50,6 +50,7 @@ pub fn build_wasm_programs_unordered(
         .concat();
     // TODO: list the members of the workspace instead of hardcoding them?
     let programs = [
+        "blitz-browser",
         "compositor",
         "doom",
         "filesystem-coordinator",
@@ -59,7 +60,6 @@ pub fn build_wasm_programs_unordered(
         "test",
         "udp-denied",
         "udp-test",
-        "web-browser",
     ]
     .into_iter()
     .map(|program_name| {

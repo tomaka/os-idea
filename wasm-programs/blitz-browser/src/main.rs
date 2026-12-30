@@ -55,7 +55,7 @@ fn main() {
         // The response is never received.
         test::emit_hello_request_with_id(
             u32::MAX,
-            &test::HelloRequest(&format!("web-browser: {info}")),
+            &test::HelloRequest(&format!("blitz-browser: {info}")),
         );
     }));
 
