@@ -526,7 +526,7 @@ impl Node {
         let mut quic_seed = [0; 32];
         chacha20::rand_core::Rng::fill_bytes(&mut rng, &mut quic_seed);
 
-        let mut protocol = b"os-idea-p2p/1/".to_vec();
+        let mut protocol = b"redshirt/1/".to_vec();
         protocol.extend_from_slice(
             blake3::Hash::from_bytes(config.network_id)
                 .to_hex()
