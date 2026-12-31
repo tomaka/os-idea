@@ -1,0 +1,13 @@
+[package]
+name = "wasi-filesystem"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fnv = { version = "1.0.7", default-features = false }
+interface-bindings = { path = "../interface-bindings" }
+kernel-bindings = { path = "../kernel-bindings" }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+dlmalloc = { version = "0.2.14", features = ["global"] }

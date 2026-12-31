@@ -62,7 +62,8 @@
 //!   clocks.
 //! - `poll_oneoff` supports clock subscriptions, whose absolute timeouts are converted to
 //!   relative timeouts by reading the clock, and waits for the shortest timeout with `timer`.
-//!   Subscriptions to file descriptors immediately produce an event with the error `EBADF`.
+//!   Subscriptions to file descriptors immediately produce an event. It contains the error `EBADF`
+//!   unless the file descriptor is open in the virtual filesystem (see below).
 //! - `wasi:clocks/monotonic-clock.now` and `wasi:clocks/wall-clock.now` read the clock with
 //!   `timer` and `realtime-clock`.
 //!
@@ -83,6 +84,43 @@
 //! module. Requests and responses are written to a 128 kiB buffer that is allocated by growing
 //! the memory of the module by two pages the first time it is needed.
 //!
+//! # Virtual filesystem
+//!
+//! If [`FilesystemAccess::PersonalData`] is passed to [`rewrite`], and the module imports
+//! `fd_prestat_get` or a function whose name starts with `path_`, then all the functions of WASI
+//! preview 0 and 1 whose name starts with `fd_` or `path_` are implemented by a virtual filesystem.
+//! It is made of the following directories:
+//!
+//! - `/persistent-storage/<public key>/<message>` contains the files of a vault of the
+//!   `persistent-storage` interface. The program sees the vaults that the `personal-data-access`
+//!   interface lists, and changes to this list are visible immediately. The public key is in
+//!   hexadecimal. In the message, every byte that is `%`, `/`, a control character, or that isn't
+//!   UTF-8 is replaced with `%` followed with its value in hexadecimal. The first character of `.`
+//!   and `..` is replaced as well, and an empty message becomes `%`.
+//! - `/tmp` is initially empty, and its content only exists in the memory of the program.
+//!
+//! The program can't create anything outside of `/tmp` and of the vaults.
+//!
+//! A vault is opened the first time that the program accesses its content, by asking
+//! `personal-data-access` for a signature. The program waits in the meantime, including for the user
+//! to give their permission. The error is `EACCES` if the signature is refused. The vault then
+//! remains open until the program ends.
+//!
+//! There are some differences with the filesystem of a typical operating system:
+//!
+//! - All the dates are 0, and trying to modify them returns `ENOTSUP`.
+//! - Creating a link returns `ENOTSUP`.
+//! - While a file of a vault is open for writing, removing it, renaming it, or opening it for writing
+//!   from a different program returns `EBUSY`. This isn't the case for `/tmp`.
+//! - Moving something between two vaults, or between a vault and `/tmp`, returns `EXDEV`. Programs
+//!   normally handle this by copying the files.
+//! - The standard input, output, and error aren't open, and using them returns `EBADF`.
+//!
+//! The rewritten module imports the `request` function of `persistent-storage` and
+//! `personal-data-access`, and the `notification` function of `persistent-storage`, even if the
+//! program only uses `/tmp`. The virtual filesystem allocates its own memory by growing the one of
+//! the module.
+//!
 //! # Programs that use Redshirt interfaces themselves
 //!
 //! The requests sent by the replacement functions have the identifier 0, and a replacement
@@ -101,8 +139,8 @@
 //! doesn't have a 32-bit linear memory while the function needs to access memory, or if
 //! `cabi_realloc` is required but isn't exported with the expected signature, the body of the
 //! replacement function consists in an `unreachable` instruction. The body of the functions
-//! replacing all the other WASI functions also currently consists in an `unreachable`
-//! instruction.
+//! replacing all the other WASI functions, including the ones of the virtual filesystem if it isn't
+//! used, also currently consists in an `unreachable` instruction.
 //!
 //! Additionally, if the module exports a function named `_start`, which is what WASI programs
 //! export as their entry point, and doesn't export anything named `main`, then the function
@@ -126,6 +164,8 @@ use alloc::{borrow::ToOwned as _, string::String, vec, vec::Vec};
 use core::{convert::Infallible, fmt};
 use wasm_encoder::reencode::{self, Reencode};
 
+mod filesystem;
+
 mod random_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
 }
@@ -138,6 +178,16 @@ mod timer_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
 }
 
+/// Files that a program has access to. See the documentation of the crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesystemAccess {
+    /// The functions of WASI that concern files trap.
+    None,
+    /// If the program opens files, it sees a virtual filesystem, and uses the `persistent-storage`
+    /// and `personal-data-access` interfaces.
+    PersonalData,
+}
+
 /// Rewrites the given Wasm module that uses WASI so that it uses Redshirt interfaces instead.
 ///
 /// `args` and `env` are the command line arguments and the environment variables (as name and
@@ -145,7 +195,12 @@ mod timer_interface {
 /// is, by convention, the name of the program.
 ///
 /// See the documentation of the crate for details.
-pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
+pub fn rewrite(
+    wasm: &[u8],
+    args: &[&str],
+    env: &[(&str, &str)],
+    filesystem_access: FilesystemAccess,
+) -> Result<Vec<u8>, Error> {
     // Each argument or environment variable takes at most 16 bytes of memory in addition to
     // the length of its strings (two pointers and two lengths in the canonical ABI). Making
     // sure that the total fits in a `u32` guarantees that the offsets calculated when
@@ -197,6 +252,8 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     let mut cabi_realloc_export = None;
     // Number of globals of the module, imported or defined.
     let mut num_globals = 0u32;
+    // Number of tables of the module, imported or defined.
+    let mut num_tables = 0u32;
     for payload in wasmparser::Parser::new(0).parse_all(wasm) {
         match payload.map_err(Error::InvalidWasm)? {
             wasmparser::Payload::ImportSection(section) => {
@@ -245,6 +302,9 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                         (wasmparser::TypeRef::Global(_), false) => {
                             num_globals += 1;
                         }
+                        (wasmparser::TypeRef::Table(_), false) => {
+                            num_tables += 1;
+                        }
                         (_, true) => {
                             return Err(Error::NonFunctionWasiImport {
                                 module: import.module.to_owned(),
@@ -273,6 +333,9 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
             }
             wasmparser::Payload::GlobalSection(section) => {
                 num_globals += section.count();
+            }
+            wasmparser::Payload::TableSection(section) => {
+                num_tables += section.count();
             }
             wasmparser::Payload::MemorySection(section) => {
                 for memory in section {
@@ -362,6 +425,19 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     }
     let uses_interfaces = uses_timer || uses_realtime_clock || uses_random;
 
+    // Programs that don't have any function that accepts a path can't open any file. In particular,
+    // almost all programs import `fd_write` in order to write to the standard output.
+    let filesystem = if has_memory32
+        && filesystem_access == FilesystemAccess::PersonalData
+        && wasi_imports.iter().any(|import| {
+            import.normalized_module == "wasi_snapshot_preview1"
+                && (import.name.starts_with("path_") || import.name == "fd_prestat_get")
+        }) {
+        Some(filesystem::Filesystem::new())
+    } else {
+        None
+    };
+
     // The validator guarantees that the number of functions and types is way below
     // `u32::MAX`, so none of the additions below can overflow.
     let num_kept_imports = u32::try_from(
@@ -380,7 +456,12 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     let timer_request_import = wait_for_response_import + u32::from(uses_interfaces);
     let realtime_clock_request_import = timer_request_import + u32::from(uses_timer);
     let random_request_import = realtime_clock_request_import + u32::from(uses_realtime_clock);
-    let num_added_imports = random_request_import + u32::from(uses_random) - num_kept_imports;
+    let filesystem_first_import = random_request_import + u32::from(uses_random);
+    let num_added_imports = filesystem_first_import
+        + filesystem
+            .as_ref()
+            .map_or(0, |filesystem| filesystem.num_added_imports())
+        - num_kept_imports;
     let mut next_kept_import = 0;
     let mut next_replacement = num_kept_imports + num_added_imports + num_defined_functions;
     for is_wasi in function_imports_are_wasi {
@@ -406,6 +487,12 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     let monotonic_now_function = scratch_function + 3;
     let wake_up_in_function = scratch_function + 4;
     let realtime_now_function = scratch_function + 3 + 2 * u32::from(uses_timer);
+    // The functions of the virtual filesystem are added after the helper functions.
+    let filesystem_first_function = if uses_interfaces {
+        realtime_now_function + u32::from(uses_realtime_clock)
+    } else {
+        next_replacement
+    };
 
     // Types added to the rewritten module, placed after the existing ones.
     let num_types = u32::try_from(func_types.len()).unwrap_or_else(|_| unreachable!());
@@ -415,10 +502,12 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     let i32_to_i64_type = num_types + 3;
     let void_to_i64_type = num_types + 4;
     let i64_to_void_type = num_types + 5;
+    let filesystem_first_type = num_types + if uses_interfaces { 6 } else { 0 };
 
     // Index of the global that holds the address of the scratch buffer, added after the
-    // existing globals.
+    // existing globals if `uses_interfaces` is `true`.
     let scratch_global = num_globals;
+    let filesystem_first_global = num_globals + u32::from(uses_interfaces);
 
     // Generate the body of each replacement function.
     // The module has been validated, so all the function and type indices are in range, and
@@ -870,7 +959,7 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                 //
                 // A first pass over the subscriptions calculates the shortest timeout, and
                 // writes an event for each subscription that is ready immediately: file
-                // descriptors, which aren't supported, and invalid clocks. If no event has
+                // descriptors, which are always ready or invalid, and invalid clocks. If no event has
                 // been written, the function waits for the shortest timeout. A second pass
                 // then writes an event for each clock subscription whose timeout has elapsed.
                 // Clock subscriptions with a relative timeout are thus all considered as
@@ -925,7 +1014,7 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                     .i32_const(2)
                     .i32_ge_u()
                     .if_(wasm_encoder::BlockType::Empty);
-                write_poll_event(&mut instructions, None);
+                write_poll_event(&mut instructions, PollEventError::InvalidClock);
                 instructions.else_();
                 write_poll_relative_timeout(
                     &mut instructions,
@@ -952,8 +1041,19 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                     .i32_const(28)
                     .return_()
                     .end();
-                // File descriptors aren't supported, and `EBADF` (8) is reported.
-                write_poll_event(&mut instructions, Some(8));
+                // Without a virtual filesystem, no file descriptor is open, and `EBADF` (8) is
+                // reported.
+                write_poll_event(
+                    &mut instructions,
+                    match &filesystem {
+                        Some(filesystem) => PollEventError::Descriptor {
+                            prepare_function: filesystem_first_function
+                                + filesystem.prepare_function(),
+                            poll_function: filesystem_first_function + filesystem.poll_function(),
+                        },
+                        None => PollEventError::Constant(8),
+                    },
+                );
                 instructions
                     .end()
                     .local_get(4)
@@ -1018,7 +1118,7 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                     .local_get(12)
                     .i64_le_u()
                     .if_(wasm_encoder::BlockType::Empty);
-                write_poll_event(&mut instructions, Some(0));
+                write_poll_event(&mut instructions, PollEventError::Constant(0));
                 instructions
                     .end()
                     .end()
@@ -1176,8 +1276,23 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
                     .i32_const(0);
             }
             _ => {
-                // TODO: implement using the appropriate Redshirt interfaces
-                instructions.unreachable();
+                if let Some(filesystem) = &filesystem
+                    && module == "wasi_snapshot_preview1"
+                    && let Some(function) = filesystem.wasi_function(
+                        import.name,
+                        import.module == "wasi_unstable",
+                        func_type,
+                    )
+                {
+                    instructions.call(filesystem_first_function + filesystem.prepare_function());
+                    for (parameter, _) in (0..).zip(func_type.params()) {
+                        instructions.local_get(parameter);
+                    }
+                    instructions.call(filesystem_first_function + function);
+                } else {
+                    // TODO: implement using the appropriate Redshirt interfaces
+                    instructions.unreachable();
+                }
             }
         }
 
@@ -1195,9 +1310,18 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
     // end of the linear memory the first time it is needed. Requests are written at the start
     // of the buffer, and messages are received at offset 16.
     let mut added_types = Vec::new();
+    let mut added_globals = Vec::new();
     let mut added_imports = Vec::new();
     let mut helper_functions = Vec::new();
     if uses_interfaces {
+        added_globals.push((
+            wasm_encoder::GlobalType {
+                val_type: wasm_encoder::ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            wasm_encoder::ConstExpr::i32_const(-1),
+        ));
         added_types.extend([
             // `request`.
             wasm_encoder::FuncType::new(
@@ -1551,14 +1675,37 @@ pub fn rewrite(wasm: &[u8], args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u
         }
     }
 
+    let mut added_table = None;
+    if let Some(filesystem) = &filesystem {
+        let generated = filesystem.generate(&filesystem::Layout {
+            first_type: filesystem_first_type,
+            first_import: filesystem_first_import,
+            first_function: filesystem_first_function,
+            first_global: filesystem_first_global,
+            table: num_tables,
+        });
+        added_types.extend(generated.types);
+        added_imports.extend(generated.imports);
+        added_globals.extend(generated.globals);
+        helper_functions.extend(generated.functions);
+        added_table = Some(AddedTable {
+            index: num_tables,
+            size: generated.table_size,
+            elements: generated.elements,
+        });
+    }
+
     let mut rewriter = Rewriter {
         wasi_imports,
         replacement_functions,
         added_types,
         added_imports,
         helper_functions,
-        add_scratch_global: uses_interfaces,
+        added_globals,
         global_section_emitted: false,
+        added_table,
+        table_section_emitted: false,
+        element_section_emitted: false,
         function_indices,
         main_export: start_export.filter(|_| !has_main_export),
         function_section_emitted: false,
@@ -1635,6 +1782,40 @@ struct WasiImport<'a> {
     type_index: u32,
 }
 
+/// See [`Rewriter::added_table`].
+struct AddedTable {
+    /// Index of the table in the rewritten module.
+    index: u32,
+    /// Number of elements.
+    size: u64,
+    /// Offset in the table, and indices of functions in the rewritten module.
+    elements: Vec<(wasm_encoder::ConstExpr, Vec<u32>)>,
+}
+
+impl AddedTable {
+    /// Adds the table to a section.
+    fn write_table(&self, tables: &mut wasm_encoder::TableSection) {
+        tables.table(wasm_encoder::TableType {
+            element_type: wasm_encoder::RefType::FUNCREF,
+            table64: false,
+            minimum: self.size,
+            maximum: Some(self.size),
+            shared: false,
+        });
+    }
+
+    /// Adds the content of the table to a section.
+    fn write_elements(&self, elements: &mut wasm_encoder::ElementSection) {
+        for (offset, functions) in &self.elements {
+            elements.active(
+                Some(self.index),
+                offset,
+                wasm_encoder::Elements::Functions(functions.into()),
+            );
+        }
+    }
+}
+
 /// Implementation of [`Reencode`] that performs the rewriting.
 struct Rewriter<'a> {
     /// List of all the WASI functions imported by the original module, in the order of the
@@ -1649,11 +1830,16 @@ struct Rewriter<'a> {
     added_imports: Vec<(String, &'static str, u32)>,
     /// Functions to add after the replacement functions, as type index and body.
     helper_functions: Vec<(u32, wasm_encoder::Function)>,
-    /// If `true`, a mutable `i32` global initialized to `-1` must be added after the globals of
-    /// the original module.
-    add_scratch_global: bool,
+    /// Globals to add after the globals of the original module.
+    added_globals: Vec<(wasm_encoder::GlobalType, wasm_encoder::ConstExpr)>,
     /// `true` if the global section of the rewritten module has been written.
     global_section_emitted: bool,
+    /// Table to add after the tables of the original module.
+    added_table: Option<AddedTable>,
+    /// `true` if the table section of the rewritten module has been written.
+    table_section_emitted: bool,
+    /// `true` if the element section of the rewritten module has been written.
+    element_section_emitted: bool,
     /// For each function index of the original module, the corresponding function index in
     /// the rewritten module.
     function_indices: Vec<u32>,
@@ -1723,17 +1909,36 @@ impl Reencode for Rewriter<'_> {
         section: wasmparser::GlobalSectionReader<'_>,
     ) -> Result<(), reencode::Error> {
         reencode::utils::parse_global_section(self, globals, section)?;
-        if self.add_scratch_global {
-            globals.global(
-                wasm_encoder::GlobalType {
-                    val_type: wasm_encoder::ValType::I32,
-                    mutable: true,
-                    shared: false,
-                },
-                &wasm_encoder::ConstExpr::i32_const(-1),
-            );
+        for (ty, value) in &self.added_globals {
+            globals.global(*ty, value);
         }
         self.global_section_emitted = true;
+        Ok(())
+    }
+
+    fn parse_table_section(
+        &mut self,
+        tables: &mut wasm_encoder::TableSection,
+        section: wasmparser::TableSectionReader<'_>,
+    ) -> Result<(), reencode::Error> {
+        reencode::utils::parse_table_section(self, tables, section)?;
+        if let Some(added_table) = &self.added_table {
+            added_table.write_table(tables);
+        }
+        self.table_section_emitted = true;
+        Ok(())
+    }
+
+    fn parse_element_section(
+        &mut self,
+        elements: &mut wasm_encoder::ElementSection,
+        section: wasmparser::ElementSectionReader<'_>,
+    ) -> Result<(), reencode::Error> {
+        reencode::utils::parse_element_section(self, elements, section)?;
+        if let Some(added_table) = &self.added_table {
+            added_table.write_elements(elements);
+        }
+        self.element_section_emitted = true;
         Ok(())
     }
 
@@ -1828,7 +2033,25 @@ impl Reencode for Rewriter<'_> {
             self.function_section_emitted = true;
         }
 
-        if self.add_scratch_global
+        if let Some(added_table) = &self.added_table
+            && !self.table_section_emitted
+            && !matches!(
+                before,
+                Some(
+                    wasm_encoder::SectionId::Type
+                        | wasm_encoder::SectionId::Import
+                        | wasm_encoder::SectionId::Function
+                        | wasm_encoder::SectionId::Table
+                )
+            )
+        {
+            let mut tables = wasm_encoder::TableSection::new();
+            added_table.write_table(&mut tables);
+            module.section(&tables);
+            self.table_section_emitted = true;
+        }
+
+        if !self.added_globals.is_empty()
             && !self.global_section_emitted
             && !matches!(
                 before,
@@ -1844,16 +2067,28 @@ impl Reencode for Rewriter<'_> {
             )
         {
             let mut globals = wasm_encoder::GlobalSection::new();
-            globals.global(
-                wasm_encoder::GlobalType {
-                    val_type: wasm_encoder::ValType::I32,
-                    mutable: true,
-                    shared: false,
-                },
-                &wasm_encoder::ConstExpr::i32_const(-1),
-            );
+            for (ty, value) in &self.added_globals {
+                globals.global(*ty, value);
+            }
             module.section(&globals);
             self.global_section_emitted = true;
+        }
+
+        if let Some(added_table) = &self.added_table
+            && !self.element_section_emitted
+            && matches!(
+                before,
+                None | Some(
+                    wasm_encoder::SectionId::DataCount
+                        | wasm_encoder::SectionId::Code
+                        | wasm_encoder::SectionId::Data
+                )
+            )
+        {
+            let mut elements = wasm_encoder::ElementSection::new();
+            added_table.write_elements(&mut elements);
+            module.section(&elements);
+            self.element_section_emitted = true;
         }
 
         if !self.code_section_emitted
@@ -1958,11 +2193,24 @@ fn check_bytes(
         .end();
 }
 
+/// Error code of an event in the implementation of `poll_oneoff`.
+enum PollEventError {
+    /// Always the same value.
+    Constant(i32),
+    /// `ENOTSUP` (58) if the clock of the subscription is a CPU time clock, and `EINVAL` (28)
+    /// otherwise.
+    InvalidClock,
+    /// Returned by the virtual filesystem. See [`filesystem::Filesystem::prepare_function`] and
+    /// [`filesystem::Filesystem::poll_function`].
+    Descriptor {
+        prepare_function: u32,
+        poll_function: u32,
+    },
+}
+
 /// Appends to `instructions` instructions that write an event in the implementation of
-/// `poll_oneoff`, using the locals described there. The error code of the event is `error`,
-/// or, if `None`, `ENOTSUP` (58) if the clock of the subscription is a CPU time clock and
-/// `EINVAL` (28) otherwise.
-fn write_poll_event(instructions: &mut wasm_encoder::InstructionSink<'_>, error: Option<i32>) {
+/// `poll_oneoff`, using the locals described there.
+fn write_poll_event(instructions: &mut wasm_encoder::InstructionSink<'_>, error: PollEventError) {
     // An event consists in the user data of the subscription (`u64`) at offset 0, the error
     // code (`u16`) at offset 8, the type of the event (`u8`, the same as the tag of the
     // subscription) at offset 10, and the size and flags of the file descriptor events,
@@ -1979,10 +2227,22 @@ fn write_poll_event(instructions: &mut wasm_encoder::InstructionSink<'_>, error:
         .i64_store(mem_arg(0))
         .local_get(9);
     match error {
-        Some(error) => {
+        PollEventError::Constant(error) => {
             instructions.i32_const(error);
         }
-        None => {
+        PollEventError::Descriptor {
+            prepare_function,
+            poll_function,
+        } => {
+            // The file descriptor is at the same offset in all the versions of WASI.
+            // TODO: report the number of bytes that can be read
+            instructions
+                .call(prepare_function)
+                .local_get(5)
+                .i32_load(mem_arg(16))
+                .call(poll_function);
+        }
+        PollEventError::InvalidClock => {
             instructions
                 .i32_const(58)
                 .i32_const(28)
