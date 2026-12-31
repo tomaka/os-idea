@@ -10,6 +10,7 @@ members = [
     "p2p-lib",
     "p2p-lib-mdns",
     "p2p-lib-quic",
+    "personal-data-access-granting",
     "tcp-denied",
     "test",
     "udp-denied",

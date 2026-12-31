@@ -55,6 +55,7 @@ pub fn build_wasm_programs_unordered(
         "filesystem-coordinator",
         "http3-test",
         "p2p-bin",
+        "personal-data-access-granting",
         "tcp-denied",
         "test",
         "udp-denied",
