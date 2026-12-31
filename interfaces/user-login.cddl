@@ -23,17 +23,11 @@ message =
     challenge-signed-notification /
     challenge-refused-notification
 
-; A user is now logged in.
-;
-; If the login program has already logged in this user, the list of vaults replaces the previous
-; one.
+; A user is now logged in. Has no effect if the login program has already logged in this user.
 user-logged-in-notification = [
     tag: 0x1da3cefff09d4911,
     ; Ed25519 public key of the user.
     public-key: bytes .size 32,
-    ; Messages of the vaults of this user that can be used, as defined by `persistent-storage`. In
-    ; no particular order. The vaults don't need to exist yet. Duplicates are ignored.
-    vault-messages: [ * bytes ],
 ]
 
 ; A user is no longer logged in. Has no effect if the login program hasn't logged in this user.
@@ -62,18 +56,17 @@ next-challenge-response = [
     challenge-id: uint,
     ; Public key of the program that wants to open the vault.
     program: bytes .size 32,
-    ; User that must sign the challenge. It was logged in, and the vault was in its list, when this
-    ; response was sent.
+    ; User that must sign the challenge. It was logged in when this response was sent.
     public-key: bytes .size 32,
-    ; Message of the vault to open.
+    ; Message of the vault to open, as defined by `persistent-storage`. It is chosen by the handler of
+    ; this interface, and the login program might never have seen it before.
     vault-message: bytes,
     ; Found in the `open-vault-response` of `persistent-storage`.
     challenge: bytes .size 32,
 ]
 
 ; Has no effect if the challenge has already been signed or refused, or is no longer needed. This is
-; the case if the program that wants to open the vault has terminated, if the user is logged out, or
-; if the vault is no longer in the list.
+; the case if the program that wants to open the vault has terminated, or if the user is logged out.
 challenge-signed-notification = [
     tag: 0xfa89e8baab2503ee,
     challenge-id: uint,

@@ -3,12 +3,12 @@
 //! Connects the users of the `user-login` interface with the ones of `personal-data-access`.
 //!
 //! Every client sees the vaults of all the users that are logged in, no matter which login program
-//! has logged them in. The access to a vault is controlled by the login program, which knows which
+//! has logged them in. Every user has the same list of vaults. The access to a vault is controlled by the login program, which knows which
 //! client asks for each signature and can refuse it.
 //!
-//! Each challenge to sign is assigned to one login program that has the vault in its lists. If the
-//! vault is removed from the lists of this login program, the challenge is assigned to another one,
-//! or is answered with an error if there is none.
+//! Each challenge to sign is assigned to one login program that has logged in the user. If this
+//! login program logs out the user, the challenge is assigned to another one, or is answered with an
+//! error if there is none.
 
 // TODO: all the clients see the public keys of all the users and the messages of all their vaults,
 // even if the user would refuse to let them open these vaults
@@ -22,13 +22,14 @@ use kernel_bindings::{DeliveryKind, Message};
 
 mod tests;
 
-/// Vaults and requests of all the programs. The default value doesn't contain any program.
-#[derive(Default)]
+/// Users and requests of all the programs.
 pub struct Granting {
-    /// All the users that are logged in. The keys are the public key of the login program and the
-    /// public key of the user, and the values are the messages of the vaults.
-    logins: BTreeMap<([u8; 32], [u8; 32]), BTreeSet<Vec<u8>>>,
-    /// Union of all the vaults of [`Granting::logins`]. This is what the clients see.
+    /// Messages of the vaults that each user has.
+    vault_messages: &'static [&'static [u8]],
+    /// All the users that are logged in. Contains the public key of the login program and the public
+    /// key of the user.
+    logins: BTreeSet<([u8; 32], [u8; 32])>,
+    /// Vaults of all the users of [`Granting::logins`]. This is what the clients see.
     vaults: BTreeSet<Vault>,
     /// Incremented every time that [`Granting::vaults`] changes.
     vaults_version: u64,
@@ -38,8 +39,8 @@ pub struct Granting {
     /// Public key of the sender and identifier of each `next-challenge-request` that hasn't been
     /// answered. None of these login programs has a challenge that hasn't been delivered.
     pending_next_challenges: Vec<([u8; 32], u32)>,
-    /// Challenges that are waiting to be signed. The vault is always in the lists of the login
-    /// program that the challenge is assigned to.
+    /// Challenges that are waiting to be signed. The user is always logged in by the login program
+    /// that the challenge is assigned to.
     challenges: BTreeMap<u64, Challenge>,
     /// Key of the next entry to insert in [`Granting::challenges`].
     next_challenge_id: u64,
@@ -49,7 +50,7 @@ pub struct Granting {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Vault {
     public_key: [u8; 32],
-    message: Vec<u8>,
+    message: &'static [u8],
 }
 
 /// See [`Granting::challenges`].
@@ -67,6 +68,23 @@ struct Challenge {
 }
 
 impl Granting {
+    /// Initializes the state, without any program.
+    ///
+    /// `vault_messages` contains the messages of the vaults that each user has. Duplicates are
+    /// ignored.
+    pub fn new(vault_messages: &'static [&'static [u8]]) -> Self {
+        Granting {
+            vault_messages,
+            logins: BTreeSet::new(),
+            vaults: BTreeSet::new(),
+            vaults_version: 0,
+            pending_lists: Vec::new(),
+            pending_next_challenges: Vec::new(),
+            challenges: BTreeMap::new(),
+            next_challenge_id: 0,
+        }
+    }
+
     /// Processes a message received by the program.
     ///
     /// `respond` is called for each request that must be answered, with the public key of the sender
@@ -101,29 +119,31 @@ impl Granting {
                 } else if let Ok(request) =
                     personal_data_access::SignChallengeRequest::decode(&message.content)
                 {
-                    self.assign_challenge(
-                        sender,
-                        id,
-                        Vault {
-                            public_key: request.vault.public_key,
-                            message: request.vault.message.to_vec(),
-                        },
-                        request.challenge,
-                        &mut respond,
-                    );
+                    let vault = self.vaults.iter().find(|vault| {
+                        vault.public_key == request.vault.public_key
+                            && vault.message == request.vault.message
+                    });
+                    match vault.cloned() {
+                        Some(vault) => self.assign_challenge(
+                            sender,
+                            id,
+                            vault,
+                            request.challenge,
+                            &mut respond,
+                        ),
+                        None => {
+                            let mut response = Vec::new();
+                            personal_data_access::VaultNotFound { tag: () }
+                                .encode_into(|bytes| response.extend_from_slice(bytes));
+                            respond(&sender, id, &response);
+                        }
+                    }
                     self.deliver_challenges(&mut respond);
                 }
             }
             DeliveryKind::Notification { .. } => {
                 if let Ok(login) = user_login::UserLoggedInNotification::decode(&message.content) {
-                    self.logins.insert(
-                        (sender, login.public_key),
-                        login
-                            .vault_messages
-                            .iter()
-                            .map(|message| message.to_vec())
-                            .collect::<BTreeSet<_>>(),
-                    );
+                    self.logins.insert((sender, login.public_key));
                     self.logins_changed(&mut respond);
                 } else if let Ok(logout) =
                     user_login::UserLoggedOutNotification::decode(&message.content)
@@ -164,7 +184,7 @@ impl Granting {
                 self.pending_next_challenges
                     .retain(|(login_program, _)| *login_program != sender);
                 self.logins
-                    .retain(|(login_program, _), _| *login_program != sender);
+                    .retain(|(login_program, _)| *login_program != sender);
                 self.logins_changed(&mut respond);
             }
             DeliveryKind::UserTerminated => {
@@ -183,10 +203,10 @@ impl Granting {
         let vaults = self
             .logins
             .iter()
-            .flat_map(|((_, public_key), messages)| {
-                messages.iter().map(|message| Vault {
+            .flat_map(|(_, public_key)| {
+                self.vault_messages.iter().map(|message| Vault {
                     public_key: *public_key,
-                    message: message.clone(),
+                    message,
                 })
             })
             .collect::<BTreeSet<_>>();
@@ -203,9 +223,7 @@ impl Granting {
         let to_reassign = self
             .challenges
             .extract_if(.., |_, challenge| {
-                !logins
-                    .get(&(challenge.login_program, challenge.vault.public_key))
-                    .is_some_and(|messages| messages.contains(&challenge.vault.message))
+                !logins.contains(&(challenge.login_program, challenge.vault.public_key))
             })
             .collect::<Vec<_>>();
         for (_, challenge) in to_reassign {
@@ -221,7 +239,7 @@ impl Granting {
     }
 
     /// Inserts a challenge in [`Granting::challenges`], or answers the request if no login program
-    /// has this vault. [`Granting::deliver_challenges`] must be called afterwards.
+    /// has logged in the user. [`Granting::deliver_challenges`] must be called afterwards.
     fn assign_challenge(
         &mut self,
         client: [u8; 32],
@@ -230,14 +248,12 @@ impl Granting {
         challenge: [u8; 32],
         respond: &mut impl FnMut(&[u8; 32], u32, &[u8]),
     ) {
-        let login_program = self
+        let Some((login_program, _)) = self
             .logins
             .iter()
-            .find(|((_, public_key), messages)| {
-                *public_key == vault.public_key && messages.contains(&vault.message)
-            })
-            .map(|((login_program, _), _)| *login_program);
-        let Some(login_program) = login_program else {
+            .find(|(_, public_key)| *public_key == vault.public_key)
+            .copied()
+        else {
             let mut response = Vec::new();
             personal_data_access::VaultNotFound { tag: () }
                 .encode_into(|bytes| response.extend_from_slice(bytes));
@@ -280,7 +296,7 @@ impl Granting {
                 challenge_id: *challenge_id,
                 program: challenge.client,
                 public_key: challenge.vault.public_key,
-                vault_message: &challenge.vault.message,
+                vault_message: challenge.vault.message,
                 challenge: challenge.challenge,
             }
             .encode_into(|bytes| response.extend_from_slice(bytes));
@@ -322,7 +338,7 @@ impl Granting {
                 .iter()
                 .map(|vault| personal_data_access::Vault {
                     public_key: vault.public_key,
-                    message: &vault.message,
+                    message: vault.message,
                 })
                 .collect::<Vec<_>>(),
         }

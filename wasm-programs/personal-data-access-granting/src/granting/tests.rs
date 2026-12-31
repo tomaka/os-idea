@@ -45,8 +45,8 @@ fn fuzz() {
     let mut num_reassigned = 0;
 
     for _ in 0..200 {
-        let mut granting = Granting::default();
-        let mut logins = BTreeMap::<([u8; 32], [u8; 32]), BTreeSet<Vec<u8>>>::new();
+        let mut granting = Granting::new(&[b"", b"a", b"a"]);
+        let mut logins = BTreeSet::<([u8; 32], [u8; 32])>::new();
         let mut pending = BTreeMap::<([u8; 32], u32), Pending>::new();
         let mut received = BTreeMap::<u64, Received>::new();
         // Lists that have been sent, by version.
@@ -71,19 +71,12 @@ fn fuzz() {
 
             let kind = match random(12) {
                 0 | 1 => {
-                    let messages = (0..random(4))
-                        .map(|_| vec![b'a'; usize::try_from(random(3)).unwrap()])
-                        .collect::<Vec<_>>();
                     user_login::UserLoggedInNotification {
                         tag: (),
                         public_key,
-                        vault_messages: messages.iter().map(|m| &**m).collect::<Vec<_>>(),
                     }
                     .encode_into(|bytes| content.extend_from_slice(bytes));
-                    logins.insert(
-                        (sender, public_key),
-                        messages.into_iter().collect::<BTreeSet<_>>(),
-                    );
+                    logins.insert((sender, public_key));
                     DeliveryKind::Notification {
                         interface: user_login::HASH,
                     }
@@ -186,7 +179,7 @@ fn fuzz() {
                 _ if random(3) == 0 => {
                     if random(2) == 0 {
                         content.extend_from_slice(&user_login::HASH);
-                        logins.retain(|(login_program, _), _| *login_program != sender);
+                        logins.retain(|(login_program, _)| *login_program != sender);
                         pending.retain(|(program, _), request| {
                             *program != sender || !matches!(request, Pending::NextChallenge)
                         });
@@ -215,12 +208,10 @@ fn fuzz() {
                 }
             };
 
-            // The vaults that a login program no longer lists can't be signed by it anymore.
+            // A login program can't sign for a user that it has logged out.
             let mut abandoned = BTreeSet::new();
             received.retain(|_, received| {
-                let keep = logins
-                    .get(&(received.login_program, received.vault.0))
-                    .is_some_and(|messages| messages.contains(&received.vault.1));
+                let keep = logins.contains(&(received.login_program, received.vault.0));
                 if !keep {
                     abandoned.insert(received.challenge);
                 }
@@ -228,11 +219,7 @@ fn fuzz() {
             });
             let vaults = logins
                 .iter()
-                .flat_map(|((_, public_key), messages)| {
-                    messages
-                        .iter()
-                        .map(|message| (*public_key, message.clone()))
-                })
+                .flat_map(|(_, public_key)| [(*public_key, Vec::new()), (*public_key, vec![b'a'])])
                 .collect::<BTreeSet<_>>();
 
             let mut responses = Vec::new();
@@ -296,7 +283,7 @@ fn fuzz() {
                         let response =
                             user_login::NextChallengeResponse::decode(&response).unwrap();
                         let vault = (response.public_key, response.vault_message.to_vec());
-                        assert!(logins[&(program, vault.0)].contains(&vault.1));
+                        assert!(logins.contains(&(program, vault.0)));
                         assert!(pending.iter().any(|((client, _), request)| {
                             *client == response.program
                                 && matches!(request, Pending::Sign { vault: v, challenge }
@@ -335,22 +322,19 @@ fn fuzz() {
                     }
                     Pending::Sign { vault, challenge } => {
                         assert!(vaults.contains(vault));
-                        // Either being signed, or one of the login programs that have the vault isn't
+                        // Either being signed, or one of the login programs of the user isn't
                         // waiting for a challenge.
                         assert!(
                             received
                                 .values()
                                 .any(|received| received.challenge == *challenge)
-                                || logins
-                                    .iter()
-                                    .any(|((login_program, public_key), messages)| {
-                                        *public_key == vault.0
-                                            && messages.contains(&vault.1)
-                                            && !pending.iter().any(|((program, _), request)| {
-                                                program == login_program
-                                                    && matches!(request, Pending::NextChallenge)
-                                            })
-                                    })
+                                || logins.iter().any(|(login_program, public_key)| {
+                                    *public_key == vault.0
+                                        && !pending.iter().any(|((program, _), request)| {
+                                            program == login_program
+                                                && matches!(request, Pending::NextChallenge)
+                                        })
+                                })
                         );
                     }
                     Pending::NextChallenge => {}
