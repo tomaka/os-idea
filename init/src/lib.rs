@@ -13,7 +13,6 @@ mod files_disks;
 mod gpu;
 mod input;
 mod kernel_modules;
-mod memory_budget;
 mod network;
 mod programs;
 mod tcp;
@@ -394,15 +393,7 @@ pub fn run() -> ! {
     );
     let mut vulkan = vulkan::Vulkan::new(gpus, displays);
 
-    let system_info = rustix::system::sysinfo();
-    let total_memory = usize::try_from(
-        u64::from(system_info.totalram).saturating_mul(u64::from(system_info.mem_unit)),
-    )
-    .unwrap_or(usize::MAX);
-    let compiler = compiler::Compiler::new(
-        Arc::clone(&events_waker),
-        Arc::new(memory_budget::MemoryBudget::new(total_memory)),
-    );
+    let compiler = compiler::Compiler::new(Arc::clone(&events_waker));
     // `true` if `programs.make_progress` must be called.
     let mut programs_changed = true;
 

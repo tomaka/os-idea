@@ -18,7 +18,6 @@
 use crate::{
     alloc_mmap::Mmap,
     compiler::{PrepareProgramError, PreparedProgram, ProgramSource, ProgramToPrepare},
-    memory_budget::Limited,
 };
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -147,7 +146,7 @@ impl ExecutorInterface {
     /// requests.
     pub fn user_terminated(
         &mut self,
-        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
+        executor: &executor::Executor<Mmap, Mmap, Mmap>,
         user: &[u8; 32],
     ) {
         self.starting_programs.retain(|_, program| {
@@ -184,7 +183,7 @@ impl ExecutorInterface {
     /// case it will be returned later.
     pub fn request(
         &mut self,
-        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
+        executor: &executor::Executor<Mmap, Mmap, Mmap>,
         sender: [u8; 32],
         id: u32,
         message: &[u8],
@@ -336,7 +335,7 @@ impl ExecutorInterface {
     /// nothing if the external program isn't registered.
     pub fn on_message_ready(
         &mut self,
-        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
+        executor: &executor::Executor<Mmap, Mmap, Mmap>,
         public_key: &[u8; 32],
     ) -> Vec<Response> {
         let mut responses = Vec::new();
@@ -405,7 +404,7 @@ impl ExecutorInterface {
     /// Panics if the identifier is invalid.
     pub fn prepare_finished(
         &mut self,
-        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
+        executor: &executor::Executor<Mmap, Mmap, Mmap>,
         start_id: u32,
         outcome: Result<PreparedProgram, PrepareProgramError>,
     ) -> Option<Response> {
@@ -564,10 +563,10 @@ impl ExecutorInterface {
     /// are allowed.
     fn start(
         &mut self,
-        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
+        executor: &executor::Executor<Mmap, Mmap, Mmap>,
         user: [u8; 32],
         public_key: [u8; 32],
-        mut instance: executor::InstanceBuilder<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
+        mut instance: executor::InstanceBuilder<Mmap, Mmap, Mmap>,
         interfaces: &BTreeMap<[u8; 32], [u8; 32]>,
     ) -> executor_bindings::StartResponse {
         // The executor gives access to the native interfaces to all the instances, so this must be
@@ -661,13 +660,9 @@ impl ExecutorInterface {
 #[cfg(test)]
 mod tests {
     use super::{ExecutorInterface, InvalidMessage, executor_bindings};
-    use crate::{
-        compiler::{PrepareProgramError, prepare_program},
-        memory_budget::MemoryBudget,
-    };
+    use crate::compiler::{PrepareProgramError, prepare_program};
     use alloc::{
         collections::{BTreeMap, VecDeque},
-        sync::Arc,
         vec::Vec,
     };
     use program_mailbox::{Delivery, DeliveryKind};
@@ -678,7 +673,6 @@ mod tests {
     fn fuzz_start() {
         const NATIVE_PUBLIC_KEY: [u8; 32] = [0xff; 32];
 
-        let memory_budget = Arc::new(MemoryBudget::new(usize::MAX));
         // The interfaces `[0; 32]` and `[1; 32]` are native, and the ones up to `[4; 32]` aren't.
         let mut executor_builder = executor::ExecutorBuilder::new();
         for interface in 0..2 {
@@ -999,15 +993,10 @@ mod tests {
                     });
                     programs.retain(|(_, owner, _, _)| *owner != user);
                 }
-                let outcome = prepare_program(
-                    program,
-                    |requested| {
-                        assert_eq!(*requested, hash);
-                        load_error.map_or(Ok(wasm), Err)
-                    },
-                    &memory_budget,
-                    &std::alloc::System,
-                );
+                let outcome = prepare_program(program, |requested| {
+                    assert_eq!(*requested, hash);
+                    load_error.map_or(Ok(wasm), Err)
+                });
                 if cancelled && !truncated && !not_found && !out_of_memory {
                     assert!(matches!(outcome, Err(PrepareProgramError::Cancelled)));
                 }

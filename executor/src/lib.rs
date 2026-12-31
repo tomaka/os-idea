@@ -1848,12 +1848,6 @@ impl<'a, TCodeAlloc: Allocator> ModuleCompilation<'a, TCodeAlloc> {
         self.inner.functions_size()
     }
 
-    /// See [`low_level_vm::Compilation::next_function_size`].
-    #[inline]
-    pub fn next_function_size(&self) -> usize {
-        self.inner.next_function_size()
-    }
-
     /// See [`low_level_vm::Compilation::compile_next`].
     #[inline]
     pub fn compile_next(&self, buffers: &mut low_level_vm::CompilationBuffers) -> bool {

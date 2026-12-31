@@ -889,18 +889,6 @@ impl<'a, TCodeAlloc: Allocator> Compilation<'a, TCodeAlloc> {
             .sum::<usize>()
     }
 
-    /// Returns the size in bytes of the Wasm code of the function that the next call to
-    /// [`Compilation::compile_next`] compiles, or 0 if it doesn't compile a Wasm function.
-    ///
-    /// The time and memory needed to compile a function increase with its size. The functions are
-    /// compiled by decreasing size, and the value returned by this function thus never increases.
-    #[inline]
-    pub fn next_function_size(&self) -> usize {
-        self.bodies
-            .get(self.next_item.load(Ordering::Relaxed))
-            .map_or(0, |(_, body)| body.range().len())
-    }
-
     /// Validates and compiles one of the functions of the module that no CPU core has started
     /// compiling yet.
     ///
