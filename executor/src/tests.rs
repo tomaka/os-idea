@@ -83,7 +83,7 @@ fn native_interfaces_random() {
                 Box::new_in([0u64; 16384], Mmap::read_write()),
                 Mmap::read_write()
             )
-            .build(&executor),
+            .and_then(|instance| instance.build(&executor)),
             Err(InstanceBuilderError::DuplicatePublicKey)
         ));
 
@@ -96,7 +96,7 @@ fn native_interfaces_random() {
                 Box::new_in([0u64; 16384], Mmap::read_write()),
                 Mmap::read_write(),
             )
-            .build(&executor) else {
+            .and_then(|instance| instance.build(&executor)) else {
                 panic!()
             };
         }
@@ -338,7 +338,7 @@ fn interface_users_random() {
             Box::new_in([0u64; 16384], Mmap::read_write()),
             Mmap::read_write(),
         )
-        .build(&executor) else {
+        .and_then(|instance| instance.build(&executor)) else {
             panic!()
         };
 
@@ -354,12 +354,14 @@ fn interface_users_random() {
                 n => usize::try_from(n % 2).unwrap_or_else(|_| unreachable!()),
             };
             let public_key = [u8::try_from(index).unwrap_or_else(|_| unreachable!()); 32];
-            let mut instance = InstanceBuilder::new(
+            let Ok(mut instance) = InstanceBuilder::new(
                 &user_modules[kind],
                 public_key,
                 Box::new_in([0u64; 16384], Mmap::read_write()),
                 Mmap::read_write(),
-            );
+            ) else {
+                panic!()
+            };
             instance.register_interface_handler([5; 32], [0x80; 32]);
             let Ok(()) = instance.build(&executor) else {
                 panic!()
@@ -607,12 +609,14 @@ fn terminated_handler_random() {
             usize::try_from(1 + (rng_state >> 16) % 12).unwrap_or_else(|_| unreachable!());
         let handler_can_trap = (rng_state >> 24).is_multiple_of(2);
 
-        let handler = InstanceBuilder::new(
+        let Ok(handler) = InstanceBuilder::new(
             &handler_module,
             [0x80; 32],
             Box::new_in([0u64; 16384], Mmap::read_write()),
             Mmap::read_write(),
-        );
+        ) else {
+            panic!()
+        };
         let Ok(()) = handler.build(&executor) else {
             panic!()
         };
@@ -621,12 +625,14 @@ fn terminated_handler_random() {
             hashbrown::HashMap::<([u8; 32], u32), RequestState, fnv::FnvBuildHasher>::default();
         for index in 0..num_users {
             let public_key = [u8::try_from(index).unwrap_or_else(|_| unreachable!()); 32];
-            let mut user = InstanceBuilder::new(
+            let Ok(mut user) = InstanceBuilder::new(
                 &user_module,
                 public_key,
                 Box::new_in([0u64; 16384], Mmap::read_write()),
                 Mmap::read_write(),
-            );
+            ) else {
+                panic!()
+            };
             user.register_interface_handler([5; 32], [0x80; 32]);
             let Ok(()) = user.build(&executor) else {
                 panic!()
@@ -927,7 +933,7 @@ fn external_program_random() {
             Box::new_in([0u64; 16384], Mmap::read_write()),
             Mmap::read_write(),
         )
-        .build(&executor) else {
+        .and_then(|instance| instance.build(&executor)) else {
             panic!()
         };
 
@@ -993,12 +999,14 @@ fn external_program_random() {
 
         let num_users = 1 + u8::try_from(rng_state % 12).unwrap_or_else(|_| unreachable!());
         for index in 0..num_users {
-            let mut user = InstanceBuilder::new(
+            let Ok(mut user) = InstanceBuilder::new(
                 &user_module,
                 [index; 32],
                 Box::new_in([0u64; 16384], Mmap::read_write()),
                 Mmap::read_write(),
-            );
+            ) else {
+                panic!()
+            };
             user.register_interface_handler([5; 32], [0x90; 32]);
             let Ok(()) = user.build(&executor) else {
                 panic!()
@@ -1309,12 +1317,14 @@ fn filtered_wait_random() {
         let executor = builder.build();
 
         assert_eq!(executor.register_external_program([0x70; 32], []), Ok(()));
-        let mut instance = InstanceBuilder::new(
+        let Ok(mut instance) = InstanceBuilder::new(
             &module,
             [0x80; 32],
             Box::new_in([0u64; 16384], Mmap::read_write()),
             Mmap::read_write(),
-        );
+        ) else {
+            panic!()
+        };
         instance.register_interface_handler([7; 32], [0x70; 32]);
         let Ok(()) = instance.build(&executor) else {
             panic!()
@@ -1705,14 +1715,19 @@ fn threads_random() {
             (&handler_module, [0x11; 32], 1 + iteration % 3),
             (&client_module, [0x22; 32], num_threads),
         ] {
-            let mut instance = InstanceBuilder::new(
+            let Ok(mut instance) = InstanceBuilder::new(
                 module,
                 public_key,
                 Box::new_in([0u64; 1024], Mmap::read_write()),
                 Mmap::read_write(),
-            );
+            ) else {
+                panic!()
+            };
             for _ in 1..num_threads {
-                instance.add_thread(Box::new_in([0u64; 1024], Mmap::read_write()));
+                let Ok(()) = instance.add_thread(Box::new_in([0u64; 1024], Mmap::read_write()))
+                else {
+                    panic!()
+                };
             }
             if public_key == [0x22; 32] {
                 instance.register_interface_handler([5; 32], [0x11; 32]);
@@ -1894,14 +1909,18 @@ fn atomic_wait_timeouts_random() {
         rng_state ^= rng_state >> 7;
         rng_state ^= rng_state << 17;
         let num_threads = 1 + u32::try_from((rng_state >> 8) % 6).unwrap_or(0);
-        let mut instance = InstanceBuilder::new(
+        let Ok(mut instance) = InstanceBuilder::new(
             &module,
             [0x22; 32],
             Box::new_in([0u64; 1024], Mmap::read_write()),
             Mmap::read_write(),
-        );
+        ) else {
+            panic!()
+        };
         for _ in 1..num_threads {
-            instance.add_thread(Box::new_in([0u64; 1024], Mmap::read_write()));
+            let Ok(()) = instance.add_thread(Box::new_in([0u64; 1024], Mmap::read_write())) else {
+                panic!()
+            };
         }
         let Ok(()) = instance.build(&executor) else {
             panic!()

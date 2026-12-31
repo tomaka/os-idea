@@ -538,7 +538,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// thread notifies them, or when [`Executor::wake_timed_out`] is called. See [`ExecutorBuilder::set_threads_waker`].
     ///
     /// This function can be called by multiple CPU cores at the same time, in which case they run
-    /// different threads. [`low_level_vm::Builder::build`] describes what is necessary in order for
+    /// different threads. [`low_level_vm::Compilation::finish`] describes what is necessary in order for
     /// a CPU core to run a module that has been compiled by another one.
     pub fn run_thread(&self) -> bool {
         let Some(ReadyThread { mut thread, status }) = self.ready.pop() else {
@@ -1812,8 +1812,58 @@ impl<'a, TCodeAlloc: Allocator> ModuleBuilder<'a, TCodeAlloc> {
     /// sender is the public key of the handler, and the message is empty. All future requests to
     /// this handler will fail as well. Notifications sent to a handler that has terminated are
     /// silently discarded.
+    ///
+    /// This function is equivalent to calling [`ModuleBuilder::prepare`] then
+    /// [`ModuleCompilation::finish`].
+    #[inline]
     pub fn build(self) -> Result<Module<TCodeAlloc>, ModuleBuilderError> {
-        let inner = self.inner.build().map_err(ModuleBuilderError::Vm)?;
+        self.prepare()?.finish()
+    }
+
+    /// Parses the Wasm module, but leaves the validation and compilation of its functions, which can
+    /// take a long time, to the [`ModuleCompilation`].
+    ///
+    /// See [`ModuleBuilder::build`] for what is expected of the Wasm module.
+    #[inline]
+    pub fn prepare(self) -> Result<ModuleCompilation<'a, TCodeAlloc>, ModuleBuilderError> {
+        Ok(ModuleCompilation {
+            inner: self.inner.prepare().map_err(ModuleBuilderError::Vm)?,
+        })
+    }
+}
+
+/// Module whose functions are being compiled. See [`ModuleBuilder::prepare`].
+///
+/// In order to use multiple CPU cores, call [`ModuleCompilation::compile_next`] in a loop on each of
+/// them, then call [`ModuleCompilation::finish`].
+pub struct ModuleCompilation<'a, TCodeAlloc: Allocator> {
+    /// The low-level compilation.
+    inner: low_level_vm::Compilation<'a, TCodeAlloc>,
+}
+
+impl<'a, TCodeAlloc: Allocator> ModuleCompilation<'a, TCodeAlloc> {
+    /// See [`low_level_vm::Compilation::functions_size`].
+    #[inline]
+    pub fn functions_size(&self) -> usize {
+        self.inner.functions_size()
+    }
+
+    /// See [`low_level_vm::Compilation::compile_next`].
+    #[inline]
+    pub fn compile_next(&self, buffers: &mut low_level_vm::CompilationBuffers) -> bool {
+        self.inner.compile_next(buffers)
+    }
+
+    /// Compiles the functions that haven't been compiled yet, if any, and builds the [`Module`].
+    ///
+    /// See [`low_level_vm::Compilation::finish`] for what is necessary in order to run the module on
+    /// a different CPU core than the one that has called this function.
+    ///
+    /// # Panic
+    ///
+    /// Panics if a call to [`ModuleCompilation::compile_next`] has panicked.
+    pub fn finish(self) -> Result<Module<TCodeAlloc>, ModuleBuilderError> {
+        let inner = self.inner.finish().map_err(ModuleBuilderError::Vm)?;
 
         let mut imports = Vec::with_capacity(inner.imports_by_index().len());
         let mut used_interfaces = Vec::new();
@@ -2030,7 +2080,7 @@ pub enum ModuleImport {
 
 /// Prototype for an instance of a [`Module`].
 pub struct InstanceBuilder<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator> {
-    /// Module to instantiate.
+    /// Module that is instantiated.
     module: Module<TCodeAlloc>,
     /// Public key of the instance.
     public_key: [u8; 32],
@@ -2038,12 +2088,16 @@ pub struct InstanceBuilder<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAl
     /// [`InstanceBuilder::register_interface_handler`], in order of registration. Might contain
     /// duplicate interfaces, which are reported by [`InstanceBuilder::build`].
     interface_handlers: Vec<([u8; 32], [u8; 32])>,
-    /// Wasm stack of the first thread.
-    stack: Box<[u64], TStackAlloc>,
-    /// Wasm stack of each thread other than the first one, ordered by thread identifier.
-    additional_stacks: Vec<Box<[u64], TStackAlloc>>,
-    /// Allocator of the linear memory of the instance.
-    memory_allocator: TMemAlloc,
+    /// Virtual machine of each thread, ordered by thread identifier. Never empty. They all share the
+    /// same memory.
+    vms: Vec<
+        low_level_vm::Instance<
+            Arc<low_level_vm::Module<TCodeAlloc>>,
+            TCodeAlloc,
+            TStackAlloc,
+            TMemAlloc,
+        >,
+    >,
 }
 
 impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
@@ -2059,31 +2113,46 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// the Wasm stack overflows. See [`low_level_vm::Instance::new`] for more details.
     ///
     /// Initially, no interface has a handler.
-    #[inline]
+    ///
+    /// Returns an error if allocating the linear memory of the instance fails, or if a data segment of
+    /// the module doesn't fit in its linear memory. This function initializes the entire linear
+    /// memory, which can take a long time for large programs.
     pub fn new(
         module: &Module<TCodeAlloc>,
         public_key: [u8; 32],
         stack: Box<[u64], TStackAlloc>,
         memory_allocator: TMemAlloc,
-    ) -> Self {
-        InstanceBuilder {
+    ) -> Result<Self, InstanceBuilderError> {
+        let vm = low_level_vm::Instance::new(Arc::clone(&module.inner), stack, memory_allocator)
+            .map_err(InstanceBuilderError::Vm)?;
+        Ok(InstanceBuilder {
             module: module.clone(),
             public_key,
             interface_handlers: Vec::new(),
-            stack,
-            additional_stacks: Vec::new(),
-            memory_allocator,
-        }
+            vms: Vec::from([vm]),
+        })
+    }
+
+    /// Returns the module passed to [`InstanceBuilder::new`].
+    #[inline]
+    pub fn module(&self) -> &Module<TCodeAlloc> {
+        &self.module
     }
 
     /// Adds a thread to the instance, whose Wasm stack is `stack`. The identifier of each thread is
     /// the number of threads that were present before it was added.
     ///
-    /// Programs expect one thread per CPU core. Threads can only be added if
-    /// [`Module::is_multithreaded`] returns `true`, which is checked by [`InstanceBuilder::build`].
-    #[inline]
-    pub fn add_thread(&mut self, stack: Box<[u64], TStackAlloc>) {
-        self.additional_stacks.push(stack);
+    /// Programs expect one thread per CPU core. Returns an error if [`Module::is_multithreaded`]
+    /// returns `false`.
+    pub fn add_thread(
+        &mut self,
+        stack: Box<[u64], TStackAlloc>,
+    ) -> Result<(), InstanceBuilderError> {
+        let vm = self.vms[0]
+            .new_thread(stack)
+            .map_err(InstanceBuilderError::Vm)?;
+        self.vms.push(vm);
+        Ok(())
     }
 
     /// Registers the program whose public key is `handler_public_key` as the handler of the
@@ -2107,7 +2176,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             .push((interface, handler_public_key));
     }
 
-    /// Instantiates the module and pushes the threads of the new instance to the queue of threads
+    /// Adds the instance to the given executor, and pushes the threads of the new instance to the queue of threads
     /// that are ready in the given executor. The `main` function of the instance will be called by
     /// [`Executor::run_thread`], once per thread.
     ///
@@ -2116,10 +2185,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     /// is neither implemented natively nor registered, or if the handler of an interface is
     /// neither an instance nor an external program, or if an instance or external program with
     /// the same public key already exists or is the public key of the handler of an
-    /// interface implemented natively. Also returns an error if threads have been added while the
-    /// memory of the module isn't shared, or if allocating the
-    /// linear memory of the instance fails, or if a data segment of the module doesn't fit in
-    /// its linear memory.
+    /// interface implemented natively.
     pub fn build(
         self,
         executor: &Executor<TCodeAlloc, TStackAlloc, TMemAlloc>,
@@ -2171,15 +2237,6 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
         }
 
         let is_multithreaded = self.module.is_multithreaded();
-        let vm = low_level_vm::Instance::new(self.module.inner, self.stack, self.memory_allocator)
-            .map_err(InstanceBuilderError::Vm)?;
-        let additional_vms = self
-            .additional_stacks
-            .into_iter()
-            .map(|stack| vm.new_thread(stack))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(InstanceBuilderError::Vm)?;
-
         let mailbox = Arc::new(Mailbox {
             public_key: self.public_key,
             state: spin::Mutex::new(MailboxState {
@@ -2222,9 +2279,9 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
             used_interfaces: self.module.used_interfaces,
             interface_handlers,
             mailbox,
-            num_threads: AtomicUsize::new(1 + additional_vms.len()),
+            num_threads: AtomicUsize::new(self.vms.len()),
         });
-        for (thread_id, vm) in core::iter::once(vm).chain(additional_vms).enumerate() {
+        for (thread_id, vm) in self.vms.into_iter().enumerate() {
             executor.ready.push(ReadyThread {
                 thread: Thread {
                     vm,
@@ -2243,7 +2300,7 @@ impl<TCodeAlloc: Allocator, TStackAlloc: Allocator, TMemAlloc: Allocator>
     }
 }
 
-/// Error that can happen in [`InstanceBuilder::build`].
+/// Error that can happen when using an [`InstanceBuilder`].
 #[derive(Debug)]
 pub enum InstanceBuilderError {
     /// The interface has been registered multiple times with

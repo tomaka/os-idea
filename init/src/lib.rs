@@ -3,8 +3,10 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::num::NonZero;
 
+mod alloc_cache;
 mod alloc_mmap;
 mod clock;
+mod compiler;
 mod display;
 mod executor_interface;
 mod files_disks;
@@ -391,10 +393,9 @@ pub fn run() -> ! {
     );
     let mut vulkan = vulkan::Vulkan::new(gpus, displays);
 
-    // `true` if there was no event to handle during the previous iteration of the loop.
-    let mut no_event = true;
-    // Moment when the next program is started even if there are events to handle.
-    let mut next_program_start = std::time::Instant::now();
+    let compiler = compiler::Compiler::new(Arc::clone(&events_waker));
+    // `true` if `programs.make_progress` must be called.
+    let mut programs_changed = true;
 
     // Event loop. Answers the requests sent on the interfaces implemented natively, and sleeps when
     // there is nothing to do.
@@ -429,49 +430,51 @@ pub fn run() -> ! {
             );
         }
 
-        // Compiling a program blocks the event loop. The events are thus handled until there is none
-        // left, or for a short time if there are many of them, before starting the next program.
-        // `true` if some programs might still be started, in which case the loop must not sleep.
-        let starting_programs = if no_event || now >= next_program_start {
-            let starting_programs = programs.make_progress(&executor, load_program_from_disk);
-            next_program_start = std::time::Instant::now() + core::time::Duration::from_millis(100);
-            starting_programs
-        } else {
-            true
-        };
+        // The programs are compiled in the background, as this can take a long time.
+        while let Some((start_id, outcome)) = compiler.next_finished() {
+            if let Some(response) = programs.prepare_finished(&executor, start_id, outcome) {
+                executor.respond_native(
+                    &executor_interface::bindings::executor::HASH,
+                    &response.requester,
+                    response.id,
+                    response.message,
+                );
+            }
+            programs_changed = true;
+        }
+        if core::mem::take(&mut programs_changed) {
+            programs.make_progress(&executor);
+            while let Some(program) = programs.next_program_to_prepare() {
+                compiler.start(program, load_program_from_disk);
+            }
+        }
 
-        let event = executor.next_event();
-        no_event = event.is_none();
-        match event.unwrap_or(executor::RunOutcome::Idle) {
+        match executor.next_event().unwrap_or(executor::RunOutcome::Idle) {
             // `Ran` is never returned by `next_event`.
             executor::RunOutcome::Ran | executor::RunOutcome::Idle => {
                 // Sleep until the executor has an event, until the next timer deadline or the end of
                 // the timeout of a thread of a program, until a UDP socket
                 // that a request is waiting for has received a datagram, until a TCP connection that a
                 // request is waiting for is ready, until a GPU helper has answered a request, until a
+                // program has been compiled, until a
                 // monitor shows a new image, until the user uses the keyboard or the mouse, or until
-                // something has happened on a disk. If there are still programs to start, check for the
-                // same events without waiting.
+                // something has happened on a disk.
                 // Mirror of the `timespec` structure: seconds and nanoseconds.
-                let timeout = if starting_programs {
-                    Some([0, 0])
-                } else {
-                    timers
-                        .first_key_value()
-                        .map(|((deadline, _), _)| *deadline)
-                        .into_iter()
-                        .chain(next_timed_out)
-                        .min()
-                        .map(|deadline| {
-                            // Starting programs might have taken a long time since `now`.
-                            let duration =
-                                deadline.saturating_duration_since(std::time::Instant::now());
-                            [
-                                i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
-                                i64::from(duration.subsec_nanos()),
-                            ]
-                        })
-                };
+                let timeout = timers
+                    .first_key_value()
+                    .map(|((deadline, _), _)| *deadline)
+                    .into_iter()
+                    .chain(next_timed_out)
+                    .min()
+                    .map(|deadline| {
+                        // Some time might have elapsed since `now`.
+                        let duration =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        [
+                            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+                            i64::from(duration.subsec_nanos()),
+                        ]
+                    });
                 let udp_ports = udp
                     .sockets_to_poll_unordered()
                     .map(|(port, _)| port)
@@ -618,7 +621,8 @@ pub fn run() -> ! {
                 id,
                 message,
             } if interface == executor_interface::bindings::executor::HASH => {
-                match programs.request(&executor, sender, id, &message, load_program_from_disk) {
+                programs_changed = true;
+                match programs.request(&executor, sender, id, &message) {
                     Ok(responses) => {
                         for response in responses {
                             executor.respond_native(
@@ -646,8 +650,10 @@ pub fn run() -> ! {
                 if interface == executor_interface::bindings::executor::HASH =>
             {
                 programs.user_terminated(&executor, &user);
+                programs_changed = true;
             }
             executor::RunOutcome::ExternalMessageReady { program } => {
+                programs_changed = true;
                 for response in programs.on_message_ready(&executor, &program) {
                     executor.respond_native(
                         &executor_interface::bindings::executor::HASH,
@@ -1051,9 +1057,7 @@ pub fn run() -> ! {
 }
 
 /// Reads the Wasm code of the program with the given hash from the boot partition.
-fn load_program_from_disk(
-    hash: &[u8; 32],
-) -> Result<Vec<u8>, executor_interface::LoadProgramError> {
+fn load_program_from_disk(hash: &[u8; 32]) -> Result<Vec<u8>, compiler::PrepareProgramError> {
     // The programs are stored at the root of the boot partition.
     let mut path = String::from("/boot/");
     for byte in hash {
@@ -1063,9 +1067,9 @@ fn load_program_from_disk(
     std::fs::read(&path).map_err(|err| {
         println!("Failed to read {path}: {err}");
         if err.kind() == std::io::ErrorKind::OutOfMemory {
-            executor_interface::LoadProgramError::OutOfMemory
+            compiler::PrepareProgramError::OutOfMemory
         } else {
-            executor_interface::LoadProgramError::NotFound
+            compiler::PrepareProgramError::NotFound
         }
     })
 }

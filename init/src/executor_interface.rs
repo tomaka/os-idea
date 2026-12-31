@@ -3,22 +3,31 @@
 //! The programs run in the same [`executor::Executor`] as the program that has requested to start
 //! them. The external programs are registered in the executor as well, which stores the messages
 //! delivered to them. The [`ExecutorInterface`] struct keeps track of which user has started or
-//! registered each program, and of the requests that are waiting for a message or for a program to
-//! be fetched.
+//! registered each program, and of the requests that are waiting for a message, or for a program to
+//! be compiled or fetched.
 //!
 //! `init` itself uses this interface in order to start the programs of the startup programs document.
 //! See the `programs` module.
 //!
 //! The user is expected to pass to it the requests of the `executor` interface, to send the responses
-//! that it returns, and to call [`ExecutorInterface::on_message_ready`] when the executor generates
+//! that it returns, to load and compile the programs returned by
+//! [`ExecutorInterface::next_program_to_prepare`], and to call
+//! [`ExecutorInterface::on_message_ready`] when the executor generates
 //! [`executor::RunOutcome::ExternalMessageReady`].
 
-use crate::alloc_mmap::Mmap;
+use crate::{
+    alloc_mmap::Mmap,
+    compiler::{PrepareProgramError, PreparedProgram, ProgramSource, ProgramToPrepare},
+};
 use alloc::{
     collections::{BTreeMap, VecDeque},
+    sync::Arc,
     vec::Vec,
 };
-use core::{fmt, num::NonZero};
+use core::{
+    mem,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 pub mod bindings {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
@@ -35,15 +44,16 @@ pub struct ExecutorInterface {
     // TODO: programs that have been started aren't removed when they terminate, but only when their
     // owner does
     programs: hashbrown::HashMap<[u8; 32], Program, fnv::FnvBuildHasher>,
-    /// `start-request`s that haven't been answered because the program can't be found, indexed by
-    /// fetch identifier. See [`ExecutorInterface::next_program_to_fetch`].
-    missing_programs: BTreeMap<u32, MissingProgram>,
-    /// Next key to try to use in [`ExecutorInterface::missing_programs`].
-    next_fetch_id: u32,
+    /// `start-request`s that haven't been answered yet, indexed by an identifier returned by
+    /// [`ExecutorInterface::next_program_to_prepare`] and
+    /// [`ExecutorInterface::next_program_to_fetch`].
+    starting_programs: BTreeMap<u32, StartingProgram>,
+    /// Next key to try to use in [`ExecutorInterface::starting_programs`].
+    next_start_id: u32,
 }
 
-/// See [`ExecutorInterface::missing_programs`].
-struct MissingProgram {
+/// See [`ExecutorInterface::starting_programs`].
+struct StartingProgram {
     /// Public key of the user that has sent the request.
     requester: [u8; 32],
     /// Identifier of the request.
@@ -52,10 +62,23 @@ struct MissingProgram {
     hash: [u8; 32],
     /// Interfaces that the program has access to.
     interfaces: BTreeMap<[u8; 32], [u8; 32]>,
-    /// `true` if the program has been returned by [`ExecutorInterface::next_program_to_fetch`].
-    fetching: bool,
-    /// `true` if the user has terminated since the program has started being fetched.
-    cancelled: bool,
+    /// What the request is waiting for.
+    state: StartingProgramState,
+    /// `true` if the user has terminated while the program was being prepared or fetched.
+    cancelled: Arc<AtomicBool>,
+}
+
+/// See [`StartingProgram::state`].
+enum StartingProgramState {
+    /// The program must be returned by [`ExecutorInterface::next_program_to_prepare`].
+    MustPrepare(ProgramSource),
+    /// The program has been returned by [`ExecutorInterface::next_program_to_prepare`].
+    Preparing,
+    /// The program isn't on the disk, and must be returned by
+    /// [`ExecutorInterface::next_program_to_fetch`].
+    MustFetch,
+    /// The program has been returned by [`ExecutorInterface::next_program_to_fetch`].
+    Fetching,
 }
 
 /// See [`ExecutorInterface::programs`].
@@ -94,10 +117,9 @@ pub struct Response {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidMessage;
 
-/// Error to return when the Wasm code of a program can't be loaded. See
-/// [`ExecutorInterface::request`].
+/// Error to return when a program can't be fetched. See [`ExecutorInterface::fetch_finished`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoadProgramError {
+pub enum FetchProgramError {
     /// The program can't be found.
     NotFound,
     /// Not enough memory to load the program.
@@ -114,8 +136,8 @@ impl ExecutorInterface {
         ExecutorInterface {
             native_public_key,
             programs: hashbrown::HashMap::default(),
-            missing_programs: BTreeMap::new(),
-            next_fetch_id: 0,
+            starting_programs: BTreeMap::new(),
+            next_start_id: 0,
         }
     }
 
@@ -127,13 +149,16 @@ impl ExecutorInterface {
         executor: &executor::Executor<Mmap, Mmap, Mmap>,
         user: &[u8; 32],
     ) {
-        self.missing_programs.retain(|_, program| {
+        self.starting_programs.retain(|_, program| {
             if program.requester != *user {
                 return true;
             }
-            program.cancelled = true;
-            // The fetch identifier remains in use until the end of the fetch.
-            program.fetching
+            program.cancelled.store(true, Ordering::Relaxed);
+            // The identifier remains in use until the end of the operation.
+            matches!(
+                program.state,
+                StartingProgramState::Preparing | StartingProgramState::Fetching
+            )
         });
         self.programs.retain(|public_key, program| {
             if program.owner != *user {
@@ -150,25 +175,18 @@ impl ExecutorInterface {
 
     /// Must be called when a user sends a request on the interface.
     ///
-    /// `load_program` is called at most once, in order to obtain the Wasm code of the program that
-    /// has the given hash. If it returns [`LoadProgramError::NotFound`], the request isn't
-    /// answered until [`ExecutorInterface::fetch_finished`] is called.
+    /// Requests that start a program are only answered once the program returned by
+    /// [`ExecutorInterface::next_program_to_prepare`] is ready.
     ///
     /// Returns the responses to all the requests that can now be answered, in the order in which
     /// they must be sent. This doesn't necessarily include a response to this request, in which
     /// case it will be returned later.
-    ///
-    /// # Panic
-    ///
-    /// Panics if the kernel fails to provide random bytes, which can't happen on the kernels that
-    /// this program runs on.
     pub fn request(
         &mut self,
         executor: &executor::Executor<Mmap, Mmap, Mmap>,
         sender: [u8; 32],
         id: u32,
         message: &[u8],
-        load_program: impl FnOnce(&[u8; 32]) -> Result<Vec<u8>, LoadProgramError>,
     ) -> Result<Vec<Response>, InvalidMessage> {
         let mut responses = Vec::new();
         let mut response = Vec::new();
@@ -183,29 +201,30 @@ impl ExecutorInterface {
                 .into_iter()
                 .map(|(interface, handler)| (interface, handler.unwrap_or(sender)))
                 .collect::<BTreeMap<_, _>>();
-            let Some(start_response) =
-                self.start(executor, &sender, &hash, &interfaces, load_program)
-            else {
+            let Some(interface) = self.find_inaccessible_handler(&sender, &interfaces) else {
                 // `u32::MAX` requests don't fit in memory.
-                let fetch_id = (self.next_fetch_id..=u32::MAX)
-                    .chain(0..self.next_fetch_id)
-                    .find(|fetch_id| !self.missing_programs.contains_key(fetch_id))
+                let start_id = (self.next_start_id..=u32::MAX)
+                    .chain(0..self.next_start_id)
+                    .find(|start_id| !self.starting_programs.contains_key(start_id))
                     .unwrap_or_else(|| unreachable!());
-                self.next_fetch_id = fetch_id.wrapping_add(1);
-                self.missing_programs.insert(
-                    fetch_id,
-                    MissingProgram {
+                self.next_start_id = start_id.wrapping_add(1);
+                self.starting_programs.insert(
+                    start_id,
+                    StartingProgram {
                         requester: sender,
                         id,
                         hash,
                         interfaces,
-                        fetching: false,
-                        cancelled: false,
+                        state: StartingProgramState::MustPrepare(ProgramSource::Disk(hash)),
+                        cancelled: Arc::new(AtomicBool::new(false)),
                     },
                 );
                 return Ok(responses);
             };
-            start_response.encode_into(|bytes| response.extend_from_slice(bytes));
+            executor_bindings::StartResponse::InvalidInterfaceHandler(
+                executor_bindings::InvalidInterfaceHandler { tag: (), interface },
+            )
+            .encode_into(|bytes| response.extend_from_slice(bytes));
         } else if let Ok(executor_bindings::NewProgramRequest {
             tag: (),
             program,
@@ -346,66 +365,113 @@ impl ExecutorInterface {
         responses
     }
 
-    /// Returns a program that hasn't been found and that must be fetched from elsewhere, or `None`
-    /// if there isn't any. Each program is only returned once.
+    /// Returns a program that must be loaded and compiled, or `None` if there isn't any. Each program
+    /// is only returned once, except if it has been fetched in the meantime.
     ///
-    /// Returns an identifier, and the hash of the program. The identifier must later be passed to
-    /// [`ExecutorInterface::fetch_finished`], and remains valid until then.
-    pub fn next_program_to_fetch(&mut self) -> Option<(u32, [u8; 32])> {
-        let (fetch_id, program) = self
-            .missing_programs
-            .iter_mut()
-            .find(|(_, program)| !program.fetching)?;
-        program.fetching = true;
-        Some((*fetch_id, program.hash))
+    /// Must be called after [`ExecutorInterface::request`] and
+    /// [`ExecutorInterface::fetch_finished`].
+    ///
+    /// [`ExecutorInterface::prepare_finished`] must later be called with the identifier of the
+    /// program, which remains valid until then, even if the program is cancelled.
+    pub fn next_program_to_prepare(&mut self) -> Option<ProgramToPrepare> {
+        for (start_id, program) in &mut self.starting_programs {
+            if !matches!(program.state, StartingProgramState::MustPrepare(_)) {
+                continue;
+            }
+            let StartingProgramState::MustPrepare(source) =
+                mem::replace(&mut program.state, StartingProgramState::Preparing)
+            else {
+                unreachable!()
+            };
+            return Some(ProgramToPrepare {
+                id: *start_id,
+                source,
+                cancelled: Arc::clone(&program.cancelled),
+            });
+        }
+        None
     }
 
-    /// Returns `true` if it is no longer necessary to fetch this program, as the user that has
-    /// asked for it has terminated. [`ExecutorInterface::fetch_finished`] must still be called.
+    /// Must be called when a program returned by [`ExecutorInterface::next_program_to_prepare`] is
+    /// ready to be started, or can't be. The identifier is no longer valid afterwards.
+    ///
+    /// Starts the program, and returns the response to the request that was waiting for it, if there
+    /// is one. In case of [`PrepareProgramError::NotFound`], the program is instead returned by
+    /// [`ExecutorInterface::next_program_to_fetch`].
     ///
     /// # Panic
     ///
     /// Panics if the identifier is invalid.
-    pub fn is_fetch_cancelled(&self, fetch_id: u32) -> bool {
-        let Some(program) = self.missing_programs.get(&fetch_id) else {
-            panic!("invalid fetch identifier")
-        };
-        program.cancelled
-    }
-
-    /// Must be called when a program returned by [`ExecutorInterface::next_program_to_fetch`] has
-    /// been obtained, or can't be obtained. `outcome` is the Wasm code of the program. The
-    /// identifier is no longer valid afterwards.
-    ///
-    /// Returns the response to the request that was waiting for this program, if there is one.
-    /// Similarly to [`ExecutorInterface::request`], the request is never answered in case of
-    /// [`LoadProgramError::NotFound`].
-    ///
-    /// # Panic
-    ///
-    /// Panics if the identifier is invalid.
-    /// Panics if the kernel fails to provide random bytes, which can't happen on the kernels that
-    /// this program runs on.
-    pub fn fetch_finished(
+    pub fn prepare_finished(
         &mut self,
         executor: &executor::Executor<Mmap, Mmap, Mmap>,
-        fetch_id: u32,
-        outcome: Result<Vec<u8>, LoadProgramError>,
+        start_id: u32,
+        outcome: Result<PreparedProgram, PrepareProgramError>,
     ) -> Option<Response> {
-        let Some(program) = self.missing_programs.remove(&fetch_id) else {
-            panic!("invalid fetch identifier")
+        let Some(mut program) = self
+            .starting_programs
+            .remove(&start_id)
+            .filter(|program| matches!(program.state, StartingProgramState::Preparing))
+        else {
+            panic!("invalid program identifier")
         };
-        if program.cancelled {
+        if program.cancelled.load(Ordering::Relaxed) {
             return None;
         }
+        if let Err(PrepareProgramError::NotFound) = outcome {
+            program.state = StartingProgramState::MustFetch;
+            self.starting_programs.insert(start_id, program);
+            return None;
+        }
+
         // The handlers are checked again, as they might have terminated in the meantime.
-        let response = self.start(
-            executor,
-            &program.requester,
-            &program.hash,
-            &program.interfaces,
-            |_| outcome,
-        )?;
+        let response = if let Some(interface) =
+            self.find_inaccessible_handler(&program.requester, &program.interfaces)
+        {
+            executor_bindings::StartResponse::InvalidInterfaceHandler(
+                executor_bindings::InvalidInterfaceHandler { tag: (), interface },
+            )
+        } else {
+            match outcome {
+                Ok(PreparedProgram {
+                    public_key,
+                    instance,
+                }) => self.start(
+                    executor,
+                    program.requester,
+                    public_key,
+                    instance,
+                    &program.interfaces,
+                ),
+                Err(err) => {
+                    print!("Failed to start program ");
+                    for byte in program.hash {
+                        print!("{byte:02x}");
+                    }
+                    println!(": {err}");
+                    match err {
+                        PrepareProgramError::OutOfMemory
+                        | PrepareProgramError::Compile(executor::ModuleBuilderError::Vm(
+                            executor::low_level_vm::Error::Allocation,
+                        ))
+                        | PrepareProgramError::Instantiate(executor::InstanceBuilderError::Vm(
+                            executor::low_level_vm::Error::Allocation,
+                        )) => executor_bindings::StartResponse::OutOfMemory(
+                            executor_bindings::OutOfMemory { tag: () },
+                        ),
+                        PrepareProgramError::Compile(_) | PrepareProgramError::Instantiate(_) => {
+                            executor_bindings::StartResponse::InvalidProgram(
+                                executor_bindings::InvalidProgram { tag: () },
+                            )
+                        }
+                        // Both are handled above.
+                        PrepareProgramError::NotFound | PrepareProgramError::Cancelled => {
+                            unreachable!()
+                        }
+                    }
+                }
+            }
+        };
         let mut message = Vec::new();
         response.encode_into(|bytes| message.extend_from_slice(bytes));
         Some(Response {
@@ -415,87 +481,157 @@ impl ExecutorInterface {
         })
     }
 
-    /// Starts a program on behalf of `user`, and returns the response to its request.
+    /// Returns a program that hasn't been found and that must be fetched from elsewhere, or `None`
+    /// if there isn't any. Each program is only returned once.
     ///
-    /// Returns `None` if `load_program`, which is called at most once, returns
-    /// [`LoadProgramError::NotFound`].
+    /// Returns an identifier, and the hash of the program. The identifier must later be passed to
+    /// [`ExecutorInterface::fetch_finished`], and remains valid until then.
+    pub fn next_program_to_fetch(&mut self) -> Option<(u32, [u8; 32])> {
+        let (start_id, program) = self
+            .starting_programs
+            .iter_mut()
+            .find(|(_, program)| matches!(program.state, StartingProgramState::MustFetch))?;
+        program.state = StartingProgramState::Fetching;
+        Some((*start_id, program.hash))
+    }
+
+    /// Returns `true` if it is no longer necessary to fetch this program, as the user that has
+    /// asked for it has terminated. [`ExecutorInterface::fetch_finished`] must still be called.
+    ///
+    /// # Panic
+    ///
+    /// Panics if the identifier is invalid.
+    pub fn is_fetch_cancelled(&self, start_id: u32) -> bool {
+        let Some(program) = self.starting_programs.get(&start_id) else {
+            panic!("invalid fetch identifier")
+        };
+        program.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Must be called when a program returned by [`ExecutorInterface::next_program_to_fetch`] has
+    /// been obtained, or can't be obtained. `outcome` is the Wasm code of the program. The
+    /// identifier is no longer valid afterwards.
+    ///
+    /// If the program has been obtained, it is then returned by
+    /// [`ExecutorInterface::next_program_to_prepare`]. Otherwise, returns the response to the request
+    /// that was waiting for this program, if there is one. The request is never answered in case of
+    /// [`FetchProgramError::NotFound`].
+    ///
+    /// # Panic
+    ///
+    /// Panics if the identifier is invalid.
+    pub fn fetch_finished(
+        &mut self,
+        start_id: u32,
+        outcome: Result<Vec<u8>, FetchProgramError>,
+    ) -> Option<Response> {
+        let Some(mut program) = self
+            .starting_programs
+            .remove(&start_id)
+            .filter(|program| matches!(program.state, StartingProgramState::Fetching))
+        else {
+            panic!("invalid fetch identifier")
+        };
+        if program.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        match outcome {
+            Ok(wasm) => {
+                program.state = StartingProgramState::MustPrepare(ProgramSource::Wasm(wasm));
+                self.starting_programs.insert(start_id, program);
+                None
+            }
+            Err(FetchProgramError::NotFound) => None,
+            Err(FetchProgramError::OutOfMemory) => {
+                let mut message = Vec::new();
+                executor_bindings::OutOfMemory { tag: () }
+                    .encode_into(|bytes| message.extend_from_slice(bytes));
+                Some(Response {
+                    requester: program.requester,
+                    id: program.id,
+                    message,
+                })
+            }
+        }
+    }
+
+    /// Adds a program to the executor on behalf of `user`, and returns the response to its request.
+    ///
+    /// `interfaces` contains, for each interface that the program has access to, the public key of the
+    /// program that handles it. The program isn't started if it uses an interface that isn't in this
+    /// list, even if this interface is implemented natively. Interfaces that the program doesn't use
+    /// are allowed.
     fn start(
         &mut self,
         executor: &executor::Executor<Mmap, Mmap, Mmap>,
-        user: &[u8; 32],
-        hash: &[u8; 32],
+        user: [u8; 32],
+        public_key: [u8; 32],
+        mut instance: executor::InstanceBuilder<Mmap, Mmap, Mmap>,
         interfaces: &BTreeMap<[u8; 32], [u8; 32]>,
-        load_program: impl FnOnce(&[u8; 32]) -> Result<Vec<u8>, LoadProgramError>,
-    ) -> Option<executor_bindings::StartResponse> {
-        if let Some(interface) = self.find_inaccessible_handler(user, interfaces) {
-            return Some(executor_bindings::StartResponse::InvalidInterfaceHandler(
-                executor_bindings::InvalidInterfaceHandler { tag: (), interface },
-            ));
-        }
-
-        // TODO: this blocks all the programs while the new one is being compiled
-        let outcome = match load_program(hash) {
-            Ok(wasm) => start_program(executor, self.native_public_key, &wasm, interfaces),
-            Err(LoadProgramError::OutOfMemory) => Err(StartProgramError::OutOfMemory),
-            Err(LoadProgramError::NotFound) => return None,
-        };
-        if let Err(err) = &outcome {
-            print!("Failed to start program ");
-            for byte in hash {
+    ) -> executor_bindings::StartResponse {
+        // The executor gives access to the native interfaces to all the instances, so this must be
+        // checked here.
+        if let Some(interface) = instance
+            .module()
+            .used_interfaces_unordered()
+            .find(|interface| !interfaces.contains_key(*interface))
+            .copied()
+        {
+            print!("Failed to start program: no handler provided for interface: ");
+            for byte in interface {
                 print!("{byte:02x}");
             }
-            println!(": {err}");
+            println!();
+            return executor_bindings::StartResponse::InterfaceNotBound(
+                executor_bindings::InterfaceNotBound { tag: (), interface },
+            );
         }
-        Some(match outcome {
-            Ok(program) => {
+
+        for (interface, handler) in interfaces {
+            // The native implementation is used by default. If the interface isn't actually
+            // implemented natively, building the instance fails because of the missing handler.
+            if *handler != self.native_public_key {
+                instance.register_interface_handler(*interface, *handler);
+            }
+        }
+        match instance.build(executor) {
+            Ok(()) => {
                 self.programs.insert(
-                    program,
+                    public_key,
                     Program {
-                        owner: *user,
+                        owner: user,
                         kind: ProgramKind::Local,
                     },
                 );
                 executor_bindings::StartResponse::ProgramStarted(
-                    executor_bindings::ProgramStarted { tag: (), program },
-                )
-            }
-            Err(
-                StartProgramError::OutOfMemory
-                | StartProgramError::Compile(executor::ModuleBuilderError::Vm(
-                    executor::low_level_vm::Error::Allocation,
-                ))
-                | StartProgramError::Instantiate(executor::InstanceBuilderError::Vm(
-                    executor::low_level_vm::Error::Allocation,
-                )),
-            ) => executor_bindings::StartResponse::OutOfMemory(executor_bindings::OutOfMemory {
-                tag: (),
-            }),
-            Err(
-                StartProgramError::Compile(_)
-                | StartProgramError::Instantiate(executor::InstanceBuilderError::Vm(_)),
-            ) => executor_bindings::StartResponse::InvalidProgram(
-                executor_bindings::InvalidProgram { tag: () },
-            ),
-            Err(StartProgramError::MissingInterface { interface }) => {
-                executor_bindings::StartResponse::InterfaceNotBound(
-                    executor_bindings::InterfaceNotBound { tag: (), interface },
+                    executor_bindings::ProgramStarted {
+                        tag: (),
+                        program: public_key,
+                    },
                 )
             }
             // `UnknownInterfaceHandler` happens if the handler has terminated, and
             // `MissingInterfaceHandler` if the interface is bound to the native
             // implementation but isn't implemented natively.
-            Err(StartProgramError::Instantiate(
-                executor::InstanceBuilderError::UnknownInterfaceHandler { interface, .. }
-                | executor::InstanceBuilderError::MissingInterfaceHandler { interface },
-            )) => executor_bindings::StartResponse::InvalidInterfaceHandler(
-                executor_bindings::InvalidInterfaceHandler { tag: (), interface },
-            ),
-            // The interfaces come from a map, and the public key is random.
-            Err(StartProgramError::Instantiate(
+            Err(
+                err @ (executor::InstanceBuilderError::UnknownInterfaceHandler {
+                    interface, ..
+                }
+                | executor::InstanceBuilderError::MissingInterfaceHandler { interface }),
+            ) => {
+                println!("Failed to start program: {err}");
+                executor_bindings::StartResponse::InvalidInterfaceHandler(
+                    executor_bindings::InvalidInterfaceHandler { tag: (), interface },
+                )
+            }
+            // The interfaces come from a map, the public key is random, and `Vm` is only returned
+            // when creating the `InstanceBuilder`.
+            Err(
                 executor::InstanceBuilderError::DuplicateInterfaceHandler { .. }
-                | executor::InstanceBuilderError::DuplicatePublicKey,
-            )) => unreachable!(),
-        })
+                | executor::InstanceBuilderError::DuplicatePublicKey
+                | executor::InstanceBuilderError::Vm(_),
+            ) => unreachable!(),
+        }
     }
 
     /// Returns one of the interfaces whose handler is neither the native implementation, nor `user`
@@ -521,156 +657,10 @@ impl ExecutorInterface {
     }
 }
 
-/// Compiles the given Wasm program, and adds an instance of it to the given executor. Returns the
-/// public key of the instance, which is randomly generated.
-///
-/// `interfaces` contains, for each interface that the program has access to, the public key of the
-/// program that handles it. `native_public_key` designates the native implementation, and must be
-/// the public key that all the native interfaces have been registered with in `executor`.
-///
-/// If the program supports it, the instance has one thread per CPU core.
-///
-/// Returns an error if the program uses an interface that isn't in `interfaces`, even if this
-/// interface is implemented natively. Interfaces that the program doesn't use are allowed.
-///
-/// # Panic
-///
-/// Panics if the kernel fails to provide random bytes, which can't happen on the kernels that this
-/// program runs on.
-pub fn start_program(
-    executor: &executor::Executor<Mmap, Mmap, Mmap>,
-    native_public_key: [u8; 32],
-    wasm: &[u8],
-    interfaces: &BTreeMap<[u8; 32], [u8; 32]>,
-) -> Result<[u8; 32], StartProgramError> {
-    let module = executor::ModuleBuilder::new(wasm, Mmap::read_write_exec())
-        .build()
-        .map_err(StartProgramError::Compile)?;
-
-    // The program is going to be run by other CPU cores than the one that has compiled it. Make sure
-    // that they don't execute stale instructions. See the documentation of `ModuleBuilder::build`.
-    // SAFETY: `membarrier` doesn't modify the memory of this program.
-    if let Err(err) = unsafe {
-        // Registering multiple times is allowed and does nothing.
-        // MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
-        syscalls::syscall!(syscalls::Sysno::membarrier, 1usize << 6, 0usize, 0usize)
-            // MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE
-            .and_then(|_| {
-                syscalls::syscall!(syscalls::Sysno::membarrier, 1usize << 5, 0usize, 0usize)
-            })
-    } {
-        println!("membarrier failed: {err}");
-    }
-
-    // The executor gives access to the native interfaces to all the instances, so this must be
-    // checked here.
-    if let Some(interface) = module
-        .used_interfaces_unordered()
-        .find(|interface| !interfaces.contains_key(*interface))
-    {
-        return Err(StartProgramError::MissingInterface {
-            interface: *interface,
-        });
-    }
-
-    // TODO: the private key should be generated when the program is launched for
-    // the first time, and then persisted
-    let mut private_key = [0u8; 32];
-    // SAFETY: `private_key` is a valid writable buffer of the given length.
-    unsafe {
-        syscalls::syscall!(
-            syscalls::Sysno::getrandom,
-            private_key.as_mut_ptr(),
-            private_key.len(),
-            0
-        )
-    }
-    .unwrap_or_else(|err| panic!("getrandom failed: {err}"));
-    let public_key =
-        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(private_key)).to_bytes();
-
-    let num_threads = if module.is_multithreaded() {
-        std::thread::available_parallelism().map_or(1, NonZero::get)
-    } else {
-        1
-    };
-    // Each thread has a Wasm stack of 1 MiB.
-    let mut stacks = Vec::with_capacity(num_threads);
-    for _ in 0..num_threads {
-        let mut stack = Vec::new_in(Mmap::read_write());
-        stack
-            .try_reserve_exact(131_072)
-            .map_err(|_| StartProgramError::OutOfMemory)?;
-        stack.resize(131_072, 0u64);
-        stacks.push(stack.into_boxed_slice());
-    }
-    let mut stacks = stacks.into_iter();
-    let mut instance = executor::InstanceBuilder::new(
-        &module,
-        public_key,
-        // There is always at least one thread.
-        stacks.next().unwrap_or_else(|| unreachable!()),
-        if module.is_multithreaded() {
-            // The maximum size of the memory is allocated immediately.
-            Mmap::read_write_no_reserve()
-        } else {
-            Mmap::read_write()
-        },
-    );
-    for stack in stacks {
-        instance.add_thread(stack);
-    }
-    for (interface, handler) in interfaces {
-        // The native implementation is used by default. If the interface isn't actually implemented
-        // natively, building the instance fails because of the missing handler.
-        if *handler != native_public_key {
-            instance.register_interface_handler(*interface, *handler);
-        }
-    }
-    instance
-        .build(executor)
-        .map_err(StartProgramError::Instantiate)?;
-    Ok(public_key)
-}
-
-/// Error returned by [`start_program`].
-#[derive(Debug)]
-pub enum StartProgramError {
-    /// Not enough memory to load the program or to allocate its stack.
-    OutOfMemory,
-    /// Failed to compile the program.
-    Compile(executor::ModuleBuilderError),
-    /// The program uses an interface that it hasn't been given access to.
-    MissingInterface {
-        /// The offending interface.
-        interface: [u8; 32],
-    },
-    /// Failed to instantiate the program.
-    Instantiate(executor::InstanceBuilderError),
-}
-
-impl fmt::Display for StartProgramError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            StartProgramError::OutOfMemory => write!(f, "not enough memory"),
-            StartProgramError::Compile(err) => write!(f, "failed to compile: {err}"),
-            StartProgramError::MissingInterface { interface } => {
-                write!(f, "no handler provided for interface: ")?;
-                for byte in interface {
-                    write!(f, "{byte:02x}")?;
-                }
-                Ok(())
-            }
-            StartProgramError::Instantiate(err) => write!(f, "failed to instantiate: {err}"),
-        }
-    }
-}
-
-impl core::error::Error for StartProgramError {}
-
 #[cfg(test)]
 mod tests {
-    use super::{ExecutorInterface, InvalidMessage, LoadProgramError, executor_bindings};
+    use super::{ExecutorInterface, InvalidMessage, executor_bindings};
+    use crate::compiler::{PrepareProgramError, prepare_program};
     use alloc::{
         collections::{BTreeMap, VecDeque},
         vec::Vec,
@@ -718,7 +708,7 @@ mod tests {
         // ones terminated in the meantime.
         let mut num_started = 0;
         // Number of times each outcome has happened.
-        let mut num_outcomes = [0usize; 12];
+        let mut num_outcomes = [0usize; 13];
         // State of the xorshift random number generator.
         let mut rng = 0x2545_f491_4f6c_dd1du64;
 
@@ -822,8 +812,7 @@ mod tests {
                 }
                 .encode_into(|bytes| expected[2].extend_from_slice(bytes));
                 for (request, expected) in requests.iter().zip(expected) {
-                    let Ok(responses) =
-                        interface_state.request(&executor, user, step, request, |_| panic!())
+                    let Ok(responses) = interface_state.request(&executor, user, step, request)
                     else {
                         panic!()
                     };
@@ -908,9 +897,7 @@ mod tests {
                     interfaces: executor_bindings::Interfaces(encoded_interfaces),
                 }
                 .encode_into(|bytes| request.extend_from_slice(bytes));
-                let Ok(responses) =
-                    interface_state.request(&executor, user, step, &request, |_| panic!())
-                else {
+                let Ok(responses) = interface_state.request(&executor, user, step, &request) else {
                     panic!()
                 };
                 assert_eq!(responses.len(), 1);
@@ -962,8 +949,8 @@ mod tests {
                 wasm.pop();
             }
             let load_error = match random[7] {
-                16..24 => Some(LoadProgramError::NotFound),
-                24..32 => Some(LoadProgramError::OutOfMemory),
+                16..24 => Some(PrepareProgramError::NotFound),
+                24..32 => Some(PrepareProgramError::OutOfMemory),
                 _ => None,
             };
 
@@ -983,19 +970,51 @@ mod tests {
             }
             .encode_into(|bytes| request.extend_from_slice(bytes));
             assert_eq!(
-                interface_state.request(&executor, user, step, &request[1..], |_| panic!()),
+                interface_state.request(&executor, user, step, &request[1..]),
                 Err(InvalidMessage)
             );
-            let Ok(responses) =
-                interface_state.request(&executor, user, step, &request, |requested| {
-                    assert_eq!(*requested, hash);
-                    load_error.clone().map_or(Ok(wasm), Err)
-                })
-            else {
+            let Ok(mut responses) = interface_state.request(&executor, user, step, &request) else {
                 panic!()
             };
+            let not_found = matches!(load_error, Some(PrepareProgramError::NotFound));
+            let out_of_memory = matches!(load_error, Some(PrepareProgramError::OutOfMemory));
+            if let Some(program) = interface_state.next_program_to_prepare() {
+                assert!(responses.is_empty());
+                assert!(interface_state.next_program_to_prepare().is_none());
+                let start_id = program.id;
+                // From time to time, terminate the user in the meantime.
+                let cancelled = random[4] < 8;
+                if cancelled {
+                    interface_state.user_terminated(&executor, &user);
+                    expected_requests.retain(|key| {
+                        programs
+                            .iter()
+                            .any(|(program, owner, _, _)| program == key && *owner != user)
+                    });
+                    programs.retain(|(_, owner, _, _)| *owner != user);
+                }
+                let outcome = prepare_program(program, |requested| {
+                    assert_eq!(*requested, hash);
+                    load_error.map_or(Ok(wasm), Err)
+                });
+                if cancelled && !truncated && !not_found && !out_of_memory {
+                    assert!(matches!(outcome, Err(PrepareProgramError::Cancelled)));
+                }
+                responses.extend(interface_state.prepare_finished(&executor, start_id, outcome));
+                if cancelled {
+                    assert!(responses.is_empty());
+                    assert!(interface_state.next_program_to_fetch().is_none());
+                    num_outcomes[12] += 1;
+                    continue;
+                }
+            }
             let Some(response) = responses.first() else {
-                assert_eq!(load_error, Some(LoadProgramError::NotFound));
+                assert!(not_found);
+                assert!(
+                    interface_state
+                        .next_program_to_fetch()
+                        .is_some_and(|(_, fetched)| fetched == hash)
+                );
                 num_outcomes[6] += 1;
                 continue;
             };
@@ -1007,11 +1026,11 @@ mod tests {
                     7
                 }
                 Ok(executor_bindings::StartResponse::OutOfMemory(_)) => {
-                    assert_eq!(load_error, Some(LoadProgramError::OutOfMemory));
+                    assert!(out_of_memory);
                     8
                 }
                 Ok(executor_bindings::StartResponse::InterfaceNotBound(response)) => {
-                    assert!(!truncated && load_error.is_none());
+                    assert!(!truncated && !not_found && !out_of_memory);
                     assert!(used.contains(&response.interface[0]));
                     assert!(!interfaces.contains_key(&response.interface));
                     9
@@ -1027,7 +1046,7 @@ mod tests {
                     10
                 }
                 Ok(executor_bindings::StartResponse::ProgramStarted(response)) => {
-                    assert!(!truncated && load_error.is_none());
+                    assert!(!truncated && !not_found && !out_of_memory);
                     assert!(!unbound && !not_native && refused.is_empty());
                     assert!(
                         !programs
@@ -1439,14 +1458,13 @@ mod tests {
 
             let mut responses = Vec::new();
             if !request.is_empty() {
-                let Ok(new_responses) =
-                    interface_state.request(&executor, user, id, &request, |_| panic!())
+                let Ok(new_responses) = interface_state.request(&executor, user, id, &request)
                 else {
                     panic!()
                 };
                 responses.extend(new_responses);
                 assert_eq!(
-                    interface_state.request(&executor, user, id, &request[1..], |_| panic!()),
+                    interface_state.request(&executor, user, id, &request[1..]),
                     Err(InvalidMessage)
                 );
             }
