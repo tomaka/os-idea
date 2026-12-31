@@ -84,9 +84,14 @@ pub fn build_wasm_programs_unordered(
         } else {
             vec![program_name]
         };
-        let wasm = wasi_to_redshirt::rewrite(&wasi_wasm, &args, &[]).unwrap_or_else(|err| {
-            panic!("failed to convert {} from WASI: {err}", wasi_path.display())
-        });
+        let wasm = wasi_to_redshirt::rewrite(
+            &wasi_wasm,
+            &args,
+            &[],
+            // `blitz-browser` imports functions that open files, but doesn't need any.
+            wasi_to_redshirt::FilesystemAccess::None,
+        )
+        .unwrap_or_else(|err| panic!("failed to convert {} from WASI: {err}", wasi_path.display()));
         let path = output_dir.join(format!("{program_name}.wasm"));
         fs::write(&path, &wasm)
             .unwrap_or_else(|err| panic!("failed to write {}: {err}", path.display()));
