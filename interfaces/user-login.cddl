@@ -32,7 +32,8 @@ user-logged-in-notification = [
 
 ; A user is no longer logged in. Has no effect if the login program hasn't logged in this user.
 ;
-; The vaults that are already open are not closed.
+; FIXME: the vaults of the user that are already open are not closed, and programs can thus continue
+; to use them. Logging out must instead be impossible until all of them are closed.
 user-logged-out-notification = [
     tag: 0x82a738727fac57c0,
     public-key: bytes .size 32,
