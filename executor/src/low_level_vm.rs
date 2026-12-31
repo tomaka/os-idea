@@ -41,8 +41,9 @@
 //! `k`-th call site, after reloading its locals and operand stack from its frame.
 //!
 //! - Calling a Wasm function consists in writing the parameters to the values buffer, saving
-//!   the locals and operand stack of the caller in its frame, writing the header of the frame
-//!   of the callee (see [`FRAME_HEADER_SLOTS`]), then tail-calling the callee.
+//!   the operand stack and the locals of the caller that are still needed in its frame, writing
+//!   the header of the frame of the callee (see [`FRAME_HEADER_SLOTS`]), then tail-calling the
+//!   callee. Locals that are needed after many calls always stay in the frame instead.
 //! - Returning from a Wasm function consists in writing the results to the values buffer, then
 //!   tail-calling the caller with the resume index found in the header of the frame.
 //!
@@ -93,7 +94,7 @@ use core::{
     mem::{self, offset_of},
     ptr::{self, NonNull},
     slice,
-    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use arrayvec::ArrayVec;
@@ -114,6 +115,7 @@ use cranelift_codegen::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use wasmparser::{BlockType, FuncType, Operator, Payload, ValType};
 
+mod liveness;
 mod tests;
 
 /// Size of a Wasm memory page in bytes.
@@ -132,7 +134,8 @@ const MEMORY_ALIGN: usize = 16;
 /// Number of `u64` slots at the start of each frame of the Wasm stack. They contain, in order:
 /// the address of the code to tail-call when the function returns, the resume index to pass to
 /// it, and the offset in bytes of the frame of the caller within the Wasm stack.
-/// The rest of the frame contains the locals then the operand stack, saved at each call site.
+/// The rest of the frame contains the locals then the operand stack, saved at each call site,
+/// except for the locals that always stay in the frame.
 const FRAME_HEADER_SLOTS: u64 = 3;
 
 /// Value written by the compiled code to the `import_idx` field of the [`VmCtx`] before
@@ -506,21 +509,24 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
 
     /// Parses, validates and compiles the Wasm module.
     ///
-    /// On architectures whose instruction cache isn't coherent with the data cache (AArch64 and
-    /// RISC-V), this function makes the compiled code visible to the instruction stream of the
-    /// current CPU core only, as doing so for the other cores requires help from the operating
-    /// system. Before the [`Module`] is executed on a different CPU core, the user must make
-    /// sure that this core doesn't execute stale instructions, for example on Linux by using the
-    /// `membarrier` system call with `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE` on AArch64 or
-    /// the `riscv_flush_icache` system call on RISC-V.
+    /// Equivalent to calling [`Builder::prepare`] then [`Compilation::finish`]. See the documentation
+    /// of the latter about running the [`Module`] on a different CPU core.
+    #[inline]
     pub fn build(self) -> Result<Module<TCodeAlloc>, Error> {
+        self.prepare()?.finish()
+    }
+
+    /// Parses the Wasm module, and validates everything except for the body of the functions.
+    ///
+    /// The functions are then validated and compiled by the [`Compilation`], which can be shared
+    /// between multiple CPU cores.
+    pub fn prepare(self) -> Result<Compilation<'a, TCodeAlloc>, Error> {
         let Builder {
             wasm,
             code_allocator,
         } = self;
 
-        wasmparser::Validator::new().validate_all(wasm)?;
-
+        let mut validator = wasmparser::Validator::new();
         let mut types = Vec::new();
         let mut imports = Vec::new();
         let mut func_types = Vec::new();
@@ -536,7 +542,12 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
         let mut bodies = Vec::new();
 
         for payload in wasmparser::Parser::new(0).parse_all(wasm) {
-            match payload? {
+            let payload = payload?;
+            // This only validates the function bodies superficially.
+            if let wasmparser::ValidPayload::Func(func, body) = validator.payload(&payload)? {
+                bodies.push((func, body));
+            }
+            match payload {
                 Payload::TypeSection(reader) => {
                     for ty in reader.into_iter_err_on_gc_types() {
                         types.push(FuncSig::from_wasm(&ty?)?);
@@ -593,7 +604,6 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                         data.push((offset, segment.data.to_vec()));
                     }
                 }
-                Payload::CodeSectionEntry(body) => bodies.push(body),
                 Payload::ImportSection(reader) => {
                     for import in reader.into_imports() {
                         let import = import?;
@@ -748,204 +758,482 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
         wrapped_imports.sort_unstable();
         wrapped_imports.dedup();
 
-        let isa = build_isa()?;
-        let mut ctx = Context::new();
-        let mut builder_ctx = FunctionBuilderContext::new();
+        // A core that starts compiling a large function while the others have nothing left to do makes
+        // the whole compilation longer. The largest functions are thus compiled first.
+        bodies.sort_by_key(|(_, body)| core::cmp::Reverse(body.range().len()));
 
-        // Machine code of all the compiled functions, concatenated.
-        let mut code = Vec::<u8>::new();
-        // (namespace, index) => offset in `code`.
-        let mut offsets = BTreeMap::<(u32, u32), usize>::new();
-        // Target of a relocation.
-        enum RelocTarget {
-            /// Compiled function designated by its (namespace, index).
-            Compiled(u32, u32),
-            /// Host function at the given address.
-            Host(u64),
+        Ok(Compilation {
+            code_allocator,
+            isa: build_isa()?,
+            next_item: AtomicUsize::new(0),
+            compiled: crossbeam_queue::SegQueue::new(),
+            error: spin::Mutex::new(None),
+            types,
+            type_ids,
+            func_types,
+            funcs,
+            imports,
+            wrapped_imports,
+            bodies,
+            exports,
+            elements,
+            tables,
+            memory_pages,
+            memory_max_pages,
+            memory_shared,
+            globals,
+            data,
+            values_len,
+        })
+    }
+}
+
+/// Wasm module being compiled. See [`Builder::prepare`].
+///
+/// In order to use multiple CPU cores, call [`Compilation::compile_next`] in a loop on each of them,
+/// then call [`Compilation::finish`]. The outcome doesn't depend on which core compiles which
+/// function.
+pub struct Compilation<'a, TCodeAlloc: Allocator> {
+    /// Allocator for [`Module::code`].
+    code_allocator: TCodeAlloc,
+    /// Configuration of Cranelift.
+    isa: OwnedTargetIsa,
+    /// Index of the next item to compile. The items are the Wasm functions of
+    /// [`Compilation::bodies`], followed with [`Compilation::wrapped_imports`], followed with the
+    /// entry trampoline and the exit function. Can be superior to the number of items.
+    next_item: AtomicUsize,
+    /// Machine code of the items that have been compiled, in no particular order.
+    compiled: crossbeam_queue::SegQueue<CompiledFunction>,
+    /// First error that has happened, if any.
+    error: spin::Mutex<Option<Error>>,
+    /// Content of the type section.
+    types: Vec<FuncSig>,
+    /// Identifier of the signature of each entry of `types`. See [`TableEntry::type_id`].
+    type_ids: Vec<u64>,
+    /// Index in `types` of the signature of each function, imported functions first.
+    func_types: Vec<u32>,
+    /// See [`Module::funcs`].
+    funcs: Vec<FuncSig>,
+    /// See [`Module::imports`].
+    imports: Vec<(String, String)>,
+    /// Indices of the imported functions that are referenced by a table. Since tables contain
+    /// compiled functions, a wrapper with the signature of a Wasm function is compiled for each of
+    /// them, and is designated by the index of the import in [`NAMESPACE_WASM_FUNC`].
+    wrapped_imports: Vec<u32>,
+    /// Body of each function that isn't imported, and what is necessary in order to validate it,
+    /// which includes its index. Ordered by decreasing size.
+    bodies: Vec<(
+        wasmparser::FuncToValidate<wasmparser::ValidatorResources>,
+        wasmparser::FunctionBody<'a>,
+    )>,
+    /// Name and function index of the exported functions.
+    exports: Vec<(String, u32)>,
+    /// Active element segments: (table index, offset in the table, function indices). They have
+    /// been checked to fit in their table.
+    elements: Vec<(usize, usize, Vec<Option<u32>>)>,
+    /// Content of each table, before initialization by the element segments.
+    tables: Vec<Vec<TableEntry>>,
+    /// See [`Module::memory_pages`].
+    memory_pages: Option<u64>,
+    /// See [`Module::memory_max_pages`].
+    memory_max_pages: u64,
+    /// See [`Module::memory_shared`].
+    memory_shared: bool,
+    /// See [`Module::globals`].
+    globals: Vec<Value>,
+    /// See [`Module::data`].
+    data: Vec<(Option<u32>, Vec<u8>)>,
+    /// See [`Module::values_len`].
+    values_len: usize,
+}
+
+/// Entry in [`Compilation::compiled`].
+struct CompiledFunction {
+    /// Namespace and index of the function. See [`NAMESPACE_WASM_FUNC`] and [`NAMESPACE_HOST`].
+    name: (u32, u32),
+    /// Machine code of the function.
+    code: Vec<u8>,
+    /// Relocations to apply to the machine code: offset in `code`, kind, target, and addend.
+    relocs: Vec<(usize, Reloc, RelocTarget, i64)>,
+}
+
+/// Target of a relocation.
+enum RelocTarget {
+    /// Compiled function designated by its (namespace, index).
+    Compiled(u32, u32),
+    /// Host function at the given address.
+    Host(u64),
+}
+
+/// Buffers that [`Compilation::compile_next`] reuses between functions in order to be faster.
+///
+/// Each CPU core must have its own.
+pub struct CompilationBuffers {
+    ctx: Context,
+    builder_ctx: FunctionBuilderContext,
+    validator: wasmparser::FuncValidatorAllocations,
+}
+
+impl CompilationBuffers {
+    /// Initializes new empty buffers.
+    pub fn new() -> Self {
+        CompilationBuffers {
+            ctx: Context::new(),
+            builder_ctx: FunctionBuilderContext::new(),
+            validator: wasmparser::FuncValidatorAllocations::default(),
         }
-        // (offset in `code`, kind, target, addend)
-        let mut relocs = Vec::<(usize, Reloc, RelocTarget, i64)>::new();
+    }
+}
 
-        // Compile all the Wasm functions, followed with the wrappers of the imports referenced
-        // by a table, followed with the entry trampoline and the exit function.
-        // Bodies are those of the non-imported functions.
-        for item_idx in 0..(bodies.len() + wrapped_imports.len() + 2) {
-            ctx.clear();
-            let (namespace, index) = if let Some(body) = bodies.get(item_idx) {
-                let func_idx = imports.len() + item_idx;
-                ctx.func.signature = wasm_func_signature();
-                let builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
-                let mut translator = Translator::new(
-                    builder,
-                    &types,
-                    &type_ids,
-                    &funcs,
-                    imports.len(),
-                    &globals,
-                    memory_shared,
-                    func_idx,
-                );
-                let mut local_types = Vec::new();
-                for local in body.get_locals_reader()? {
-                    let (count, ty) = local?;
-                    let ty = val_type(ty)?;
-                    for _ in 0..count {
-                        local_types.push(ty);
-                    }
+impl fmt::Debug for CompilationBuffers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompilationBuffers").finish()
+    }
+}
+
+impl<'a, TCodeAlloc: Allocator> Compilation<'a, TCodeAlloc> {
+    /// Returns the total size in bytes of the functions of the Wasm module, which gives an estimate
+    /// of how long the compilation takes in total.
+    pub fn functions_size(&self) -> usize {
+        self.bodies
+            .iter()
+            .map(|(_, body)| body.range().len())
+            .sum::<usize>()
+    }
+
+    /// Validates and compiles one of the functions of the module that no CPU core has started
+    /// compiling yet.
+    ///
+    /// Returns `false` if there isn't any, or if an error has happened, in which case it will be
+    /// returned by [`Compilation::finish`]. Other cores might still be compiling a function.
+    ///
+    /// `buffers` can be reused between modules.
+    pub fn compile_next(&self, buffers: &mut CompilationBuffers) -> bool {
+        let num_items = self.bodies.len() + self.wrapped_imports.len() + 2;
+        // Checked beforehand so that calling this function repeatedly never overflows the counter.
+        if self.next_item.load(Ordering::Relaxed) >= num_items {
+            return false;
+        }
+        let item_idx = self.next_item.fetch_add(1, Ordering::Relaxed);
+        if item_idx >= num_items {
+            return false;
+        }
+        match self.compile_item(item_idx, buffers) {
+            Ok(function) => {
+                self.compiled.push(function);
+                true
+            }
+            Err(err) => {
+                // Makes the other cores stop as well.
+                self.next_item.fetch_max(num_items, Ordering::Relaxed);
+                self.error.lock().get_or_insert(err);
+                // The buffers can't be reused after having stopped in the middle of a function.
+                *buffers = CompilationBuffers::new();
+                false
+            }
+        }
+    }
+
+    /// Validates and compiles the item with the given index. See [`Compilation::next_item`].
+    fn compile_item(
+        &self,
+        item_idx: usize,
+        buffers: &mut CompilationBuffers,
+    ) -> Result<CompiledFunction, Error> {
+        let CompilationBuffers {
+            ctx,
+            builder_ctx,
+            validator: validator_allocations,
+        } = buffers;
+        let Compilation {
+            isa,
+            types,
+            type_ids,
+            funcs,
+            imports,
+            wrapped_imports,
+            bodies,
+            globals,
+            ..
+        } = self;
+
+        ctx.clear();
+        let (namespace, index) = if let Some((validate, body)) = bodies.get(item_idx) {
+            let mut validator = wasmparser::FuncToValidate {
+                resources: validate.resources.clone(),
+                index: validate.index,
+                ty: validate.ty,
+                features: validate.features,
+            }
+            .into_validator(mem::take(validator_allocations));
+            validator.validate(body)?;
+            *validator_allocations = validator.into_allocations();
+
+            ctx.func.signature = wasm_func_signature();
+            let builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+            let mut translator = Translator::new(
+                builder,
+                types,
+                type_ids,
+                funcs,
+                imports.len(),
+                globals,
+                self.memory_shared,
+                usize::try_from(validate.index).unwrap_or_else(|_| unreachable!()),
+            );
+            let mut local_types = Vec::new();
+            for local in body.get_locals_reader()? {
+                let (count, ty) = local?;
+                let ty = val_type(ty)?;
+                for _ in 0..count {
+                    local_types.push(ty);
                 }
-                translator.translate_start(&local_types);
-                let mut reader = body.get_operators_reader()?;
-                while !reader.eof() {
-                    translator.translate_op(reader.read()?)?;
-                }
-                translator.finish();
-                translator.builder.finalize(isa.frontend_config());
-                (NAMESPACE_WASM_FUNC, func_idx as u32)
-            } else if let Some(&import_idx) = wrapped_imports.get(item_idx - bodies.len()) {
-                // The wrapper simply passes its parameters to the import and returns its
-                // result, if any.
-                let func_idx = import_idx as usize;
-                ctx.func.signature = wasm_func_signature();
-                let builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
-                let mut translator = Translator::new(
-                    builder,
-                    &types,
-                    &type_ids,
-                    &funcs,
-                    imports.len(),
-                    &globals,
-                    memory_shared,
-                    func_idx,
-                );
-                translator.translate_start(&[]);
-                for local_index in 0..funcs[func_idx].params.len() {
-                    translator.translate_op(Operator::LocalGet {
-                        local_index: local_index as u32,
-                    })?;
-                }
-                translator.translate_op(Operator::Call {
-                    function_index: import_idx,
+            }
+            let num_locals = funcs[translator.func_idx].params.len() + local_types.len();
+            let mut live_locals = liveness::live_locals_after_calls(body, num_locals)?;
+            // Saving and reloading a local around a call adds a definition of the local, and the
+            // time and memory that Cranelift needs increase with the number of definitions
+            // multiplied by the size of the function. For this reason, the locals that are needed
+            // after many calls always stay in the frame.
+            let in_frame = (0..num_locals)
+                .map(|i| live_locals.values().filter(|live| live.contains(i)).count() > 32)
+                .collect::<Vec<_>>();
+            translator.translate_start(&local_types, &in_frame);
+            let mut reader = body.get_operators_reader()?;
+            let mut op_idx = 0;
+            while !reader.eof() {
+                translator.live_locals = live_locals.remove(&op_idx);
+                translator.translate_op(reader.read()?)?;
+                op_idx += 1;
+            }
+            translator.finish();
+            translator.builder.finalize(isa.frontend_config());
+            (NAMESPACE_WASM_FUNC, validate.index)
+        } else if let Some(&import_idx) = wrapped_imports.get(item_idx - bodies.len()) {
+            // The wrapper simply passes its parameters to the import and returns its
+            // result, if any.
+            let func_idx = import_idx as usize;
+            ctx.func.signature = wasm_func_signature();
+            let builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+            let mut translator = Translator::new(
+                builder,
+                types,
+                type_ids,
+                funcs,
+                imports.len(),
+                globals,
+                self.memory_shared,
+                func_idx,
+            );
+            translator.translate_start(&[], &vec![false; funcs[func_idx].params.len()]);
+            for local_index in 0..funcs[func_idx].params.len() {
+                translator.translate_op(Operator::LocalGet {
+                    local_index: local_index as u32,
                 })?;
-                translator.translate_op(Operator::End)?;
-                translator.finish();
-                translator.builder.finalize(isa.frontend_config());
-                (NAMESPACE_WASM_FUNC, import_idx)
-            } else if item_idx == bodies.len() + wrapped_imports.len() {
-                build_entry_trampoline(&mut ctx.func, &mut builder_ctx, isa.frontend_config());
-                (NAMESPACE_HOST, 0)
-            } else {
-                build_exit_function(&mut ctx.func, &mut builder_ctx, isa.frontend_config());
-                (NAMESPACE_HOST, 1)
+            }
+            translator.translate_op(Operator::Call {
+                function_index: import_idx,
+            })?;
+            translator.translate_op(Operator::End)?;
+            translator.finish();
+            translator.builder.finalize(isa.frontend_config());
+            (NAMESPACE_WASM_FUNC, import_idx)
+        } else if item_idx == bodies.len() + wrapped_imports.len() {
+            build_entry_trampoline(&mut ctx.func, builder_ctx, isa.frontend_config());
+            (NAMESPACE_HOST, 0)
+        } else {
+            build_exit_function(&mut ctx.func, builder_ctx, isa.frontend_config());
+            (NAMESPACE_HOST, 1)
+        };
+        ctx.func.name = UserFuncName::user(namespace, index);
+
+        let compiled = ctx
+            .compile(&**isa, &mut ControlPlane::default())
+            .map_err(|_| Error::Compile)?;
+
+        let code = compiled.code_buffer().to_vec();
+        let compiled_relocs = compiled.buffer.relocs().to_vec();
+
+        let mut relocs = Vec::with_capacity(compiled_relocs.len());
+        for reloc in compiled_relocs {
+            let target = match &reloc.target {
+                FinalizedRelocTarget::ExternalName(ExternalName::User(name)) => {
+                    let name = &ctx.func.params.user_named_funcs()[*name];
+                    RelocTarget::Compiled(name.namespace, name.index)
+                }
+                // Cranelift calls these functions in order to implement the rounding
+                // instructions on architectures that don't have an equivalent instruction,
+                // such as x86-64 without SSE 4.1. They are called with the default calling
+                // convention of the platform, which is `extern "C"`.
+                FinalizedRelocTarget::ExternalName(ExternalName::LibCall(libcall)) => {
+                    let addr = match libcall {
+                        LibCall::CeilF32 => {
+                            extern "C" fn ceil_f32(x: f32) -> f32 {
+                                libm::ceilf(x)
+                            }
+                            ceil_f32 as *const ()
+                        }
+                        LibCall::CeilF64 => {
+                            extern "C" fn ceil_f64(x: f64) -> f64 {
+                                libm::ceil(x)
+                            }
+                            ceil_f64 as *const ()
+                        }
+                        LibCall::FloorF32 => {
+                            extern "C" fn floor_f32(x: f32) -> f32 {
+                                libm::floorf(x)
+                            }
+                            floor_f32 as *const ()
+                        }
+                        LibCall::FloorF64 => {
+                            extern "C" fn floor_f64(x: f64) -> f64 {
+                                libm::floor(x)
+                            }
+                            floor_f64 as *const ()
+                        }
+                        LibCall::TruncF32 => {
+                            extern "C" fn trunc_f32(x: f32) -> f32 {
+                                libm::truncf(x)
+                            }
+                            trunc_f32 as *const ()
+                        }
+                        LibCall::TruncF64 => {
+                            extern "C" fn trunc_f64(x: f64) -> f64 {
+                                libm::trunc(x)
+                            }
+                            trunc_f64 as *const ()
+                        }
+                        LibCall::NearestF32 => {
+                            extern "C" fn nearest_f32(x: f32) -> f32 {
+                                libm::roundevenf(x)
+                            }
+                            nearest_f32 as *const ()
+                        }
+                        LibCall::NearestF64 => {
+                            extern "C" fn nearest_f64(x: f64) -> f64 {
+                                libm::roundeven(x)
+                            }
+                            nearest_f64 as *const ()
+                        }
+                        _ => return Err(Error::Unsupported("relocation target")),
+                    };
+                    // The VM only supports 64-bit architectures.
+                    RelocTarget::Host(u64::try_from(addr.addr()).unwrap_or_else(|_| unreachable!()))
+                }
+                _ => return Err(Error::Unsupported("relocation target")),
             };
-            ctx.func.name = UserFuncName::user(namespace, index);
+            relocs.push((reloc.offset as usize, reloc.kind, target, reloc.addend));
+        }
 
-            let compiled = ctx
-                .compile(&*isa, &mut ControlPlane::default())
-                .map_err(|_| Error::Compile)?;
+        Ok(CompiledFunction {
+            name: (namespace, index),
+            code,
+            relocs,
+        })
+    }
 
-            while code.len() % 16 != 0 {
-                code.push(0xcc); // int3
-            }
-            let base = code.len();
-            code.extend_from_slice(compiled.code_buffer());
-            offsets.insert((namespace, index), base);
-            let compiled_relocs = compiled.buffer.relocs().to_vec();
+    /// Compiles the functions that haven't been compiled yet, if any, and builds the [`Module`].
+    ///
+    /// On architectures whose instruction cache isn't coherent with the data cache (AArch64 and
+    /// RISC-V), this function makes the compiled code visible to the instruction stream of the
+    /// current CPU core only, as doing so for the other cores requires help from the operating
+    /// system. Before the [`Module`] is executed on a different CPU core, the user must make
+    /// sure that this core doesn't execute stale instructions, for example on Linux by using the
+    /// `membarrier` system call with `MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE` on AArch64 or
+    /// the `riscv_flush_icache` system call on RISC-V.
+    ///
+    /// # Panic
+    ///
+    /// Panics if a call to [`Compilation::compile_next`] has panicked.
+    pub fn finish(self) -> Result<Module<TCodeAlloc>, Error> {
+        let mut buffers = CompilationBuffers::new();
+        while self.compile_next(&mut buffers) {}
+        drop(buffers);
 
-            for reloc in compiled_relocs {
-                let target = match &reloc.target {
-                    FinalizedRelocTarget::ExternalName(ExternalName::User(name)) => {
-                        let name = &ctx.func.params.user_named_funcs()[*name];
-                        RelocTarget::Compiled(name.namespace, name.index)
-                    }
-                    // Cranelift calls these functions in order to implement the rounding
-                    // instructions on architectures that don't have an equivalent instruction,
-                    // such as x86-64 without SSE 4.1. They are called with the default calling
-                    // convention of the platform, which is `extern "C"`.
-                    FinalizedRelocTarget::ExternalName(ExternalName::LibCall(libcall)) => {
-                        let addr = match libcall {
-                            LibCall::CeilF32 => {
-                                extern "C" fn ceil_f32(x: f32) -> f32 {
-                                    libm::ceilf(x)
-                                }
-                                ceil_f32 as *const ()
-                            }
-                            LibCall::CeilF64 => {
-                                extern "C" fn ceil_f64(x: f64) -> f64 {
-                                    libm::ceil(x)
-                                }
-                                ceil_f64 as *const ()
-                            }
-                            LibCall::FloorF32 => {
-                                extern "C" fn floor_f32(x: f32) -> f32 {
-                                    libm::floorf(x)
-                                }
-                                floor_f32 as *const ()
-                            }
-                            LibCall::FloorF64 => {
-                                extern "C" fn floor_f64(x: f64) -> f64 {
-                                    libm::floor(x)
-                                }
-                                floor_f64 as *const ()
-                            }
-                            LibCall::TruncF32 => {
-                                extern "C" fn trunc_f32(x: f32) -> f32 {
-                                    libm::truncf(x)
-                                }
-                                trunc_f32 as *const ()
-                            }
-                            LibCall::TruncF64 => {
-                                extern "C" fn trunc_f64(x: f64) -> f64 {
-                                    libm::trunc(x)
-                                }
-                                trunc_f64 as *const ()
-                            }
-                            LibCall::NearestF32 => {
-                                extern "C" fn nearest_f32(x: f32) -> f32 {
-                                    libm::roundevenf(x)
-                                }
-                                nearest_f32 as *const ()
-                            }
-                            LibCall::NearestF64 => {
-                                extern "C" fn nearest_f64(x: f64) -> f64 {
-                                    libm::roundeven(x)
-                                }
-                                nearest_f64 as *const ()
-                            }
-                            _ => return Err(Error::Unsupported("relocation target")),
-                        };
-                        // The VM only supports 64-bit architectures.
-                        RelocTarget::Host(
-                            u64::try_from(addr.addr()).unwrap_or_else(|_| unreachable!()),
-                        )
-                    }
-                    _ => return Err(Error::Unsupported("relocation target")),
-                };
-                relocs.push((
-                    base + reloc.offset as usize,
-                    reloc.kind,
-                    target,
-                    reloc.addend,
-                ));
-            }
+        let Compilation {
+            code_allocator,
+            compiled,
+            error,
+            type_ids,
+            func_types,
+            funcs,
+            imports,
+            wrapped_imports,
+            bodies,
+            exports,
+            elements,
+            mut tables,
+            memory_pages,
+            memory_max_pages,
+            memory_shared,
+            globals,
+            data,
+            values_len,
+            ..
+        } = self;
+
+        if let Some(err) = error.into_inner() {
+            return Err(err);
+        }
+
+        // Sorting the functions makes the layout of the code always the same.
+        let mut compiled = compiled.into_iter().collect::<Vec<_>>();
+        compiled.sort_unstable_by_key(|function| function.name);
+        assert_eq!(compiled.len(), bodies.len() + wrapped_imports.len() + 2);
+
+        // (namespace, index) => offset in the code.
+        let mut offsets =
+            hashbrown::HashMap::<(u32, u32), usize, fnv::FnvBuildHasher>::with_capacity_and_hasher(
+                compiled.len(),
+                fnv::FnvBuildHasher::default(),
+            );
+        let mut code_len = 0usize;
+        for function in &compiled {
+            code_len = code_len.next_multiple_of(16);
+            offsets.insert(function.name, code_len);
+            code_len += function.code.len();
         }
 
         // Copy the code to executable memory and resolve the relocations.
         // Functions are aligned on 16 bytes relative to the start of the code.
         let code_layout =
-            Layout::from_size_align(code.len().max(1), 16).map_err(|_| Error::Allocation)?;
+            Layout::from_size_align(code_len.max(1), 16).map_err(|_| Error::Allocation)?;
         let code_mem = code_allocator
             .allocate(code_layout)
             .map_err(|_| Error::Allocation)?
             .cast::<u8>();
         let code_base = code_mem.as_ptr() as usize;
-        unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), code_mem.as_ptr(), code.len());
+
+        // End of the previous function.
+        let mut previous_end = 0;
+        for function in &compiled {
+            let start = offsets[&function.name];
+            // SAFETY: the ranges `previous_end..start` and `start..start + function.code.len()` are
+            // within the `code_len` bytes that have just been allocated, by construction of
+            // `offsets`.
+            unsafe {
+                // Fill the padding between the functions with `int3` instructions.
+                code_mem
+                    .add(previous_end)
+                    .write_bytes(0xcc, start - previous_end);
+                code_mem.add(start).copy_from_nonoverlapping(
+                    NonNull::from(&function.code[..]).cast(),
+                    function.code.len(),
+                );
+            }
+            previous_end = start + function.code.len();
         }
 
         // The compiled code only references other compiled functions and host functions, and
         // only through calls, as the address of the function being executed is loaded from the
         // `VmCtx`.
-        for (offset, kind, target, addend) in relocs {
+        for (offset, kind, target, addend) in compiled.into_iter().flat_map(|function| {
+            let start = offsets[&function.name];
+            function
+                .relocs
+                .into_iter()
+                .map(move |(offset, kind, target, addend)| (start + offset, kind, target, addend))
+        }) {
             let target_addr = match target {
                 // Every function referenced by the compiled code has been compiled, as calls to
                 // imports never reference the import itself.
@@ -1012,7 +1300,7 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             // to 3).
             let ctr_el0: u64;
             core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr_el0, options(nomem, nostack, preserves_flags));
-            let code_end = code_base + code.len();
+            let code_end = code_base + code_len;
 
             // Clean the data cache to the point of unification, so that instruction fetches
             // see the new code.
@@ -2026,8 +2314,12 @@ struct Translator<'a> {
     trap_blocks: Vec<(u32, ir::Block)>,
     /// Signature returned by [`wasm_func_signature`].
     wasm_sig: ir::SigRef,
-    /// Each local and its type, parameters first.
-    locals: Vec<(Variable, ir::Type)>,
+    /// Each local and its type, parameters first. The variable is `None` if the value of the local
+    /// is always in the frame of the function, in the slot where it would otherwise be saved.
+    locals: Vec<(Option<Variable>, ir::Type)>,
+    /// Locals that might be read after the operator being translated before being overwritten, and
+    /// that must thus be saved in the frame. If `None`, all the locals are saved.
+    live_locals: Option<liveness::LocalsSet>,
     stack: Vec<ir::Value>,
     /// Variables backing the first entries of `stack`.
     ///
@@ -2089,6 +2381,7 @@ impl<'a> Translator<'a> {
             trap_blocks: Vec::new(),
             wasm_sig,
             locals: Vec::new(),
+            live_locals: None,
             stack: Vec::new(),
             stack_vars: Vec::new(),
             frames: Vec::new(),
@@ -2099,8 +2392,9 @@ impl<'a> Translator<'a> {
 
     /// Generates the code executed when the function starts, which checks that the frame fits
     /// in the Wasm stack, and initializes the locals. `local_types` contains the type of each
-    /// declared local, not including the parameters.
-    fn translate_start(&mut self, local_types: &[ir::Type]) {
+    /// declared local, not including the parameters. For each local, including the parameters,
+    /// `in_frame` contains `true` if its value must always be in the frame.
+    fn translate_start(&mut self, local_types: &[ir::Type], in_frame: &[bool]) {
         let start = self.builder.create_block();
         self.resume_blocks.push(start);
         self.builder.switch_to_block(start);
@@ -2133,28 +2427,29 @@ impl<'a> Translator<'a> {
         if !sig.params.is_empty() {
             let values = self.vmctx_load(offset_of!(VmCtx, values));
             for (i, ty) in sig.params.iter().enumerate() {
-                let var = self.builder.declare_var(*ty);
                 // `values_len` is at least the number of parameters and results of every
                 // function.
                 let val =
                     self.builder
                         .ins()
                         .load(*ty, MemFlagsData::trusted(), values, (i * 8) as i32);
-                self.builder.def_var(var, val);
+                let var = (!in_frame[i]).then(|| self.builder.declare_var(*ty));
                 self.locals.push((var, *ty));
+                self.set_local(i, val);
             }
         }
 
         // Declared locals, initialized to zero.
         for ty in local_types {
-            let var = self.builder.declare_var(*ty);
             let zero = match *ty {
                 types::F32 => self.builder.ins().f32const(Ieee32::with_bits(0)),
                 types::F64 => self.builder.ins().f64const(Ieee64::with_bits(0)),
                 _ => self.builder.ins().iconst(*ty, 0),
             };
-            self.builder.def_var(var, zero);
+            let index = self.locals.len();
+            let var = (!in_frame[index]).then(|| self.builder.declare_var(*ty));
             self.locals.push((var, *ty));
+            self.set_local(index, zero);
         }
 
         // Frame of the function body itself. Its destination is the return block.
@@ -2230,17 +2525,43 @@ impl<'a> Translator<'a> {
         self.builder.def_var(self.frame_var, frame);
     }
 
-    /// Saves the locals and the operand stack in the frame of the function, and allocates a
+    /// Assigns a value to the local with the given index.
+    fn set_local(&mut self, index: usize, value: ir::Value) {
+        match self.locals[index].0 {
+            Some(var) => self.builder.def_var(var, value),
+            None => {
+                let frame = self.builder.use_var(self.frame_var);
+                let header_size =
+                    usize::try_from(FRAME_HEADER_SLOTS).unwrap_or_else(|_| unreachable!());
+                self.builder.ins().store(
+                    MemFlagsData::trusted(),
+                    value,
+                    frame,
+                    ((header_size + index) * 8) as i32,
+                );
+            }
+        }
+    }
+
+    /// Saves the live locals and the operand stack in the frame of the function, and allocates a
     /// new resume index whose block is returned. The execution must then leave the function,
     /// and [`Translator::restore_state`] must be called with the returned block.
     fn save_state(&mut self) -> (ir::Block, u32) {
-        // TODO: all the locals are saved and restored at every call site, including the ones
-        // that are never read after the call; perform a liveness analysis of the locals in
-        // order to only save the ones that are live
         let frame = self.builder.use_var(self.frame_var);
         let header_size = usize::try_from(FRAME_HEADER_SLOTS).unwrap_or_else(|_| unreachable!());
         for i in 0..self.locals.len() {
-            let value = self.builder.use_var(self.locals[i].0);
+            if self
+                .live_locals
+                .as_ref()
+                .is_some_and(|live| !live.contains(i))
+            {
+                continue;
+            }
+            // The locals without a variable are already in the frame.
+            let Some(var) = self.locals[i].0 else {
+                continue;
+            };
+            let value = self.builder.use_var(var);
             self.builder.ins().store(
                 MemFlagsData::trusted(),
                 value,
@@ -2265,14 +2586,23 @@ impl<'a> Translator<'a> {
     }
 
     /// Switches to the given block, returned by [`Translator::save_state`], and reloads the
-    /// frame, the locals and the operand stack.
+    /// frame, the live locals and the operand stack.
     fn restore_state(&mut self, block: ir::Block) {
         self.builder.switch_to_block(block);
         self.load_frame();
         let frame = self.builder.use_var(self.frame_var);
         let header_size = usize::try_from(FRAME_HEADER_SLOTS).unwrap_or_else(|_| unreachable!());
         for i in 0..self.locals.len() {
-            let (var, ty) = self.locals[i];
+            if self
+                .live_locals
+                .as_ref()
+                .is_some_and(|live| !live.contains(i))
+            {
+                continue;
+            }
+            let (Some(var), ty) = self.locals[i] else {
+                continue;
+            };
             let value = self.builder.ins().load(
                 ty,
                 MemFlagsData::trusted(),
@@ -3061,16 +3391,28 @@ impl<'a> Translator<'a> {
             }
 
             Operator::LocalGet { local_index } => {
-                let v = self.builder.use_var(self.locals[local_index as usize].0);
+                let v = match self.locals[local_index as usize] {
+                    (Some(var), _) => self.builder.use_var(var),
+                    (None, ty) => {
+                        let frame = self.builder.use_var(self.frame_var);
+                        let slot = FRAME_HEADER_SLOTS + u64::from(local_index);
+                        self.builder.ins().load(
+                            ty,
+                            MemFlagsData::trusted(),
+                            frame,
+                            (slot * 8) as i32,
+                        )
+                    }
+                };
                 self.stack.push(v);
             }
             Operator::LocalSet { local_index } => {
                 let v = self.stack.pop().unwrap_or_else(|| unreachable!());
-                self.builder.def_var(self.locals[local_index as usize].0, v);
+                self.set_local(local_index as usize, v);
             }
             Operator::LocalTee { local_index } => {
                 let v = *self.stack.last().unwrap();
-                self.builder.def_var(self.locals[local_index as usize].0, v);
+                self.set_local(local_index as usize, v);
             }
             Operator::GlobalGet { global_index } => {
                 let ty = match self.globals[global_index as usize] {

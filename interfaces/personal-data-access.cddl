@@ -1,0 +1,94 @@
+; Gives access to the personal data of the users, by indicating which vaults of the
+; `persistent-storage` interface a program can open, and by providing the signatures that opening
+; them requires.
+;
+; The handler of this interface holds the private keys of one or more users, or is able to use them.
+; The programs never have access to these private keys.
+;
+; In order to open a vault, a program:
+;
+; - Finds the vault in the list returned by `list-vaults-request`.
+; - Sends its public key and message in an `open-vault-request` of `persistent-storage`, and obtains
+;   a challenge.
+; - Sends the same public key and message, and this challenge, in a `sign-challenge-request`, and
+;   obtains a signature.
+; - Sends this signature in an `unlock-vault-request` of `persistent-storage`.
+;
+; The handler of this interface must:
+;
+; - Only list the vaults that the user lets this program access, and refuse to sign anything for the
+;   other ones. Two programs can be given different lists.
+; - Never sign anything else than the message of a vault followed with a challenge of exactly 32
+;   bytes. A program can otherwise obtain a signature that gives access to a different vault.
+;
+; Every message and every response starts with a tag that identifies its type. This tag is the
+; xxHash64, with a seed of 0, of its name in this document.
+
+message =
+    [ list-vaults-request, list-vaults-response ] /
+    [ sign-challenge-request, sign-challenge-response ]
+
+; Asks for the list of vaults that the sender of the request can open.
+;
+; In order to be notified of the changes, a program sends a first request where `known-version` is
+; `nil`, then each time a response arrives sends another request that contains the version found in
+; that response. No change can be missed.
+list-vaults-request = [
+    tag: 0x61915bea77c780be,
+    ; If `nil`, the request is answered immediately. Otherwise, it is answered as soon as the
+    ; version of the list is different from this value, which might already be the case.
+    known-version: uint / nil,
+]
+
+list-vaults-response = [
+    tag: 0xef5440665ac56d8c,
+    ; Changes every time that something in the list changes. Only has a meaning for the sender of the
+    ; request.
+    version: uint,
+    ; In no particular order. Never contains the same vault twice.
+    vaults: [ * vault ],
+]
+
+; Vault that can be opened. It might never have been opened before, in which case it is empty.
+;
+; Removing a vault from the list doesn't close it if it is already open.
+vault = [
+    ; Ed25519 public key of the user that the vault belongs to.
+    public-key: bytes .size 32,
+    ; Indicates what the vault is for, as defined by `persistent-storage`. Can be empty, and isn't
+    ; necessarily UTF-8.
+    message: bytes,
+]
+
+; Asks for the signature that unlocks a vault.
+;
+; The handler can ask the user for their permission, in which case the request is only answered once
+; the user has made a decision, which might never happen.
+sign-challenge-request = [
+    tag: 0xed163002f67db92e,
+    vault: vault,
+    ; Found in the `open-vault-response` of `persistent-storage`.
+    challenge: bytes .size 32,
+]
+
+sign-challenge-response =
+    challenge-signed /
+    vault-not-found /
+    signature-refused
+
+challenge-signed = [
+    tag: 0x20197c7759cf9af3,
+    ; Ed25519 signature, as defined in RFC 8032, of the concatenation of the message of the vault and
+    ; the challenge. This is the variant without any context or prior hashing.
+    signature: bytes .size 64,
+]
+
+; The vault isn't, or is no longer, in the list of vaults that the sender of the request can open.
+vault-not-found = [
+    tag: 0x03987f166aff33e5,
+]
+
+; The vault is in the list, but the user has refused, or the private key can't be used at the moment.
+signature-refused = [
+    tag: 0x434218251663904a,
+]

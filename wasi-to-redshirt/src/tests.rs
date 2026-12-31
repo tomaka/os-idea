@@ -17,6 +17,8 @@ fn rewrite_fuzz() {
             (import "wasi_snapshot_preview1" "poll_oneoff" (func (param i32 i32 i32 i32) (result i32)))
             (import "wasi_snapshot_preview1" "proc_exit" (func (param i32)))
             (import "wasi_snapshot_preview1" "random_get" (func (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_open" (func (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+            (import "wasi_unstable" "path_filestat_get" (func (param i32 i32 i32 i32 i32) (result i32)))
             (import "wasi_unstable" "fd_write" (func (param i32 i32 i32 i32) (result i32)))
             (import "wasi_unstable" "sched_yield" (func (result i32)))
             (import "wasi:clocks/monotonic-clock@0.2.0" "now" (func (result i64)))
@@ -35,6 +37,7 @@ fn rewrite_fuzz() {
             (import "wasi_snapshot_preview1" "clock_time_get" (func (param i32 i64 i32) (result i32)))
             (import "wasi_snapshot_preview1" "poll_oneoff" (func (param i32 i32 i32 i32) (result i32)))
             (import "wasi_snapshot_preview1" "random_get" (func (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_open" (func (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
             (import "env" "foo" (func (param i64) (result i64)))
             (import "env" "shared_memory" (memory 1 5 shared))
             (import "env" "global" (global i32))
@@ -80,7 +83,19 @@ fn rewrite_fuzz() {
         };
         let input = input_module.to_bytes();
 
-        let output = super::rewrite(&input, &[], &[]).unwrap_or_else(|err| panic!("{err}"));
+        // The virtual filesystem adds imports and functions in addition to what is checked below. It
+        // is only tested with some of the modules, as adding it is slow.
+        if iteration % 17 == 0 {
+            let with_filesystem =
+                super::rewrite(&input, &[], &[], super::FilesystemAccess::PersonalData)
+                    .unwrap_or_else(|err| panic!("{err}"));
+            wasmparser::Validator::new()
+                .validate_all(&with_filesystem)
+                .unwrap_or_else(|err| panic!("{err}"));
+        }
+
+        let output = super::rewrite(&input, &[], &[], super::FilesystemAccess::None)
+            .unwrap_or_else(|err| panic!("{err}"));
         wasmparser::Validator::new()
             .validate_all(&output)
             .unwrap_or_else(|err| panic!("{err}"));
@@ -224,7 +239,8 @@ fn rewrite_example() {
         )"#
     );
 
-    let output = super::rewrite(&input, &[], &[]).unwrap_or_else(|err| panic!("{err}"));
+    let output = super::rewrite(&input, &[], &[], super::FilesystemAccess::None)
+        .unwrap_or_else(|err| panic!("{err}"));
     let printed = wasmprinter::print_bytes(&output).unwrap_or_else(|err| panic!("{err}"));
 
     assert_eq!(
@@ -264,7 +280,7 @@ fn rewrite_example() {
     // Components aren't supported.
     let component = wat_to_wasm::wat_to_wasm!("(component)");
     assert!(matches!(
-        super::rewrite(&component, &[], &[]),
+        super::rewrite(&component, &[], &[], super::FilesystemAccess::None),
         Err(super::Error::Component)
     ));
 }
@@ -323,7 +339,7 @@ fn execute_fuzz() {
         (&[][..], &[("a", "c\0")][..]),
     ] {
         assert!(matches!(
-            super::rewrite(&input, args, env),
+            super::rewrite(&input, args, env, super::FilesystemAccess::None),
             Err(super::Error::InvalidArgsOrEnv)
         ));
     }
@@ -363,7 +379,8 @@ fn execute_fuzz() {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect::<Vec<_>>();
 
-        let output = super::rewrite(&input, &args, &env).unwrap_or_else(|err| panic!("{err}"));
+        let output = super::rewrite(&input, &args, &env, super::FilesystemAccess::None)
+            .unwrap_or_else(|err| panic!("{err}"));
 
         let engine = wasmi::Engine::default();
         let module = wasmi::Module::new(&engine, &output).unwrap_or_else(|err| panic!("{err}"));
@@ -560,7 +577,8 @@ fn execute_clocks_fuzz() {
         )"#
     );
 
-    let output = super::rewrite(&input, &[], &[]).unwrap_or_else(|err| panic!("{err}"));
+    let output = super::rewrite(&input, &[], &[], super::FilesystemAccess::None)
+        .unwrap_or_else(|err| panic!("{err}"));
 
     /// State of the fake handlers of the interfaces.
     #[derive(Default)]
@@ -972,7 +990,8 @@ fn execute_random_fuzz() {
 
     let mut num_multiple_requests = 0;
 
-    let output = super::rewrite(&input, &[], &[]).unwrap_or_else(|err| panic!("{err}"));
+    let output = super::rewrite(&input, &[], &[], super::FilesystemAccess::None)
+        .unwrap_or_else(|err| panic!("{err}"));
 
     let engine = wasmi::Engine::default();
     let module = wasmi::Module::new(&engine, &output).unwrap_or_else(|err| panic!("{err}"));
@@ -1765,8 +1784,13 @@ fn threads_suspend_fuzz() {
                 .parse_core_module(&mut with_memory, wasmparser::Parser::new(0), &input)
                 .unwrap_or_else(|err| panic!("{err}"));
         }
-        let output =
-            super::rewrite(&with_memory.finish(), &[], &[]).unwrap_or_else(|err| panic!("{err}"));
+        let output = super::rewrite(
+            &with_memory.finish(),
+            &[],
+            &[],
+            super::FilesystemAccess::None,
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
         wasmparser::Validator::new()
             .validate_all(&output)
             .unwrap_or_else(|err| panic!("{err}"));
@@ -1983,7 +2007,8 @@ fn threads_messages_fuzz() {
               (br_if $next_thread (i32.lt_u (local.get $n) (i32.const 3))))
             (call $run (i32.const 0))))"#
     );
-    let output = super::rewrite(&input, &[], &[]).unwrap_or_else(|err| panic!("{err}"));
+    let output = super::rewrite(&input, &[], &[], super::FilesystemAccess::None)
+        .unwrap_or_else(|err| panic!("{err}"));
     let mut output_without_atomics = wasm_encoder::Module::new();
     WithoutAtomics::default()
         .parse_core_module(
@@ -2224,4 +2249,1738 @@ fn threads_messages_fuzz() {
     let Err(err) = result else { panic!() };
     assert_eq!(alloc::format!("{err}"), "end of the test");
     assert!(store.data().num_too_small >= 100);
+}
+
+#[test]
+fn execute_filesystem_fuzz() {
+    use alloc::{
+        collections::{BTreeMap, BTreeSet},
+        rc::Rc,
+    };
+    use core::cell::RefCell;
+    mod interfaces {
+        interface_bindings::interface_bindings_definitions_only!(
+            "../interfaces/persistent-storage.cddl"
+        );
+        interface_bindings::interface_bindings_definitions_only!(
+            "../interfaces/personal-data-access.cddl"
+        );
+    }
+    use interfaces::{persistent_storage, personal_data_access};
+
+    let input = wat_to_wasm::wat_to_wasm!(
+        r#"(module
+            (import "wasi_snapshot_preview1" "fd_allocate" (func $fd_allocate (param i32 i64 i64) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fd_fdstat_get (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_filestat_get" (func $fd_filestat_get (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_filestat_set_size" (func $fd_filestat_set_size (param i32 i64) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_pread" (func $fd_pread (param i32 i32 i32 i64 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_prestat_dir_name" (func $fd_prestat_dir_name (param i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_prestat_get" (func $fd_prestat_get (param i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_pwrite" (func $fd_pwrite (param i32 i32 i32 i64 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_readdir" (func $fd_readdir (param i32 i32 i32 i64 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_seek" (func $fd_seek (param i32 i64 i32 i32) (result i32)))
+            (import "wasi_unstable" "fd_seek" (func $fd_seek_p0 (param i32 i64 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_sync" (func $fd_sync (param i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_create_directory" (func $path_create_directory (param i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_filestat_get" (func $path_filestat_get (param i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_unstable" "path_filestat_get" (func $path_filestat_get_p0 (param i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_remove_directory" (func $path_remove_directory (param i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_rename" (func $path_rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_unlink_file" (func $path_unlink_file (param i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll_oneoff (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 2)
+            (export "fd_allocate" (func $fd_allocate))
+            (export "fd_close" (func $fd_close))
+            (export "fd_fdstat_get" (func $fd_fdstat_get))
+            (export "fd_filestat_get" (func $fd_filestat_get))
+            (export "fd_filestat_set_size" (func $fd_filestat_set_size))
+            (export "fd_pread" (func $fd_pread))
+            (export "fd_prestat_dir_name" (func $fd_prestat_dir_name))
+            (export "fd_prestat_get" (func $fd_prestat_get))
+            (export "fd_pwrite" (func $fd_pwrite))
+            (export "fd_read" (func $fd_read))
+            (export "fd_readdir" (func $fd_readdir))
+            (export "fd_seek" (func $fd_seek))
+            (export "fd_seek_p0" (func $fd_seek_p0))
+            (export "fd_sync" (func $fd_sync))
+            (export "fd_write" (func $fd_write))
+            (export "path_create_directory" (func $path_create_directory))
+            (export "path_filestat_get" (func $path_filestat_get))
+            (export "path_filestat_get_p0" (func $path_filestat_get_p0))
+            (export "path_open" (func $path_open))
+            (export "path_remove_directory" (func $path_remove_directory))
+            (export "path_rename" (func $path_rename))
+            (export "path_unlink_file" (func $path_unlink_file))
+            (export "poll_oneoff" (func $poll_oneoff))
+        )"#
+    );
+    let wasm = super::rewrite(&input, &[], &[], super::FilesystemAccess::PersonalData)
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    const ACCES: i32 = 2;
+    const BADF: i32 = 8;
+    const BUSY: i32 = 10;
+    const EXIST: i32 = 20;
+    const INVAL: i32 = 28;
+    const IO: i32 = 29;
+    const ISDIR: i32 = 31;
+    const NOENT: i32 = 44;
+    const NOTDIR: i32 = 54;
+    const NOTEMPTY: i32 = 55;
+    const ROFS: i32 = 69;
+    const XDEV: i32 = 75;
+    const NOTCAPABLE: i32 = 76;
+
+    /// Vaults that exist. The second element is the name of the directory.
+    const VAULTS: [([u8; 32], &[u8], &str); 5] = [
+        ([0x01; 32], b"game saves", "game saves"),
+        ([0x01; 32], b"a/b%\xff\n\xc3\xa9", "a%2fb%25%ff%0a\u{e9}"),
+        ([0xfe; 32], b"game saves", "game saves"),
+        ([0xfe; 32], b"", "%"),
+        ([0xfe; 32], b"..", "%2e."),
+    ];
+
+    /// Content of a vault. `None` for directories. Doesn't contain the root.
+    type Files = BTreeMap<Vec<String>, Option<Vec<u8>>>;
+
+    /// State of the fake handlers of the interfaces.
+    #[derive(Default)]
+    struct Handler {
+        /// For each element of [`VAULTS`], whether it is in the list.
+        listed: [bool; 5],
+        /// If `true`, all the signatures are refused.
+        refuses: bool,
+        /// Content of each element of [`VAULTS`].
+        files: [Files; 5],
+        /// For each open vault, the index in [`VAULTS`] and whether it is unlocked.
+        open_vaults: BTreeMap<u64, (usize, bool)>,
+        /// For each writer, the index in [`VAULTS`] and the path.
+        writers: BTreeMap<u64, (usize, Vec<String>)>,
+        next_id: u64,
+        /// Response that hasn't been received yet.
+        response: Option<Vec<u8>>,
+        num_signatures: usize,
+    }
+
+    impl Handler {
+        /// Processes a request about the content of a vault.
+        fn process(
+            &mut self,
+            request: &[u8],
+        ) -> Result<Vec<u8>, persistent_storage::FailureReason> {
+            use persistent_storage::FailureReason;
+
+            // Finds the content of a vault. A macro because it borrows a single field.
+            macro_rules! files {
+                ($vault:expr) => {{
+                    let Some((index, unlocked)) = self.open_vaults.get(&$vault.0).copied() else {
+                        return Err(FailureReason::VaultNotOpen(
+                            persistent_storage::VaultNotOpen { tag: () },
+                        ));
+                    };
+                    assert!(unlocked);
+                    (index, &mut self.files[index])
+                }};
+            }
+            /// Returns whether the entry is a file, or an error if it doesn't exist.
+            fn check(files: &Files, path: &[String]) -> Result<bool, FailureReason> {
+                for len in 1..path.len() {
+                    match files.get(&path[..len]) {
+                        Some(None) => {}
+                        Some(Some(_)) => {
+                            return Err(FailureReason::NotADirectory(
+                                persistent_storage::NotADirectory { tag: () },
+                            ));
+                        }
+                        None => {
+                            return Err(FailureReason::NotFound(persistent_storage::NotFound {
+                                tag: (),
+                            }));
+                        }
+                    }
+                }
+                if path.is_empty() {
+                    return Ok(false);
+                }
+                files
+                    .get(path)
+                    .map(Option::is_some)
+                    .ok_or(FailureReason::NotFound(persistent_storage::NotFound {
+                        tag: (),
+                    }))
+            }
+            let owned = |path: &persistent_storage::Path| {
+                path.0
+                    .iter()
+                    .map(|name| String::from(*name))
+                    .collect::<Vec<_>>()
+            };
+            let mut out = Vec::new();
+
+            if let Ok(request) = persistent_storage::GetEntryRequest::decode(request) {
+                let (_, files) = files!(request.vault);
+                let path = owned(&request.path);
+                if check(files, &path)? {
+                    let Some(Some(content)) = files.get(&path) else {
+                        panic!()
+                    };
+                    persistent_storage::File {
+                        tag: (),
+                        size: u64::try_from(content.len()).unwrap_or_else(|_| panic!()),
+                    }
+                    .encode_into(|bytes| out.extend_from_slice(bytes));
+                } else {
+                    persistent_storage::Directory { tag: () }
+                        .encode_into(|bytes| out.extend_from_slice(bytes));
+                }
+                return Ok(out);
+            } else if let Ok(request) = persistent_storage::ListDirectoryRequest::decode(request) {
+                let (_, files) = files!(request.vault);
+                let path = owned(&request.path);
+                if check(files, &path)? {
+                    return Err(FailureReason::NotADirectory(
+                        persistent_storage::NotADirectory { tag: () },
+                    ));
+                }
+                let mut entries = files
+                    .iter()
+                    .filter(|(entry, _)| entry.len() == path.len() + 1 && entry.starts_with(&path))
+                    .map(|(entry, content)| persistent_storage::DirectoryEntry {
+                        name: &entry[path.len()],
+                        kind: match content {
+                            Some(content) => {
+                                persistent_storage::EntryKind::File(persistent_storage::File {
+                                    tag: (),
+                                    size: u64::try_from(content.len()).unwrap_or_else(|_| panic!()),
+                                })
+                            }
+                            None => persistent_storage::EntryKind::Directory(
+                                persistent_storage::Directory { tag: () },
+                            ),
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                entries.reverse();
+                persistent_storage::DirectoryContent { tag: (), entries }
+                    .encode_into(|bytes| out.extend_from_slice(bytes));
+                return Ok(out);
+            } else if let Ok(request) = persistent_storage::ReadFileRequest::decode(request) {
+                let (_, files) = files!(request.vault);
+                let path = owned(&request.path);
+                if !check(files, &path)? {
+                    return Err(FailureReason::NotAFile(persistent_storage::NotAFile {
+                        tag: (),
+                    }));
+                }
+                let Some(Some(content)) = files.get(&path) else {
+                    panic!()
+                };
+                persistent_storage::FileContent {
+                    tag: (),
+                    data: content
+                        .iter()
+                        .copied()
+                        .skip(usize::try_from(request.offset).unwrap_or(usize::MAX))
+                        .take(usize::try_from(request.length).unwrap_or_else(|_| panic!()))
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                }
+                .encode_into(|bytes| out.extend_from_slice(bytes));
+                return Ok(out);
+            } else if let Ok(request) = persistent_storage::OpenWriterRequest::decode(request) {
+                let (index, files) = files!(request.vault);
+                let path = owned(&request.path);
+                match check(files, &path) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(FailureReason::NotAFile(persistent_storage::NotAFile {
+                            tag: (),
+                        }));
+                    }
+                    Err(FailureReason::NotFound(_))
+                        if path.len() == 1
+                            || matches!(check(files, &path[..path.len() - 1]), Ok(false)) =>
+                    {
+                        files.insert(path.clone(), Some(Vec::new()));
+                    }
+                    Err(err) => return Err(err),
+                }
+                if self
+                    .writers
+                    .values()
+                    .any(|writer| *writer == (index, path.clone()))
+                {
+                    return Err(FailureReason::HasWriter(persistent_storage::HasWriter {
+                        tag: (),
+                    }));
+                }
+                let size = files[&path].as_ref().map_or_else(|| panic!(), Vec::len);
+                self.next_id += 1;
+                self.writers.insert(self.next_id, (index, path));
+                persistent_storage::WriterOpened {
+                    tag: (),
+                    writer: persistent_storage::Writer(self.next_id),
+                    size: u64::try_from(size).unwrap_or_else(|_| panic!()),
+                }
+                .encode_into(|bytes| out.extend_from_slice(bytes));
+                return Ok(out);
+            } else if let Ok(request) = persistent_storage::CreateDirectoryRequest::decode(request)
+            {
+                let (_, files) = files!(request.vault);
+                let path = owned(&request.path);
+                match check(files, &path) {
+                    Ok(_) => {
+                        return Err(FailureReason::AlreadyExists(
+                            persistent_storage::AlreadyExists { tag: () },
+                        ));
+                    }
+                    Err(FailureReason::NotFound(_))
+                        if path.len() == 1
+                            || matches!(check(files, &path[..path.len() - 1]), Ok(false)) =>
+                    {
+                        files.insert(path, None);
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else if let Ok(request) = persistent_storage::RemoveRequest::decode(request) {
+                let (index, files) = files!(request.vault);
+                let path = owned(&request.path);
+                check(files, &path)?;
+                if self
+                    .writers
+                    .values()
+                    .any(|writer| *writer == (index, path.clone()))
+                {
+                    return Err(FailureReason::HasWriter(persistent_storage::HasWriter {
+                        tag: (),
+                    }));
+                }
+                if files
+                    .keys()
+                    .any(|entry| entry.len() > path.len() && entry.starts_with(&path))
+                {
+                    return Err(FailureReason::DirectoryNotEmpty(
+                        persistent_storage::DirectoryNotEmpty { tag: () },
+                    ));
+                }
+                files.remove(&path);
+            } else if let Ok(request) = persistent_storage::RenameRequest::decode(request) {
+                let (index, files) = files!(request.vault);
+                let old = owned(&request.old_path);
+                let new = owned(&request.new_path);
+                assert!(request.replace && old != new);
+                let old_is_file = check(files, &old)?;
+                if !old_is_file && new.starts_with(&old) {
+                    return Err(FailureReason::InvalidPath(
+                        persistent_storage::InvalidPath { tag: () },
+                    ));
+                }
+                if new.len() > 1 && check(files, &new[..new.len() - 1])? {
+                    return Err(FailureReason::NotADirectory(
+                        persistent_storage::NotADirectory { tag: () },
+                    ));
+                }
+                match (old_is_file, files.get(&new)) {
+                    (_, None) | (true, Some(Some(_))) => {}
+                    (true, Some(None)) => {
+                        return Err(FailureReason::NotAFile(persistent_storage::NotAFile {
+                            tag: (),
+                        }));
+                    }
+                    (false, Some(Some(_))) => {
+                        return Err(FailureReason::NotADirectory(
+                            persistent_storage::NotADirectory { tag: () },
+                        ));
+                    }
+                    (false, Some(None)) => {
+                        if files
+                            .keys()
+                            .any(|entry| entry.len() > new.len() && entry.starts_with(&new))
+                        {
+                            return Err(FailureReason::DirectoryNotEmpty(
+                                persistent_storage::DirectoryNotEmpty { tag: () },
+                            ));
+                        }
+                    }
+                }
+                if self.writers.values().any(|(vault, path)| {
+                    *vault == index && (path.starts_with(&old) || path.starts_with(&new))
+                }) {
+                    return Err(FailureReason::HasWriter(persistent_storage::HasWriter {
+                        tag: (),
+                    }));
+                }
+                let moved = files
+                    .extract_if(.., |path, _| path.starts_with(&old))
+                    .collect::<Vec<_>>();
+                for (path, content) in moved {
+                    files.insert([&new[..], &path[old.len()..]].concat(), content);
+                }
+            } else if let Ok(request) = persistent_storage::FlushRequest::decode(request) {
+                files!(request.vault);
+            } else if let Ok(request) = persistent_storage::WriteRequest::decode(request) {
+                let Some((index, path)) = self.writers.get(&request.writer.0) else {
+                    return Err(FailureReason::WriterNotOpen(
+                        persistent_storage::WriterNotOpen { tag: () },
+                    ));
+                };
+                let Some(Some(content)) = self.files[*index].get_mut(path) else {
+                    panic!()
+                };
+                let offset = usize::try_from(request.offset).unwrap_or_else(|_| panic!());
+                content.resize(content.len().max(offset + request.data.len()), 0);
+                content[offset..][..request.data.len()].copy_from_slice(request.data);
+            } else if let Ok(request) = persistent_storage::ResizeRequest::decode(request) {
+                let Some((index, path)) = self.writers.get(&request.writer.0) else {
+                    return Err(FailureReason::WriterNotOpen(
+                        persistent_storage::WriterNotOpen { tag: () },
+                    ));
+                };
+                let Some(Some(content)) = self.files[*index].get_mut(path) else {
+                    panic!()
+                };
+                content.resize(
+                    usize::try_from(request.size).unwrap_or_else(|_| panic!()),
+                    0,
+                );
+            } else {
+                panic!()
+            }
+            persistent_storage::Success { tag: () }
+                .encode_into(|bytes| out.extend_from_slice(bytes));
+            Ok(out)
+        }
+    }
+
+    let engine = wasmi::Engine::default();
+    let module = wasmi::Module::new(&engine, &wasm).unwrap_or_else(|err| panic!("{err}"));
+    let mut linker = wasmi::Linker::<Handler>::new(&engine);
+    linker
+        .func_wrap(
+            &super::interface_module_name(&persistent_storage::HASH),
+            "request",
+            |mut caller: wasmi::Caller<'_, Handler>, id: i32, ptr: u32, len: u32| {
+                assert_eq!(id, 0);
+                let memory = caller
+                    .get_export("memory")
+                    .and_then(wasmi::Extern::into_memory)
+                    .unwrap_or_else(|| panic!());
+                let mut request = vec![0; usize::try_from(len).unwrap_or_else(|_| panic!())];
+                memory
+                    .read(
+                        &caller,
+                        usize::try_from(ptr).unwrap_or_else(|_| panic!()),
+                        &mut request,
+                    )
+                    .unwrap_or_else(|err| panic!("{err}"));
+                let handler = caller.data_mut();
+                let mut response = Vec::new();
+                if let Ok(request) = persistent_storage::OpenVaultRequest::decode(&request) {
+                    let index = VAULTS
+                        .iter()
+                        .position(|(public_key, message, _)| {
+                            *public_key == request.public_key && *message == request.message
+                        })
+                        .unwrap_or_else(|| panic!());
+                    handler.next_id += 1;
+                    handler.open_vaults.insert(handler.next_id, (index, false));
+                    persistent_storage::OpenVaultResponse {
+                        tag: (),
+                        vault: persistent_storage::Vault(handler.next_id),
+                        challenge: [handler.next_id.to_le_bytes()[0]; 32],
+                    }
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                } else if let Ok(request) = persistent_storage::UnlockVaultRequest::decode(&request)
+                {
+                    let (index, unlocked) = handler
+                        .open_vaults
+                        .get_mut(&request.vault.0)
+                        .unwrap_or_else(|| panic!());
+                    // See the fake signature below.
+                    assert_eq!(request.signature[0], request.vault.0.to_le_bytes()[0]);
+                    assert_eq!(usize::from(request.signature[1]), *index);
+                    assert!(!*unlocked);
+                    *unlocked = true;
+                    persistent_storage::VaultUnlocked { tag: () }
+                        .encode_into(|bytes| response.extend_from_slice(bytes));
+                } else {
+                    match handler.process(&request) {
+                        Ok(out) => response = out,
+                        Err(reason) => persistent_storage::Failure { tag: (), reason }
+                            .encode_into(|bytes| response.extend_from_slice(bytes)),
+                    }
+                }
+                assert!(handler.response.replace(response).is_none());
+            },
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+    linker
+        .func_wrap(
+            &super::interface_module_name(&persistent_storage::HASH),
+            "notification",
+            |mut caller: wasmi::Caller<'_, Handler>, ptr: u32, len: u32| {
+                let memory = caller
+                    .get_export("memory")
+                    .and_then(wasmi::Extern::into_memory)
+                    .unwrap_or_else(|| panic!());
+                let mut content = vec![0; usize::try_from(len).unwrap_or_else(|_| panic!())];
+                memory
+                    .read(
+                        &caller,
+                        usize::try_from(ptr).unwrap_or_else(|_| panic!()),
+                        &mut content,
+                    )
+                    .unwrap_or_else(|err| panic!("{err}"));
+                let handler = caller.data_mut();
+                if let Ok(notification) =
+                    persistent_storage::CloseVaultNotification::decode(&content)
+                {
+                    let vault = handler.open_vaults.remove(&notification.vault.0);
+                    // The virtual filesystem only closes the vaults that couldn't be unlocked.
+                    assert!(matches!(vault, Some((_, false))));
+                } else if let Ok(notification) =
+                    persistent_storage::CloseWriterNotification::decode(&content)
+                {
+                    assert!(handler.writers.remove(&notification.writer.0).is_some());
+                } else {
+                    panic!()
+                }
+            },
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+    linker
+        .func_wrap(
+            &super::interface_module_name(&personal_data_access::HASH),
+            "request",
+            |mut caller: wasmi::Caller<'_, Handler>, id: i32, ptr: u32, len: u32| {
+                assert_eq!(id, 0);
+                let memory = caller
+                    .get_export("memory")
+                    .and_then(wasmi::Extern::into_memory)
+                    .unwrap_or_else(|| panic!());
+                let mut request = vec![0; usize::try_from(len).unwrap_or_else(|_| panic!())];
+                memory
+                    .read(
+                        &caller,
+                        usize::try_from(ptr).unwrap_or_else(|_| panic!()),
+                        &mut request,
+                    )
+                    .unwrap_or_else(|err| panic!("{err}"));
+                let handler = caller.data_mut();
+                let mut response = Vec::new();
+                if let Ok(request) = personal_data_access::SignChallengeRequest::decode(&request) {
+                    let index = VAULTS
+                        .iter()
+                        .position(|(public_key, message, _)| {
+                            *public_key == request.vault.public_key
+                                && *message == request.vault.message
+                        })
+                        .unwrap_or_else(|| panic!());
+                    assert!(handler.listed[index]);
+                    if handler.refuses {
+                        personal_data_access::SignatureRefused { tag: () }
+                            .encode_into(|bytes| response.extend_from_slice(bytes));
+                    } else {
+                        handler.num_signatures += 1;
+                        let mut signature = [0; 64];
+                        signature[0] = request.challenge[0];
+                        signature[1] = u8::try_from(index).unwrap_or_else(|_| panic!());
+                        personal_data_access::ChallengeSigned { tag: (), signature }
+                            .encode_into(|bytes| response.extend_from_slice(bytes));
+                    }
+                } else {
+                    let Ok(personal_data_access::ListVaultsRequest {
+                        known_version: None,
+                        ..
+                    }) = personal_data_access::ListVaultsRequest::decode(&request)
+                    else {
+                        panic!()
+                    };
+                    personal_data_access::ListVaultsResponse {
+                        tag: (),
+                        version: 5,
+                        vaults: VAULTS
+                            .iter()
+                            .zip(handler.listed)
+                            .filter(|(_, listed)| *listed)
+                            .map(
+                                |((public_key, message, _), _)| personal_data_access::Vault {
+                                    public_key: *public_key,
+                                    message,
+                                },
+                            )
+                            .collect::<Vec<_>>(),
+                    }
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                }
+                assert!(handler.response.replace(response).is_none());
+            },
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+    linker
+        .func_wrap(
+            "interface",
+            "wait_for_response",
+            |mut caller: wasmi::Caller<'_, Handler>, id: i32, ptr: u32, len: u32| -> u32 {
+                assert_eq!(id, 0);
+                let memory = caller
+                    .get_export("memory")
+                    .and_then(wasmi::Extern::into_memory)
+                    .unwrap_or_else(|| panic!());
+                let response = caller
+                    .data_mut()
+                    .response
+                    .take()
+                    .unwrap_or_else(|| panic!());
+                // Public key of the sender, kind, identifier, and length.
+                let mut message = vec![0x58, 0x20];
+                message.extend_from_slice(&[0xab; 32]);
+                message.extend_from_slice(&[2, 0, 0x5a]);
+                message.extend_from_slice(
+                    &u32::try_from(response.len())
+                        .unwrap_or_else(|_| panic!())
+                        .to_be_bytes(),
+                );
+                message.extend_from_slice(&response);
+                let message_len = u32::try_from(message.len()).unwrap_or_else(|_| panic!());
+                if message_len > len {
+                    caller.data_mut().response = Some(response);
+                } else {
+                    memory
+                        .write(
+                            &mut caller,
+                            usize::try_from(ptr).unwrap_or_else(|_| panic!()),
+                            &message,
+                        )
+                        .unwrap_or_else(|err| panic!("{err}"));
+                }
+                message_len
+            },
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+    // `poll_oneoff` also uses the clocks, but never with the subscriptions of this test.
+    for interface in [
+        super::timer_interface::timer::HASH,
+        super::realtime_clock_interface::realtime_clock::HASH,
+    ] {
+        linker
+            .func_wrap(
+                &super::interface_module_name(&interface),
+                "request",
+                |_: i32, _: i32, _: i32| -> () { panic!() },
+            )
+            .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    /// What the program is expected to see.
+    #[derive(Clone)]
+    enum Node {
+        File(Rc<RefCell<Vec<u8>>>),
+        Directory,
+    }
+
+    /// Expected state of a file descriptor.
+    enum Descriptor {
+        Directory(Vec<String>),
+        TemporaryFile {
+            content: Rc<RefCell<Vec<u8>>>,
+            position: u64,
+            readable: bool,
+            writable: bool,
+            append: bool,
+        },
+        /// The file is found by path every time.
+        VaultFile {
+            path: Vec<String>,
+            position: u64,
+            readable: bool,
+            writable: bool,
+            append: bool,
+        },
+    }
+
+    /// Expected state of the virtual filesystem.
+    struct Model {
+        /// Content of `/tmp` and of all the vaults. Contains these directories themselves.
+        nodes: BTreeMap<Vec<String>, Node>,
+        listed: [bool; 5],
+        unlocked: [bool; 5],
+        refuses: bool,
+        /// Files of vaults that another program is writing.
+        foreign_writers: BTreeSet<Vec<String>>,
+        descriptors: BTreeMap<u32, Descriptor>,
+    }
+
+    impl Model {
+        /// Index in [`VAULTS`] of the vault that contains the given path.
+        fn vault_index(path: &[String]) -> Option<usize> {
+            let [root, user, vault, ..] = path else {
+                return None;
+            };
+            VAULTS.iter().position(|(public_key, _, name)| {
+                root == "persistent-storage"
+                    && *user == std::format!("{:02x}", public_key[0]).repeat(32)
+                    && vault == name
+            })
+        }
+
+        /// Simulates the access to something inside of `/tmp` or of a vault.
+        fn access(&mut self, path: &[String]) -> Result<(), i32> {
+            if path[0] == "tmp" {
+                return Ok(());
+            }
+            let index = Self::vault_index(path).ok_or(NOENT)?;
+            if !self.unlocked[index] {
+                if !self.listed[index] {
+                    return Err(NOENT);
+                }
+                if self.refuses {
+                    return Err(ACCES);
+                }
+                self.unlocked[index] = true;
+            }
+            Ok(())
+        }
+
+        /// Number of names in the path of the directory in which programs can create files, or `None`
+        /// if programs can't create anything at the given path.
+        fn root_len(path: &[String]) -> Option<usize> {
+            let len = match path.first().map(String::as_str) {
+                Some("tmp") => 1,
+                Some("persistent-storage") => 3,
+                _ => return None,
+            };
+            Some(len).filter(|len| path.len() > *len)
+        }
+
+        fn get(&mut self, path: &[String]) -> Result<Node, i32> {
+            if Self::root_len(path).is_none() {
+                let exists = match path {
+                    [] => true,
+                    [root] => root == "tmp" || root == "persistent-storage",
+                    [root, user] => {
+                        root == "persistent-storage"
+                            && VAULTS.iter().zip(self.listed).any(|((key, ..), listed)| {
+                                listed && *user == std::format!("{:02x}", key[0]).repeat(32)
+                            })
+                    }
+                    path => Self::vault_index(path).is_some_and(|index| self.listed[index]),
+                };
+                return if exists {
+                    Ok(Node::Directory)
+                } else {
+                    Err(NOENT)
+                };
+            }
+            self.access(path)?;
+            self.check_parent(path)?;
+            self.nodes.get(path).cloned().ok_or(NOENT)
+        }
+
+        /// Returns an error if the parent of the given path isn't an existing directory.
+        fn check_parent(&self, path: &[String]) -> Result<(), i32> {
+            let root_len = Self::root_len(path).unwrap_or_else(|| panic!());
+            for len in root_len..path.len() {
+                match self.nodes.get(&path[..len]) {
+                    Some(Node::Directory) => {}
+                    Some(Node::File(_)) => return Err(NOTDIR),
+                    None => return Err(NOENT),
+                }
+            }
+            Ok(())
+        }
+
+        fn has_children(&self, path: &[String]) -> bool {
+            self.nodes
+                .keys()
+                .any(|node| node.len() > path.len() && node.starts_with(path))
+        }
+
+        /// Returns whether a file of a vault at the given path or inside of it is being written.
+        fn is_written(&self, path: &[String]) -> bool {
+            self.foreign_writers
+                .iter()
+                .any(|file| file.starts_with(path))
+                || self.descriptors.values().any(|descriptor| {
+                    matches!(
+                        descriptor,
+                        Descriptor::VaultFile { path: file, writable: true, .. }
+                        if file.starts_with(path)
+                    )
+                })
+        }
+
+        fn remove(&mut self, path: &[String], directory: bool, slash: bool) -> Result<(), i32> {
+            match self.get(path)? {
+                Node::File(_) if directory || slash => return Err(NOTDIR),
+                Node::Directory if !directory => return Err(ISDIR),
+                _ => {}
+            }
+            if Self::root_len(path).is_none() {
+                return Err(ROFS);
+            }
+            if self.has_children(path) {
+                return Err(NOTEMPTY);
+            }
+            if self.is_written(path) {
+                return Err(BUSY);
+            }
+            self.nodes.remove(path);
+            Ok(())
+        }
+
+        fn create_directory(&mut self, path: &[String]) -> Result<(), i32> {
+            match self.get(path) {
+                Ok(_) => Err(EXIST),
+                Err(NOENT) if Self::root_len(path).is_none() => Err(ROFS),
+                Err(NOENT) => {
+                    self.access(path)?;
+                    self.check_parent(path)?;
+                    self.nodes.insert(path.to_vec(), Node::Directory);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        fn rename(&mut self, old: &[String], new: &[String], slash: bool) -> Result<(), i32> {
+            let old_is_file = matches!(self.get(old)?, Node::File(_));
+            if old_is_file && slash {
+                return Err(NOTDIR);
+            }
+            let (Some(old_root), Some(new_root)) = (Self::root_len(old), Self::root_len(new))
+            else {
+                // Paths that aren't inside of any directory known to the filesystem are also refused.
+                return Err(ROFS);
+            };
+            if old == new {
+                return Ok(());
+            }
+            if old[..old_root] != new[..new_root] {
+                return Err(XDEV);
+            }
+            if !old_is_file && new.starts_with(old) {
+                return Err(INVAL);
+            }
+            self.check_parent(new)?;
+            match (old_is_file, self.nodes.get(new)) {
+                (true, Some(Node::Directory)) => return Err(ISDIR),
+                (false, Some(Node::File(_))) => return Err(NOTDIR),
+                (false, Some(Node::Directory)) if self.has_children(new) => return Err(NOTEMPTY),
+                _ => {}
+            }
+            if self.is_written(old) || self.is_written(new) {
+                return Err(BUSY);
+            }
+            let moved = self
+                .nodes
+                .extract_if(.., |path, _| path.starts_with(old))
+                .collect::<Vec<_>>();
+            for (path, node) in moved {
+                self.nodes.insert([new, &path[old.len()..]].concat(), node);
+            }
+            for descriptor in self.descriptors.values_mut() {
+                if let Descriptor::Directory(path) | Descriptor::VaultFile { path, .. } = descriptor
+                    && path.starts_with(old)
+                {
+                    *path = [new, &path[old.len()..]].concat();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    // Addresses in the memory of the program.
+    const PATH: u32 = 1024;
+    const SECOND_PATH: u32 = 4096;
+    const OUT: u32 = 256;
+    const BUFFERS: u32 = 512;
+    const DATA: u32 = 8192;
+
+    let mut rng_state = 0xb5ad_4ece_da1c_e2a9u64;
+    let mut num_successes = BTreeMap::<&str, usize>::new();
+    for round in 0..4 {
+        let mut random = |max: u64| {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            (rng_state >> 11) % max
+        };
+
+        let mut store = wasmi::Store::new(&engine, Handler::default());
+        let instance = linker
+            .instantiate_and_start(&mut store, &module)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let memory = instance
+            .get_memory(&store, "memory")
+            .unwrap_or_else(|| panic!());
+        // Calls a function, and returns the error code.
+        macro_rules! call {
+            ($name:expr, $params:expr) => {
+                instance
+                    .get_func(&store, $name)
+                    .unwrap_or_else(|| panic!())
+                    .typed::<_, i32>(&store)
+                    .unwrap_or_else(|err| panic!("{err}"))
+                    .call(&mut store, $params)
+                    .unwrap_or_else(|err| panic!("{}: {err}", $name))
+            };
+        }
+        macro_rules! read_memory {
+            ($address:expr, $len:expr) => {
+                memory.data(&store)[usize::try_from($address).unwrap_or_else(|_| panic!())..]
+                    [..usize::try_from($len).unwrap_or_else(|_| panic!())]
+                    .to_vec()
+            };
+        }
+        macro_rules! read_u32 {
+            ($address:expr) => {
+                u32::from_le_bytes(
+                    read_memory!($address, 4)
+                        .try_into()
+                        .unwrap_or_else(|_| panic!()),
+                )
+            };
+        }
+        macro_rules! read_u64 {
+            ($address:expr) => {
+                u64::from_le_bytes(
+                    read_memory!($address, 8)
+                        .try_into()
+                        .unwrap_or_else(|_| panic!()),
+                )
+            };
+        }
+        macro_rules! write_memory {
+            ($address:expr, $data:expr) => {
+                memory
+                    .write(
+                        &mut store,
+                        usize::try_from($address).unwrap_or_else(|_| panic!()),
+                        $data,
+                    )
+                    .unwrap_or_else(|err| panic!("{err}"))
+            };
+        }
+
+        // The root directory is the only one that is initially open.
+        assert_eq!(call!("fd_prestat_get", (3, OUT)), 0);
+        assert_eq!(read_u64!(OUT), 1 << 32);
+        assert_eq!(call!("fd_prestat_dir_name", (3, OUT, 1)), 0);
+        assert_eq!(read_memory!(OUT, 1), b"/");
+        assert_eq!(call!("fd_prestat_get", (4, OUT)), BADF);
+        assert_eq!(call!("fd_write", (1, BUFFERS, 0, OUT)), BADF);
+
+        let mut model = Model {
+            nodes: BTreeMap::from([(vec![String::from("tmp")], Node::Directory)]),
+            listed: [true; 5],
+            unlocked: [false; 5],
+            refuses: false,
+            foreign_writers: BTreeSet::new(),
+            descriptors: BTreeMap::from([(3, Descriptor::Directory(Vec::new()))]),
+        };
+        for (public_key, _, name) in &VAULTS {
+            model.nodes.insert(
+                vec![
+                    String::from("persistent-storage"),
+                    std::format!("{:02x}", public_key[0]).repeat(32),
+                    String::from(*name),
+                ],
+                Node::Directory,
+            );
+        }
+        store.data_mut().listed = model.listed;
+        // Address of the memory pages that the program has allocated, and the byte that fills them.
+        let mut program_pages = Vec::<(usize, u8)>::new();
+
+        for step in 0..400 {
+            // Generate a random path, its expected resolution, and whether it ends with a slash.
+            let random_path = |random: &mut dyn FnMut(u64) -> u64, model: &Model| {
+                // Sometimes relative to a directory other than the root.
+                let directories = model
+                    .descriptors
+                    .iter()
+                    .filter_map(|(fd, descriptor)| match descriptor {
+                        Descriptor::Directory(path) => Some((*fd, path.clone())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let (base, mut names) = directories[usize::try_from(random(
+                    u64::try_from(directories.len()).unwrap_or_else(|_| panic!()),
+                ))
+                .unwrap_or_else(|_| panic!())]
+                .clone();
+                let base_len = names.len();
+                if names.is_empty() {
+                    match random(12) {
+                        0 => {}
+                        1 => names.push(String::from("other")),
+                        2..=5 => names.push(String::from("tmp")),
+                        _ => {
+                            names.push(String::from("persistent-storage"));
+                            // Only use two vaults most of the time.
+                            let (key, _, name) = VAULTS[usize::try_from(random(16))
+                                .unwrap_or_else(|_| panic!())
+                                .checked_sub(11)
+                                .unwrap_or(1)];
+                            if random(20) != 0 {
+                                names.push(std::format!("{:02x}", key[0]).repeat(32));
+                                if random(20) != 0 {
+                                    names.push(String::from(name));
+                                }
+                            }
+                        }
+                    }
+                }
+                for _ in 0..[1, 1, 1, 2, 2, 3, 0]
+                    [usize::try_from(random(7)).unwrap_or_else(|_| panic!())]
+                {
+                    names.push(String::from(
+                        ["a", "b", "\u{e9} c"]
+                            [usize::try_from(random(3)).unwrap_or_else(|_| panic!())],
+                    ));
+                }
+                // Half of the time, use something that exists.
+                if base == 3 && random(2) == 0 {
+                    let node = usize::try_from(random(1000)).unwrap_or_else(|_| panic!())
+                        % model.nodes.len();
+                    names = model
+                        .nodes
+                        .keys()
+                        .nth(node)
+                        .cloned()
+                        .unwrap_or_else(|| panic!());
+                }
+                let mut path = names[base_len..].join("/");
+                let mut slash = false;
+                match random(24) {
+                    0 => path.insert_str(0, ".//"),
+                    1 => path.insert_str(0, "x/../"),
+                    2 => {
+                        path.push('/');
+                        slash = true;
+                    }
+                    _ => {}
+                }
+                if path.is_empty() || path.starts_with('/') {
+                    path = String::from(".");
+                }
+                slash |= path.ends_with('/') || path == ".";
+                (base, path, names, slash)
+            };
+            macro_rules! random_fd {
+                () => {{
+                    let fds = model.descriptors.keys().copied().collect::<Vec<_>>();
+                    // Sometimes returns a closed descriptor.
+                    fds.get(
+                        usize::try_from(random(
+                            u64::try_from(fds.len()).unwrap_or_else(|_| panic!()) * 8,
+                        ))
+                        .unwrap_or_else(|_| panic!())
+                            % (fds.len() + usize::from(random(16) == 0)),
+                    )
+                    .copied()
+                    .unwrap_or(
+                        [0, 2, 1000][usize::try_from(random(3)).unwrap_or_else(|_| panic!())],
+                    )
+                }};
+            }
+
+            let operation = random(100);
+            let (name, expected, actual) = match operation {
+                // Something other than the program modifies the vaults or the memory.
+                0..3 => {
+                    let index = usize::try_from(random(5)).unwrap_or_else(|_| panic!());
+                    model.listed[index] = random(8) != 0;
+                    store.data_mut().listed = model.listed;
+                    continue;
+                }
+                3 => {
+                    model.refuses = random(8) == 0;
+                    store.data_mut().refuses = model.refuses;
+                    continue;
+                }
+                4 => {
+                    // Another program starts or stops writing to a file.
+                    if model.foreign_writers.pop_first().is_some() {
+                        store.data_mut().writers.remove(&u64::MAX);
+                    } else if let Some((path, _)) = model
+                        .nodes
+                        .iter()
+                        .filter(|(path, node)| {
+                            path[0] == "persistent-storage"
+                                && matches!(node, Node::File(_))
+                                && !model.is_written(path)
+                        })
+                        .nth(usize::try_from(random(3)).unwrap_or_else(|_| panic!()))
+                    {
+                        let index = Model::vault_index(path).unwrap_or_else(|| panic!());
+                        store
+                            .data_mut()
+                            .writers
+                            .insert(u64::MAX, (index, path[3..].to_vec()));
+                        model.foreign_writers.insert(path.clone());
+                    }
+                    continue;
+                }
+                5 => {
+                    // The disk is disconnected then connected again. This is only done if the program
+                    // isn't writing to any file. The opposite case is tested below.
+                    if store
+                        .data()
+                        .writers
+                        .keys()
+                        .all(|writer| *writer == u64::MAX)
+                    {
+                        store.data_mut().open_vaults.clear();
+                        model.unlocked = [false; 5];
+                        // The virtual filesystem believes that the vaults are still open until it uses
+                        // them, and must then be able to open them again.
+                        model.refuses = false;
+                        model.listed = [true; 5];
+                        store.data_mut().refuses = false;
+                        store.data_mut().listed = [true; 5];
+                    }
+                    continue;
+                }
+                6 => {
+                    if program_pages.len() < 32 {
+                        let page = memory
+                            .grow(&mut store, 1)
+                            .unwrap_or_else(|err| panic!("{err}"));
+                        let address = usize::try_from(page).unwrap_or_else(|_| panic!()) * 65536;
+                        let value = u8::try_from(random(256)).unwrap_or_else(|_| panic!());
+                        memory.data_mut(&mut store)[address..][..65536].fill(value);
+                        program_pages.push((address, value));
+                    }
+                    continue;
+                }
+                7..25 => {
+                    let (base, path, names, slash) = random_path(&mut random, &model);
+                    let open_flags = [0, 0, 1, 1, 1, 2, 5, 8, 9, 9, 13]
+                        [usize::try_from(random(11)).unwrap_or_else(|_| panic!())];
+                    let [create, directory, exclusive, truncate] =
+                        [0, 1, 2, 3].map(|bit| open_flags & (1 << bit) != 0);
+                    let must_be_directory = slash || directory;
+                    let readable = random(4) != 0;
+                    let writable = truncate || random(2) == 0;
+                    let append = random(4) == 0;
+                    write_memory!(PATH, path.as_bytes());
+                    let actual = call!(
+                        "path_open",
+                        (
+                            base,
+                            0,
+                            PATH,
+                            u32::try_from(path.len()).unwrap_or_else(|_| panic!()),
+                            open_flags,
+                            (u64::from(readable) << 1) | (u64::from(writable) << 6),
+                            u64::MAX,
+                            i32::from(append),
+                            OUT
+                        )
+                    );
+                    let expected = match model.get(&names) {
+                        Ok(_) if create && exclusive => Err(EXIST),
+                        Ok(Node::Directory)
+                            if create || truncate || (writable && !must_be_directory) =>
+                        {
+                            Err(ISDIR)
+                        }
+                        Ok(Node::Directory) => Ok(Descriptor::Directory(names.clone())),
+                        Ok(Node::File(_)) if must_be_directory => Err(NOTDIR),
+                        Err(NOENT) if !create => Err(NOENT),
+                        Err(NOENT) if must_be_directory => Err(INVAL),
+                        Err(NOENT) if Model::root_len(&names).is_none() => Err(ROFS),
+                        outcome @ (Ok(Node::File(_)) | Err(NOENT)) => (|| {
+                            model.access(&names)?;
+                            model.check_parent(&names)?;
+                            if (writable || outcome.is_err())
+                                && model.foreign_writers.contains(&names)
+                            {
+                                return Err(BUSY);
+                            }
+                            let Node::File(content) = model
+                                .nodes
+                                .entry(names.clone())
+                                .or_insert_with(|| Node::File(Rc::default()))
+                                .clone()
+                            else {
+                                panic!()
+                            };
+                            if truncate {
+                                content.borrow_mut().clear();
+                            }
+                            Ok(if names[0] == "tmp" {
+                                Descriptor::TemporaryFile {
+                                    content,
+                                    position: 0,
+                                    readable,
+                                    writable,
+                                    append,
+                                }
+                            } else {
+                                Descriptor::VaultFile {
+                                    path: names.clone(),
+                                    position: 0,
+                                    readable,
+                                    writable,
+                                    append,
+                                }
+                            })
+                        })(),
+                        Err(err) => Err(err),
+                    };
+                    let expected = expected.map(|descriptor| {
+                        let fd = (3..)
+                            .find(|fd| !model.descriptors.contains_key(fd))
+                            .unwrap_or_else(|| panic!());
+                        model.descriptors.insert(fd, descriptor);
+                        // The error code is compared below.
+                        assert!(actual != 0 || read_u32!(OUT) == fd);
+                    });
+                    ("open", expected, actual)
+                }
+                25..34 => {
+                    let fd = random_fd!();
+                    if fd == 3 {
+                        // Keep the root directory open.
+                        continue;
+                    }
+                    let actual = call!("fd_close", fd);
+                    (
+                        "close",
+                        model.descriptors.remove(&fd).map(|_| ()).ok_or(BADF),
+                        actual,
+                    )
+                }
+                34..60 => {
+                    // Read or write, at the position of the descriptor or somewhere else, with two
+                    // buffers.
+                    let fd = random_fd!();
+                    let is_write = random(5) < 3;
+                    let offset = (random(4) == 0).then(|| random(6000));
+                    let lens = [
+                        random(20),
+                        random(if step % 32 == 0 { 40000 } else { 3000 }),
+                    ]
+                    .map(|len| u32::try_from(len).unwrap_or_else(|_| panic!()));
+                    let total = usize::try_from(lens[0] + lens[1]).unwrap_or_else(|_| panic!());
+                    let data = (0..total)
+                        .map(|_| u8::try_from(random(256)).unwrap_or_else(|_| panic!()))
+                        .collect::<Vec<_>>();
+                    write_memory!(DATA, &data);
+                    let buffers = [DATA, lens[0], DATA + lens[0], lens[1]]
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect::<Vec<_>>();
+                    write_memory!(BUFFERS, &buffers);
+                    let actual = match (is_write, offset) {
+                        (true, None) => call!("fd_write", (fd, BUFFERS, 2, OUT)),
+                        (true, Some(offset)) => {
+                            call!("fd_pwrite", (fd, BUFFERS, 2, offset, OUT))
+                        }
+                        (false, None) => call!("fd_read", (fd, BUFFERS, 2, OUT)),
+                        (false, Some(offset)) => call!("fd_pread", (fd, BUFFERS, 2, offset, OUT)),
+                    };
+                    let vault_file = match model.descriptors.get(&fd) {
+                        Some(Descriptor::VaultFile {
+                            path,
+                            readable: true,
+                            ..
+                        }) if !is_write => {
+                            let path = path.clone();
+                            Some(match model.get(&path) {
+                                Ok(Node::File(content)) => Ok(content),
+                                Ok(Node::Directory) => Err(ISDIR),
+                                Err(err) => Err(err),
+                            })
+                        }
+                        Some(Descriptor::VaultFile {
+                            path,
+                            writable: true,
+                            ..
+                        }) => match &model.nodes[path] {
+                            Node::File(content) => Some(Ok(content.clone())),
+                            Node::Directory => panic!(),
+                        },
+                        _ => None,
+                    };
+                    let expected = match model.descriptors.get_mut(&fd) {
+                        None => Err(BADF),
+                        Some(Descriptor::Directory(_)) => Err(ISDIR),
+                        Some(
+                            Descriptor::TemporaryFile {
+                                readable, writable, ..
+                            }
+                            | Descriptor::VaultFile {
+                                readable, writable, ..
+                            },
+                        ) if (is_write && !*writable) || (!is_write && !*readable) => Err(BADF),
+                        Some(descriptor) => {
+                            let (content, position, append) = match descriptor {
+                                Descriptor::TemporaryFile {
+                                    content,
+                                    position,
+                                    append,
+                                    ..
+                                } => (Ok(content.clone()), position, *append),
+                                Descriptor::VaultFile {
+                                    position, append, ..
+                                } => (vault_file.unwrap_or_else(|| panic!()), position, *append),
+                                Descriptor::Directory(_) => panic!(),
+                            };
+                            content.map(|content| {
+                                let mut content = content.borrow_mut();
+                                let start = usize::try_from(match offset {
+                                    None if append && is_write => {
+                                        u64::try_from(content.len()).unwrap_or_else(|_| panic!())
+                                    }
+                                    None => *position,
+                                    Some(offset) => offset,
+                                })
+                                .unwrap_or_else(|_| panic!());
+                                let len = if is_write {
+                                    if total != 0 && content.len() < start + total {
+                                        content.resize(start + total, 0);
+                                    }
+                                    if total != 0 {
+                                        content[start..][..total].copy_from_slice(&data);
+                                    }
+                                    total
+                                } else {
+                                    let expected = content
+                                        .iter()
+                                        .copied()
+                                        .skip(start)
+                                        .take(total)
+                                        .collect::<Vec<_>>();
+                                    assert_eq!(read_memory!(DATA, expected.len()), expected);
+                                    expected.len()
+                                };
+                                if offset.is_none() {
+                                    *position =
+                                        u64::try_from(start + len).unwrap_or_else(|_| panic!());
+                                }
+                                assert_eq!(
+                                    usize::try_from(read_u32!(OUT)).unwrap_or_else(|_| panic!()),
+                                    len
+                                );
+                            })
+                        }
+                    };
+                    (if is_write { "write" } else { "read" }, expected, actual)
+                }
+                60..66 => {
+                    let fd = random_fd!();
+                    let size = random(8000);
+                    let only_grow = random(2) == 0;
+                    let actual = if only_grow {
+                        call!("fd_allocate", (fd, size / 2, size - size / 2))
+                    } else {
+                        call!("fd_filestat_set_size", (fd, size))
+                    };
+                    let content = match model.descriptors.get(&fd) {
+                        None => Err(BADF),
+                        Some(Descriptor::Directory(_)) => Err(ISDIR),
+                        Some(Descriptor::TemporaryFile {
+                            content,
+                            writable: true,
+                            ..
+                        }) => Ok(content.clone()),
+                        Some(Descriptor::VaultFile {
+                            path,
+                            writable: true,
+                            ..
+                        }) => match &model.nodes[path] {
+                            Node::File(content) => Ok(content.clone()),
+                            Node::Directory => panic!(),
+                        },
+                        Some(_) => Err(BADF),
+                    };
+                    let expected = content.map(|content| {
+                        let mut content = content.borrow_mut();
+                        let size = usize::try_from(size).unwrap_or_else(|_| panic!());
+                        if !only_grow || size > content.len() {
+                            content.resize(size, 0);
+                        }
+                    });
+                    ("set_size", expected, actual)
+                }
+                66..71 => {
+                    let fd = random_fd!();
+                    let whence = i32::try_from(random(4)).unwrap_or_else(|_| panic!());
+                    let offset = i64::try_from(random(6000)).unwrap_or_else(|_| panic!()) - 2000;
+                    // The order of the origins is different in WASI preview 0.
+                    let actual = if random(2) == 0 {
+                        call!("fd_seek", (fd, offset, whence, OUT))
+                    } else {
+                        let whence =
+                            [2, 0, 1, 3][usize::try_from(whence).unwrap_or_else(|_| panic!())];
+                        call!("fd_seek_p0", (fd, offset, whence, OUT))
+                    };
+                    let size = match model.descriptors.get(&fd) {
+                        Some(Descriptor::TemporaryFile { content, .. }) => {
+                            Ok(content.borrow().len())
+                        }
+                        Some(Descriptor::VaultFile { path, .. }) if whence == 2 => {
+                            let path = path.clone();
+                            model.get(&path).map(|node| match node {
+                                Node::File(content) => content.borrow().len(),
+                                Node::Directory => 0,
+                            })
+                        }
+                        _ => Ok(0),
+                    };
+                    let expected = match (whence, model.descriptors.get_mut(&fd)) {
+                        (3, _) => Err(INVAL),
+                        (_, None) => Err(BADF),
+                        (_, Some(Descriptor::Directory(_))) => Err(ISDIR),
+                        (
+                            _,
+                            Some(
+                                Descriptor::TemporaryFile { position, .. }
+                                | Descriptor::VaultFile { position, .. },
+                            ),
+                        ) => size.and_then(|size| {
+                            let origin = match whence {
+                                0 => 0,
+                                1 => *position,
+                                _ => u64::try_from(size).unwrap_or_else(|_| panic!()),
+                            };
+                            *position = origin.checked_add_signed(offset).ok_or(INVAL)?;
+                            assert_eq!(read_u64!(OUT), *position);
+                            Ok(())
+                        }),
+                    };
+                    ("seek", expected, actual)
+                }
+                71..76 => {
+                    // Information about a file, either by path or by descriptor.
+                    let unstable = random(2) == 0;
+                    let (node, actual) = if random(3) != 0 {
+                        let (base, path, names, slash) = random_path(&mut random, &model);
+                        write_memory!(PATH, path.as_bytes());
+                        let actual = call!(
+                            if unstable {
+                                "path_filestat_get_p0"
+                            } else {
+                                "path_filestat_get"
+                            },
+                            (
+                                base,
+                                0,
+                                PATH,
+                                u32::try_from(path.len()).unwrap_or_else(|_| panic!()),
+                                OUT
+                            )
+                        );
+                        let node = match model.get(&names) {
+                            Ok(Node::File(_)) if slash => Err(NOTDIR),
+                            node => node,
+                        };
+                        (node.map(|node| (node, unstable)), actual)
+                    } else {
+                        let fd = random_fd!();
+                        let actual = call!("fd_filestat_get", (fd, OUT));
+                        let node = match model.descriptors.get(&fd) {
+                            None => Err(BADF),
+                            Some(Descriptor::TemporaryFile { content, .. }) => {
+                                Ok(Node::File(content.clone()))
+                            }
+                            Some(
+                                Descriptor::Directory(path) | Descriptor::VaultFile { path, .. },
+                            ) => {
+                                let path = path.clone();
+                                model.get(&path)
+                            }
+                        };
+                        (node.map(|node| (node, false)), actual)
+                    };
+                    let expected = node.map(|(node, unstable)| {
+                        let (kind, size) = match node {
+                            Node::File(content) => (4, content.borrow().len()),
+                            Node::Directory => (3, 0),
+                        };
+                        assert_ne!(read_u64!(OUT + 8), 0);
+                        assert_eq!(read_memory!(OUT + 16, 1), [kind]);
+                        assert_eq!(
+                            read_u64!(OUT + if unstable { 24 } else { 32 }),
+                            u64::try_from(size).unwrap_or_else(|_| panic!())
+                        );
+                    });
+                    ("metadata", expected, actual)
+                }
+                76..81 => {
+                    let (base, path, names, _) = random_path(&mut random, &model);
+                    write_memory!(PATH, path.as_bytes());
+                    let len = u32::try_from(path.len()).unwrap_or_else(|_| panic!());
+                    let actual = call!("path_create_directory", (base, PATH, len));
+                    ("create_directory", model.create_directory(&names), actual)
+                }
+                81..87 => {
+                    let (base, path, names, slash) = random_path(&mut random, &model);
+                    write_memory!(PATH, path.as_bytes());
+                    let len = u32::try_from(path.len()).unwrap_or_else(|_| panic!());
+                    let is_directory = random(2) == 0;
+                    let actual = if is_directory {
+                        call!("path_remove_directory", (base, PATH, len))
+                    } else {
+                        call!("path_unlink_file", (base, PATH, len))
+                    };
+                    ("remove", model.remove(&names, is_directory, slash), actual)
+                }
+                87..94 => {
+                    let (old_base, old_path, old, old_slash) = random_path(&mut random, &model);
+                    let (new_base, new_path, new, new_slash) = if random(2) == 0 {
+                        random_path(&mut random, &model)
+                    } else {
+                        // Rename within the same directory.
+                        let mut new = old.clone();
+                        new.pop();
+                        new.push(String::from("a"));
+                        (3, new.join("/"), new, false)
+                    };
+                    write_memory!(PATH, old_path.as_bytes());
+                    write_memory!(SECOND_PATH, new_path.as_bytes());
+                    let actual = call!(
+                        "path_rename",
+                        (
+                            old_base,
+                            PATH,
+                            u32::try_from(old_path.len()).unwrap_or_else(|_| panic!()),
+                            new_base,
+                            SECOND_PATH,
+                            u32::try_from(new_path.len()).unwrap_or_else(|_| panic!())
+                        )
+                    );
+                    (
+                        "rename",
+                        model.rename(&old, &new, old_slash || new_slash),
+                        actual,
+                    )
+                }
+                94..98 => {
+                    let fd = random_fd!();
+                    // Read the directory with a small buffer, in order to test the truncation.
+                    let len = u32::try_from(100 + random(1000)).unwrap_or_else(|_| panic!());
+                    let mut entries = Vec::<(String, u8)>::new();
+                    let mut cookie = 0;
+                    let mut errno;
+                    loop {
+                        errno = call!("fd_readdir", (fd, DATA, len, cookie, OUT));
+                        if errno != 0 {
+                            break;
+                        }
+                        let data_len = read_u32!(OUT);
+                        assert!(data_len <= len);
+                        let mut data = &read_memory!(DATA, data_len)[..];
+                        while data.len() >= 24 {
+                            let name_len = usize::try_from(u32::from_le_bytes(
+                                data[16..20].try_into().unwrap_or_else(|_| panic!()),
+                            ))
+                            .unwrap_or_else(|_| panic!());
+                            if data.len() < 24 + name_len {
+                                break;
+                            }
+                            cookie = u64::from_le_bytes(
+                                data[0..8].try_into().unwrap_or_else(|_| panic!()),
+                            );
+                            entries.push((
+                                String::from_utf8(data[24..][..name_len].to_vec())
+                                    .unwrap_or_else(|_| panic!()),
+                                data[20],
+                            ));
+                            data = &data[24 + name_len..];
+                        }
+                        if data_len < len {
+                            break;
+                        }
+                    }
+                    let expected = match model.descriptors.get(&fd) {
+                        None => Err(BADF),
+                        Some(Descriptor::Directory(path)) => {
+                            let path = path.clone();
+                            // Contrary to asking whether it exists, listing the content of a vault opens it.
+                            let node = if path.len() == 3 && path[0] == "persistent-storage" {
+                                model.access(&path).map(|()| Node::Directory)
+                            } else {
+                                model.get(&path)
+                            };
+                            match node {
+                                Ok(Node::Directory) => Ok(path),
+                                Ok(Node::File(_)) => Err(NOTDIR),
+                                Err(err) => Err(err),
+                            }
+                        }
+                        Some(_) => Err(NOTDIR),
+                    };
+                    let expected = expected.map(|path| {
+                        let mut expected = vec![(String::from("."), 3), (String::from(".."), 3)];
+                        let root_len = match path.first().map(String::as_str) {
+                            Some("tmp") => 1,
+                            _ => 3,
+                        };
+                        if path.len() >= root_len {
+                            expected.extend(
+                                model
+                                    .nodes
+                                    .iter()
+                                    .filter(|(node, _)| {
+                                        node.len() == path.len() + 1 && node.starts_with(&path)
+                                    })
+                                    .map(|(node, kind)| {
+                                        let kind = match kind {
+                                            Node::File(_) => 4,
+                                            Node::Directory => 3,
+                                        };
+                                        (node[path.len()].clone(), kind)
+                                    }),
+                            );
+                        } else {
+                            let mut names = BTreeSet::new();
+                            for ((public_key, _, name), listed) in VAULTS.iter().zip(model.listed) {
+                                let user = std::format!("{:02x}", public_key[0]).repeat(32);
+                                match &path[..] {
+                                    [] => {
+                                        names.insert(String::from("tmp"));
+                                        names.insert(String::from("persistent-storage"));
+                                    }
+                                    [_] if listed => {
+                                        names.insert(user);
+                                    }
+                                    [_, directory] if listed && *directory == user => {
+                                        names.insert(String::from(*name));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            expected.extend(names.into_iter().map(|name| (name, 3)));
+                        }
+                        // The error code is compared below.
+                        assert!(
+                            errno != 0 || entries == expected,
+                            "{entries:?} {expected:?}"
+                        );
+                    });
+                    ("read_directory", expected, errno)
+                }
+                _ => {
+                    // Waiting for a file descriptor to be readable.
+                    let fd = random_fd!();
+                    let mut subscription = [0; 48];
+                    subscription[8] = 1;
+                    subscription[16..20].copy_from_slice(&fd.to_le_bytes());
+                    write_memory!(PATH, &subscription);
+                    assert_eq!(call!("poll_oneoff", (PATH, DATA, 1, OUT)), 0);
+                    assert_eq!(read_u32!(OUT), 1);
+                    let errno = read_memory!(DATA + 8, 2);
+                    let actual = i32::from(u16::from_le_bytes([errno[0], errno[1]]));
+                    let expected = if model.descriptors.contains_key(&fd) {
+                        Ok(())
+                    } else {
+                        Err(BADF)
+                    };
+                    ("poll", expected, actual)
+                }
+            };
+
+            assert_eq!(
+                actual,
+                expected.err().unwrap_or(0),
+                "round {round}, step {step}: {name}"
+            );
+            if expected.is_ok() {
+                *num_successes.entry(name).or_default() += 1;
+            }
+        }
+
+        // Nothing has modified the memory of the program.
+        for (address, value) in program_pages {
+            assert!(
+                memory.data(&store)[address..][..65536]
+                    .iter()
+                    .all(|byte| *byte == value)
+            );
+        }
+
+        // The vaults contain what is expected.
+        for (index, files) in store.data().files.iter().enumerate() {
+            let expected = model
+                .nodes
+                .iter()
+                .filter(|(path, _)| path.len() > 3 && Model::vault_index(path) == Some(index))
+                .map(|(path, node)| {
+                    let content = match node {
+                        Node::File(content) => Some(content.borrow().clone()),
+                        Node::Directory => None,
+                    };
+                    (path[3..].to_vec(), content)
+                })
+                .collect::<Files>();
+            assert!(*files == expected);
+        }
+
+        // If the disk is disconnected while a file is being written, writing to it fails, and opening it
+        // again works.
+        for fd in model.descriptors.keys().filter(|fd| **fd != 3) {
+            assert_eq!(call!("fd_close", *fd), 0);
+        }
+        store.data_mut().writers.clear();
+        store.data_mut().listed = [true; 5];
+        store.data_mut().refuses = false;
+        let path = std::format!("persistent-storage/{}/%/disconnected", "fe".repeat(32));
+        write_memory!(PATH, path.as_bytes());
+        let len = u32::try_from(path.len()).unwrap_or_else(|_| panic!());
+        write_memory!(BUFFERS, &[DATA.to_le_bytes(), 5u32.to_le_bytes()].concat());
+        for expected in [IO, 0] {
+            assert_eq!(
+                call!("path_open", (3, 0, PATH, len, 1, 1u64 << 6, 0u64, 0, OUT)),
+                0
+            );
+            assert_eq!(read_u32!(OUT), 4);
+            if expected != 0 {
+                store.data_mut().open_vaults.clear();
+                store.data_mut().writers.clear();
+            }
+            assert_eq!(call!("fd_write", (4, BUFFERS, 1, OUT)), expected);
+            assert_eq!(call!("fd_sync", 4), 0);
+            assert_eq!(call!("fd_close", 4), 0);
+        }
+        assert!(store.data().writers.is_empty());
+
+        // Can't access what is outside of the directory.
+        write_memory!(PATH, b"tmp/../..");
+        assert_eq!(call!("path_filestat_get", (3, 0, PATH, 9, OUT)), NOTCAPABLE);
+        write_memory!(PATH, b"/tmp");
+        assert_eq!(call!("path_filestat_get", (3, 0, PATH, 4, OUT)), NOTCAPABLE);
+        assert_eq!(call!("fd_fdstat_get", (3, OUT)), 0);
+        assert_eq!(read_memory!(OUT, 1), [3]);
+    }
+
+    // Make sure that the test is meaningful.
+    for name in [
+        "open",
+        "close",
+        "write",
+        "read",
+        "set_size",
+        "seek",
+        "metadata",
+        "create_directory",
+        "remove",
+        "rename",
+        "read_directory",
+        "poll",
+    ] {
+        assert!(
+            num_successes.get(name).is_some_and(|count| *count >= 3),
+            "{name}: {num_successes:?}"
+        );
+    }
 }
