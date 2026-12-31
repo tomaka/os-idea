@@ -3,7 +3,9 @@
 //! Compiling a program uses all the CPU cores, but at a low priority, so that the programs that are
 //! already running and the rest of `init` aren't slowed down noticeably.
 
-use crate::{alloc_cache::ThreadCache, alloc_mmap::Mmap, wakers::EventsWaker};
+use crate::{
+    alloc_cache::ThreadCache, alloc_mmap::Mmap, memory_budget::MemoryBudget, wakers::EventsWaker,
+};
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     fmt,
@@ -20,6 +22,8 @@ pub struct Compiler {
     finished_rx: mpsc::Receiver<(u32, Result<PreparedProgram, PrepareProgramError>)>,
     /// Woken up after sending on [`Compiler::finished_tx`].
     events_waker: Arc<EventsWaker>,
+    /// Memory that the programs and their compilation can use.
+    memory_budget: Arc<MemoryBudget>,
 }
 
 /// Program that must be loaded and compiled.
@@ -81,12 +85,15 @@ impl Compiler {
     /// Initializes a new [`Compiler`].
     ///
     /// `events_waker` is woken up every time [`Compiler::next_finished`] has something to return.
-    pub fn new(events_waker: Arc<EventsWaker>) -> Self {
+    ///
+    /// `memory_budget` limits the memory used by the programs and by their compilation.
+    pub fn new(events_waker: Arc<EventsWaker>, memory_budget: Arc<MemoryBudget>) -> Self {
         let (finished_tx, finished_rx) = mpsc::channel();
         Compiler {
             finished_tx,
             finished_rx,
             events_waker,
+            memory_budget,
         }
     }
 
@@ -103,6 +110,7 @@ impl Compiler {
         let id = program.id;
         let finished_tx = self.finished_tx.clone();
         let events_waker = Arc::clone(&self.events_waker);
+        let memory_budget = Arc::clone(&self.memory_budget);
         let result = std::thread::Builder::new()
             .name(String::from("compiler"))
             .spawn(move || {
@@ -116,7 +124,7 @@ impl Compiler {
                 } {
                     println!("setpriority failed: {err}");
                 }
-                let outcome = prepare_program(program, load_from_disk);
+                let outcome = prepare_program(program, load_from_disk, &memory_budget);
                 // Fails if the `Compiler` has been destroyed, in which case nobody is interested.
                 let _ = finished_tx.send((id, outcome));
                 alloc::task::Wake::wake(events_waker);
@@ -152,6 +160,7 @@ impl Compiler {
 pub fn prepare_program(
     program: ProgramToPrepare,
     load_from_disk: impl FnOnce(&[u8; 32]) -> Result<Vec<u8>, PrepareProgramError>,
+    memory_budget: &Arc<MemoryBudget>,
 ) -> Result<PreparedProgram, PrepareProgramError> {
     let wasm = match program.source {
         ProgramSource::Disk(hash) => load_from_disk(&hash)?,
@@ -159,9 +168,10 @@ pub fn prepare_program(
     };
     let num_cores = std::thread::available_parallelism().map_or(1, NonZero::get);
 
-    let compilation = executor::ModuleBuilder::new(&wasm, Mmap::read_write_exec())
-        .prepare()
-        .map_err(PrepareProgramError::Compile)?;
+    let compilation =
+        executor::ModuleBuilder::new(&wasm, Mmap::read_write_exec(Arc::clone(memory_budget)))
+            .prepare()
+            .map_err(PrepareProgramError::Compile)?;
     std::thread::scope(|scope| {
         // Creating many threads isn't worth it for small programs.
         for _ in 0..num_cores.min(compilation.functions_size().div_ceil(16384)) {
@@ -170,9 +180,15 @@ pub fn prepare_program(
                 .spawn_scoped(scope, || {
                     let _cache = ThreadCache::enable();
                     let mut buffers = executor::low_level_vm::CompilationBuffers::new();
-                    while !program.cancelled.load(Ordering::Relaxed)
-                        && compilation.compile_next(&mut buffers)
-                    {}
+                    while !program.cancelled.load(Ordering::Relaxed) {
+                        // If another thread compiles this function in the meantime, the one compiled
+                        // below isn't larger.
+                        let _reservation =
+                            memory_budget.reserve_compilation(compilation.next_function_size());
+                        if !compilation.compile_next(&mut buffers) {
+                            break;
+                        }
+                    }
                 });
             // The functions are compiled below if no thread could be created.
             if let Err(err) = result {
@@ -226,7 +242,7 @@ pub fn prepare_program(
     // Each thread has a Wasm stack of 1 MiB.
     let mut stacks = Vec::with_capacity(num_threads);
     for _ in 0..num_threads {
-        let mut stack = Vec::new_in(Mmap::read_write());
+        let mut stack = Vec::new_in(Mmap::read_write(Arc::clone(memory_budget)));
         stack
             .try_reserve_exact(131_072)
             .map_err(|_| PrepareProgramError::OutOfMemory)?;
@@ -243,7 +259,7 @@ pub fn prepare_program(
             // The maximum size of the memory is allocated immediately.
             Mmap::read_write_no_reserve()
         } else {
-            Mmap::read_write()
+            Mmap::read_write(Arc::clone(memory_budget))
         },
     )
     .map_err(PrepareProgramError::Instantiate)?;

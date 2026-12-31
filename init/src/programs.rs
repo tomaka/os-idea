@@ -536,8 +536,8 @@ mod tests {
     use super::{
         Mmap, PrepareProgramError, Programs, Response, StartupProgramState, executor_bindings,
     };
-    use crate::compiler::prepare_program;
-    use alloc::{collections::BTreeMap, format, vec::Vec};
+    use crate::{compiler::prepare_program, memory_budget::MemoryBudget};
+    use alloc::{collections::BTreeMap, format, sync::Arc, vec::Vec};
     use startup_programs_document::{Binding, Document, Handler, Program, ProgramsFetchHandler};
 
     /// Starts the programs of random documents, then performs random operations, and compares the
@@ -563,10 +563,14 @@ mod tests {
                     break responses;
                 };
                 let start_id = program.id;
-                let outcome = prepare_program(program, |hash| match hash[0] {
-                    0xdd => Ok(wasm.to_vec()),
-                    _ => Err(PrepareProgramError::NotFound),
-                });
+                let outcome = prepare_program(
+                    program,
+                    |hash| match hash[0] {
+                        0xdd => Ok(wasm.to_vec()),
+                        _ => Err(PrepareProgramError::NotFound),
+                    },
+                    &Arc::new(MemoryBudget::new(usize::MAX)),
+                );
                 responses.extend(programs.prepare_finished(executor, start_id, outcome));
             }
         }

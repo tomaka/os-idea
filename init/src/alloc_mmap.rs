@@ -1,5 +1,7 @@
 //! Allocator that obtains memory directly from the kernel through `mmap`.
 
+use crate::memory_budget::MemoryBudget;
+use alloc::sync::Arc;
 use core::{
     alloc::{AllocError, Allocator, Layout},
     ptr::{self, NonNull},
@@ -13,12 +15,14 @@ use core::{
 ///
 /// Note that the [`Allocator::shrink`] function is very slow as it is expected to be
 /// never called.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Mmap {
     /// Protection flags passed to `mmap`.
     prot: usize,
     /// Flags passed to `mmap`.
     flags: usize,
+    /// Where the allocations are counted, or `None` if they aren't.
+    budget: Option<Arc<MemoryBudget>>,
 }
 
 impl Mmap {
@@ -32,42 +36,49 @@ impl Mmap {
     const PAGE_SIZE: usize = 4096;
 
     /// Returns an allocator whose allocations are readable and writable.
+    ///
+    /// Allocating fails if the programs would use more memory than `budget` allows.
     #[inline]
-    pub fn read_write() -> Self {
+    pub fn read_write(budget: Arc<MemoryBudget>) -> Self {
         Mmap {
             prot: Self::PROT_READ | Self::PROT_WRITE,
             flags: Self::MAP_PRIVATE | Self::MAP_ANONYMOUS,
+            budget: Some(budget),
         }
     }
 
     /// Same as [`Mmap::read_write`], but the kernel doesn't check whether enough memory is available
     /// for the entire allocation. Must be used for large allocations of which only a small part is
     /// expected to be accessed.
+    // TODO: these allocations aren't counted in the `MemoryBudget`, as their size says nothing about
+    // how much memory is used; a program with multiple threads can thus still use all the memory
     #[inline]
     pub fn read_write_no_reserve() -> Self {
         Mmap {
             prot: Self::PROT_READ | Self::PROT_WRITE,
             flags: Self::MAP_PRIVATE | Self::MAP_ANONYMOUS | Self::MAP_NORESERVE,
+            budget: None,
         }
     }
 
-    /// Returns an allocator whose allocations are readable, writable, and executable.
+    /// Same as [`Mmap::read_write`], but the allocations are also executable.
     // TODO: memory that is both writable and executable is a security weakness; add a way to
     // switch allocations from writable to executable once their content has been written
     // TODO: this only works on Linux; macOS on Apple Silicon refuses memory that is both
     // writable and executable unless it is mapped with `MAP_JIT`, and requires toggling
     // between writable and executable with `pthread_jit_write_protect_np`
     #[inline]
-    pub fn read_write_exec() -> Self {
+    pub fn read_write_exec(budget: Arc<MemoryBudget>) -> Self {
         Mmap {
             prot: Self::PROT_READ | Self::PROT_WRITE | Self::PROT_EXEC,
             flags: Self::MAP_PRIVATE | Self::MAP_ANONYMOUS,
+            budget: Some(budget),
         }
     }
 }
 
 // SAFETY: every allocation is a distinct memory mapping that remains valid until it is passed
-// to `deallocate`, and copying an `Mmap` produces an allocator that can deallocate the
+// to `deallocate`, and cloning an `Mmap` produces an allocator that can deallocate the
 // allocations of the original.
 unsafe impl Allocator for Mmap {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -79,6 +90,12 @@ unsafe impl Allocator for Mmap {
             let dangling = NonNull::new(ptr::without_provenance_mut::<u8>(layout.align()))
                 .unwrap_or_else(|| unreachable!());
             return Ok(NonNull::slice_from_raw_parts(dangling, 0));
+        }
+
+        if let Some(budget) = &self.budget {
+            budget
+                .add_program_memory(layout.size())
+                .map_err(|_| AllocError)?;
         }
 
         // SAFETY: an anonymous mapping at an address chosen by the kernel doesn't affect any
@@ -94,7 +111,12 @@ unsafe impl Allocator for Mmap {
                 0usize
             )
         }
-        .map_err(|_| AllocError)?;
+        .map_err(|_| {
+            if let Some(budget) = &self.budget {
+                budget.remove_program_memory(layout.size());
+            }
+            AllocError
+        })?;
 
         let ptr = NonNull::new(ptr::with_exposed_provenance_mut::<u8>(addr)).ok_or(AllocError)?;
         Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
@@ -120,6 +142,9 @@ unsafe impl Allocator for Mmap {
                 layout.size()
             );
         }
+        if let Some(budget) = &self.budget {
+            budget.remove_program_memory(layout.size());
+        }
     }
 
     unsafe fn grow(
@@ -138,6 +163,14 @@ unsafe impl Allocator for Mmap {
             return self.allocate(new_layout);
         }
 
+        // Can't underflow, as the caller guarantees that the new size isn't smaller.
+        let added_size = new_layout.size() - old_layout.size();
+        if let Some(budget) = &self.budget {
+            budget
+                .add_program_memory(added_size)
+                .map_err(|_| AllocError)?;
+        }
+
         // SAFETY: the caller guarantees that `ptr` and `old_layout` designate a mapping that we
         // have returned in `allocate`, and `MREMAP_MAYMOVE` lets the kernel pick a new address
         // that doesn't overlap any existing memory.
@@ -150,7 +183,12 @@ unsafe impl Allocator for Mmap {
                 Self::MREMAP_MAYMOVE
             )
         }
-        .map_err(|_| AllocError)?;
+        .map_err(|_| {
+            if let Some(budget) = &self.budget {
+                budget.remove_program_memory(added_size);
+            }
+            AllocError
+        })?;
 
         let ptr = NonNull::new(ptr::with_exposed_provenance_mut::<u8>(addr)).ok_or(AllocError)?;
         Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()))
@@ -219,6 +257,9 @@ unsafe impl Allocator for Mmap {
             )
         }
         .map_err(|_| AllocError)?;
+        if let Some(budget) = &self.budget {
+            budget.remove_program_memory(old_layout.size() - new_size);
+        }
 
         Ok(NonNull::slice_from_raw_parts(ptr, new_size))
     }

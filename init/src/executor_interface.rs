@@ -660,9 +660,13 @@ impl ExecutorInterface {
 #[cfg(test)]
 mod tests {
     use super::{ExecutorInterface, InvalidMessage, executor_bindings};
-    use crate::compiler::{PrepareProgramError, prepare_program};
+    use crate::{
+        compiler::{PrepareProgramError, prepare_program},
+        memory_budget::MemoryBudget,
+    };
     use alloc::{
         collections::{BTreeMap, VecDeque},
+        sync::Arc,
         vec::Vec,
     };
     use program_mailbox::{Delivery, DeliveryKind};
@@ -673,6 +677,7 @@ mod tests {
     fn fuzz_start() {
         const NATIVE_PUBLIC_KEY: [u8; 32] = [0xff; 32];
 
+        let memory_budget = Arc::new(MemoryBudget::new(usize::MAX));
         // The interfaces `[0; 32]` and `[1; 32]` are native, and the ones up to `[4; 32]` aren't.
         let mut executor_builder = executor::ExecutorBuilder::new();
         for interface in 0..2 {
@@ -993,10 +998,14 @@ mod tests {
                     });
                     programs.retain(|(_, owner, _, _)| *owner != user);
                 }
-                let outcome = prepare_program(program, |requested| {
-                    assert_eq!(*requested, hash);
-                    load_error.map_or(Ok(wasm), Err)
-                });
+                let outcome = prepare_program(
+                    program,
+                    |requested| {
+                        assert_eq!(*requested, hash);
+                        load_error.map_or(Ok(wasm), Err)
+                    },
+                    &memory_budget,
+                );
                 if cancelled && !truncated && !not_found && !out_of_memory {
                     assert!(matches!(outcome, Err(PrepareProgramError::Cancelled)));
                 }
