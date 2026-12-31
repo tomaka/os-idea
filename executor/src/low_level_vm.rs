@@ -41,8 +41,9 @@
 //! `k`-th call site, after reloading its locals and operand stack from its frame.
 //!
 //! - Calling a Wasm function consists in writing the parameters to the values buffer, saving
-//!   the locals and operand stack of the caller in its frame, writing the header of the frame
-//!   of the callee (see [`FRAME_HEADER_SLOTS`]), then tail-calling the callee.
+//!   the operand stack and the locals of the caller that are still needed in its frame, writing
+//!   the header of the frame of the callee (see [`FRAME_HEADER_SLOTS`]), then tail-calling the
+//!   callee. Locals that are needed after many calls always stay in the frame instead.
 //! - Returning from a Wasm function consists in writing the results to the values buffer, then
 //!   tail-calling the caller with the resume index found in the header of the frame.
 //!
@@ -114,6 +115,7 @@ use cranelift_codegen::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use wasmparser::{BlockType, FuncType, Operator, Payload, ValType};
 
+mod liveness;
 mod tests;
 
 /// Size of a Wasm memory page in bytes.
@@ -132,7 +134,8 @@ const MEMORY_ALIGN: usize = 16;
 /// Number of `u64` slots at the start of each frame of the Wasm stack. They contain, in order:
 /// the address of the code to tail-call when the function returns, the resume index to pass to
 /// it, and the offset in bytes of the frame of the caller within the Wasm stack.
-/// The rest of the frame contains the locals then the operand stack, saved at each call site.
+/// The rest of the frame contains the locals then the operand stack, saved at each call site,
+/// except for the locals that always stay in the frame.
 const FRAME_HEADER_SLOTS: u64 = 3;
 
 /// Value written by the compiled code to the `import_idx` field of the [`VmCtx`] before
@@ -974,10 +977,22 @@ impl<'a, TCodeAlloc: Allocator> Compilation<'a, TCodeAlloc> {
                     local_types.push(ty);
                 }
             }
-            translator.translate_start(&local_types);
+            let num_locals = funcs[translator.func_idx].params.len() + local_types.len();
+            let mut live_locals = liveness::live_locals_after_calls(body, num_locals)?;
+            // Saving and reloading a local around a call adds a definition of the local, and the
+            // time and memory that Cranelift needs increase with the number of definitions
+            // multiplied by the size of the function. For this reason, the locals that are needed
+            // after many calls always stay in the frame.
+            let in_frame = (0..num_locals)
+                .map(|i| live_locals.values().filter(|live| live.contains(i)).count() > 32)
+                .collect::<Vec<_>>();
+            translator.translate_start(&local_types, &in_frame);
             let mut reader = body.get_operators_reader()?;
+            let mut op_idx = 0;
             while !reader.eof() {
+                translator.live_locals = live_locals.remove(&op_idx);
                 translator.translate_op(reader.read()?)?;
+                op_idx += 1;
             }
             translator.finish();
             translator.builder.finalize(isa.frontend_config());
@@ -998,7 +1013,7 @@ impl<'a, TCodeAlloc: Allocator> Compilation<'a, TCodeAlloc> {
                 self.memory_shared,
                 func_idx,
             );
-            translator.translate_start(&[]);
+            translator.translate_start(&[], &vec![false; funcs[func_idx].params.len()]);
             for local_index in 0..funcs[func_idx].params.len() {
                 translator.translate_op(Operator::LocalGet {
                     local_index: local_index as u32,
@@ -2266,8 +2281,12 @@ struct Translator<'a> {
     trap_blocks: Vec<(u32, ir::Block)>,
     /// Signature returned by [`wasm_func_signature`].
     wasm_sig: ir::SigRef,
-    /// Each local and its type, parameters first.
-    locals: Vec<(Variable, ir::Type)>,
+    /// Each local and its type, parameters first. The variable is `None` if the value of the local
+    /// is always in the frame of the function, in the slot where it would otherwise be saved.
+    locals: Vec<(Option<Variable>, ir::Type)>,
+    /// Locals that might be read after the operator being translated before being overwritten, and
+    /// that must thus be saved in the frame. If `None`, all the locals are saved.
+    live_locals: Option<liveness::LocalsSet>,
     stack: Vec<ir::Value>,
     /// Variables backing the first entries of `stack`.
     ///
@@ -2329,6 +2348,7 @@ impl<'a> Translator<'a> {
             trap_blocks: Vec::new(),
             wasm_sig,
             locals: Vec::new(),
+            live_locals: None,
             stack: Vec::new(),
             stack_vars: Vec::new(),
             frames: Vec::new(),
@@ -2339,8 +2359,9 @@ impl<'a> Translator<'a> {
 
     /// Generates the code executed when the function starts, which checks that the frame fits
     /// in the Wasm stack, and initializes the locals. `local_types` contains the type of each
-    /// declared local, not including the parameters.
-    fn translate_start(&mut self, local_types: &[ir::Type]) {
+    /// declared local, not including the parameters. For each local, including the parameters,
+    /// `in_frame` contains `true` if its value must always be in the frame.
+    fn translate_start(&mut self, local_types: &[ir::Type], in_frame: &[bool]) {
         let start = self.builder.create_block();
         self.resume_blocks.push(start);
         self.builder.switch_to_block(start);
@@ -2373,28 +2394,29 @@ impl<'a> Translator<'a> {
         if !sig.params.is_empty() {
             let values = self.vmctx_load(offset_of!(VmCtx, values));
             for (i, ty) in sig.params.iter().enumerate() {
-                let var = self.builder.declare_var(*ty);
                 // `values_len` is at least the number of parameters and results of every
                 // function.
                 let val =
                     self.builder
                         .ins()
                         .load(*ty, MemFlagsData::trusted(), values, (i * 8) as i32);
-                self.builder.def_var(var, val);
+                let var = (!in_frame[i]).then(|| self.builder.declare_var(*ty));
                 self.locals.push((var, *ty));
+                self.set_local(i, val);
             }
         }
 
         // Declared locals, initialized to zero.
         for ty in local_types {
-            let var = self.builder.declare_var(*ty);
             let zero = match *ty {
                 types::F32 => self.builder.ins().f32const(Ieee32::with_bits(0)),
                 types::F64 => self.builder.ins().f64const(Ieee64::with_bits(0)),
                 _ => self.builder.ins().iconst(*ty, 0),
             };
-            self.builder.def_var(var, zero);
+            let index = self.locals.len();
+            let var = (!in_frame[index]).then(|| self.builder.declare_var(*ty));
             self.locals.push((var, *ty));
+            self.set_local(index, zero);
         }
 
         // Frame of the function body itself. Its destination is the return block.
@@ -2470,17 +2492,43 @@ impl<'a> Translator<'a> {
         self.builder.def_var(self.frame_var, frame);
     }
 
-    /// Saves the locals and the operand stack in the frame of the function, and allocates a
+    /// Assigns a value to the local with the given index.
+    fn set_local(&mut self, index: usize, value: ir::Value) {
+        match self.locals[index].0 {
+            Some(var) => self.builder.def_var(var, value),
+            None => {
+                let frame = self.builder.use_var(self.frame_var);
+                let header_size =
+                    usize::try_from(FRAME_HEADER_SLOTS).unwrap_or_else(|_| unreachable!());
+                self.builder.ins().store(
+                    MemFlagsData::trusted(),
+                    value,
+                    frame,
+                    ((header_size + index) * 8) as i32,
+                );
+            }
+        }
+    }
+
+    /// Saves the live locals and the operand stack in the frame of the function, and allocates a
     /// new resume index whose block is returned. The execution must then leave the function,
     /// and [`Translator::restore_state`] must be called with the returned block.
     fn save_state(&mut self) -> (ir::Block, u32) {
-        // TODO: all the locals are saved and restored at every call site, including the ones
-        // that are never read after the call; perform a liveness analysis of the locals in
-        // order to only save the ones that are live
         let frame = self.builder.use_var(self.frame_var);
         let header_size = usize::try_from(FRAME_HEADER_SLOTS).unwrap_or_else(|_| unreachable!());
         for i in 0..self.locals.len() {
-            let value = self.builder.use_var(self.locals[i].0);
+            if self
+                .live_locals
+                .as_ref()
+                .is_some_and(|live| !live.contains(i))
+            {
+                continue;
+            }
+            // The locals without a variable are already in the frame.
+            let Some(var) = self.locals[i].0 else {
+                continue;
+            };
+            let value = self.builder.use_var(var);
             self.builder.ins().store(
                 MemFlagsData::trusted(),
                 value,
@@ -2505,14 +2553,23 @@ impl<'a> Translator<'a> {
     }
 
     /// Switches to the given block, returned by [`Translator::save_state`], and reloads the
-    /// frame, the locals and the operand stack.
+    /// frame, the live locals and the operand stack.
     fn restore_state(&mut self, block: ir::Block) {
         self.builder.switch_to_block(block);
         self.load_frame();
         let frame = self.builder.use_var(self.frame_var);
         let header_size = usize::try_from(FRAME_HEADER_SLOTS).unwrap_or_else(|_| unreachable!());
         for i in 0..self.locals.len() {
-            let (var, ty) = self.locals[i];
+            if self
+                .live_locals
+                .as_ref()
+                .is_some_and(|live| !live.contains(i))
+            {
+                continue;
+            }
+            let (Some(var), ty) = self.locals[i] else {
+                continue;
+            };
             let value = self.builder.ins().load(
                 ty,
                 MemFlagsData::trusted(),
@@ -3292,16 +3349,28 @@ impl<'a> Translator<'a> {
             }
 
             Operator::LocalGet { local_index } => {
-                let v = self.builder.use_var(self.locals[local_index as usize].0);
+                let v = match self.locals[local_index as usize] {
+                    (Some(var), _) => self.builder.use_var(var),
+                    (None, ty) => {
+                        let frame = self.builder.use_var(self.frame_var);
+                        let slot = FRAME_HEADER_SLOTS + u64::from(local_index);
+                        self.builder.ins().load(
+                            ty,
+                            MemFlagsData::trusted(),
+                            frame,
+                            (slot * 8) as i32,
+                        )
+                    }
+                };
                 self.stack.push(v);
             }
             Operator::LocalSet { local_index } => {
                 let v = self.stack.pop().unwrap_or_else(|| unreachable!());
-                self.builder.def_var(self.locals[local_index as usize].0, v);
+                self.set_local(local_index as usize, v);
             }
             Operator::LocalTee { local_index } => {
                 let v = *self.stack.last().unwrap();
-                self.builder.def_var(self.locals[local_index as usize].0, v);
+                self.set_local(local_index as usize, v);
             }
             Operator::GlobalGet { global_index } => {
                 let ty = match self.globals[global_index as usize] {

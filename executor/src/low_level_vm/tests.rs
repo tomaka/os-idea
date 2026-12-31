@@ -1563,3 +1563,162 @@ fn random_parallel_compilation() {
 
     assert!((5..25).contains(&num_errors), "{num_errors}");
 }
+
+/// Compiles random functions twice, once with calls to a function that does nothing, and once with
+/// these calls removed. As the locals only have to be saved and reloaded around calls, comparing the
+/// outcomes checks that all the locals that are needed are properly preserved.
+#[test]
+fn random_locals_across_calls() {
+    fn next_random(rng: &mut u64) -> u8 {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        rng.to_le_bytes()[3]
+    }
+
+    /// Writes random statements. `depth` is the number of constructs that contain them, not
+    /// including the function. Calls are written as `call`.
+    fn write_statements(
+        rng: &mut u64,
+        body: &mut Vec<u8>,
+        num_locals: u8,
+        depth: u8,
+        call: [u8; 2],
+    ) {
+        for _ in 0..next_random(rng) % 12 {
+            let a = next_random(rng) % num_locals;
+            let b = next_random(rng) % num_locals;
+            let constant = next_random(rng) % 64;
+            match next_random(rng) % 16 {
+                // `a = b + constant`, where `local.tee` followed with `drop` is sometimes used.
+                0..=2 => body.extend([0x20, b, 0x42, constant, 0x7c, 0x21, a]),
+                3 => body.extend([0x20, b, 0x42, constant, 0x7c, 0x22, a, 0x1a]),
+                // `global0 = global0 * 31 + a`
+                4..=5 => body.extend([0x23, 0, 0x42, 31, 0x7e, 0x20, a, 0x7c, 0x24, 0]),
+                // Same, with a call while `a` is on the operand stack.
+                6..=9 => {
+                    body.extend([0x20, a]);
+                    body.extend(call);
+                    body.extend([0x23, 0, 0x42, 31, 0x7e, 0x7c, 0x24, 0]);
+                }
+                10 if depth < 5 => {
+                    body.extend([0x02, 0x40]);
+                    write_statements(rng, body, num_locals, depth + 1, call);
+                    body.push(0x0b);
+                }
+                11 if depth < 5 => {
+                    // `loop`, which starts with `global1 -= 1; if (global1 == 0) return;`
+                    body.extend([0x03, 0x40, 0x23, 1, 0x41, 1, 0x6b, 0x24, 1]);
+                    body.extend([0x23, 1, 0x45, 0x04, 0x40, 0x0f, 0x0b]);
+                    write_statements(rng, body, num_locals, depth + 1, call);
+                    // `if (a & 1) continue;`
+                    body.extend([0x20, a, 0xa7, 0x41, 1, 0x71, 0x0d, 0, 0x0b]);
+                }
+                12 if depth < 5 => {
+                    // `if (a & 1)`
+                    body.extend([0x20, a, 0xa7, 0x41, 1, 0x71, 0x04, 0x40]);
+                    write_statements(rng, body, num_locals, depth + 1, call);
+                    if constant % 2 == 0 {
+                        body.push(0x05);
+                        write_statements(rng, body, num_locals, depth + 1, call);
+                    }
+                    body.push(0x0b);
+                }
+                13 => {
+                    // `if (a & 1) br;`
+                    let target = constant % (depth + 1);
+                    body.extend([0x20, a, 0xa7, 0x41, 1, 0x71, 0x0d, target]);
+                }
+                14 if constant % 4 == 0 => body.extend([0x0c, b % (depth + 1)]),
+                15 if constant % 4 == 0 => {
+                    // `br_table` on `a & 3`, with two targets and a default one.
+                    body.extend([0x20, a, 0xa7, 0x41, 3, 0x71, 0x0e, 2]);
+                    body.extend([a, b, constant].map(|target| target % (depth + 1)));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // State of the xorshift random number generator.
+    let mut rng = 0x2545_f491_4f6c_dd1du64;
+    let mut num_with_many_calls = 0;
+    for _ in 0..60 {
+        // The first two locals are parameters.
+        let num_locals = 3 + next_random(&mut rng) % 80;
+        // The locals are less often overwritten if there are many statements.
+        let num_blocks = 1 + next_random(&mut rng) % 12;
+        let [with_calls, without_calls] = [[0x10, 0], [0x01, 0x01]].map(|call| {
+            let mut rng = rng;
+            // Declares the locals, then `global0 = 0; global1 = 200;`
+            let mut body = Vec::from([1, num_locals - 2, 0x7e, 0x42, 0, 0x24, 0]);
+            body.extend([0x41, 0xc8, 1, 0x24, 1]);
+            for _ in 0..num_blocks {
+                body.extend([0x02, 0x40]);
+                write_statements(&mut rng, &mut body, num_locals, 1, call);
+                body.push(0x0b);
+            }
+            body.push(0x0b);
+            body
+        });
+        next_random(&mut rng);
+        if with_calls.windows(2).filter(|w| *w == [0x10, 0]).count() > 64 {
+            num_with_many_calls += 1;
+        }
+
+        // Encodes a length in LEB128, always in three bytes.
+        fn encode_len(len: usize) -> [u8; 3] {
+            [0, 7, 14].map(|shift| {
+                let bits = u8::try_from((len >> shift) & 0x7f).unwrap_or_else(|_| unreachable!());
+                if shift == 14 { bits } else { bits | 0x80 }
+            })
+        }
+        let mut code = Vec::from([4]);
+        for body in [
+            &[0, 0x0b][..],
+            &with_calls,
+            &without_calls,
+            &[0, 0x23, 0, 0x0b],
+        ] {
+            code.extend(encode_len(body.len()));
+            code.extend(body);
+        }
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        // Types `() -> ()`, `(i64, i64) -> ()`, and `() -> i64`.
+        wasm.extend([1, 13, 3, 0x60, 0, 0, 0x60, 2, 0x7e, 0x7e, 0]);
+        wasm.extend([0x60, 0, 1, 0x7e]);
+        wasm.extend([3, 5, 4, 0, 1, 1, 2]);
+        // Two mutable globals of types `i64` and `i32`.
+        wasm.extend([6, 11, 2, 0x7e, 1, 0x42, 0, 0x0b, 0x7f, 1, 0x41, 0, 0x0b]);
+        wasm.extend([7, 13, 3, 1, b'a', 0, 1, 1, b'b', 0, 2, 1, b'g', 0, 3]);
+        wasm.push(10);
+        wasm.extend(encode_len(code.len()));
+        wasm.extend(code);
+
+        let module = Mmap::read_write_exec()
+            .with_jit_write_access(|alloc| Builder::new(&wasm, alloc).build())
+            .unwrap_or_else(|err| panic!("{err}"));
+        let mut instance = Instance::new(
+            &module,
+            Box::new_in([0u64; 16384], Mmap::read_write()),
+            Mmap::read_write(),
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+        for _ in 0..4 {
+            let params = [(); 2].map(|_| Value::I64(i64::from(next_random(&mut rng))));
+            let [outcome, expected] = ["a", "b"].map(|function| {
+                assert_eq!(
+                    instance
+                        .call(function, &params)
+                        .unwrap_or_else(|err| panic!("{err}")),
+                    RunOutcome::Return(vec![])
+                );
+                instance
+                    .call("g", &[])
+                    .unwrap_or_else(|err| panic!("{err}"))
+            });
+            assert_eq!(outcome, expected);
+        }
+    }
+    assert!(num_with_many_calls > 6, "{num_with_many_calls}");
+}
