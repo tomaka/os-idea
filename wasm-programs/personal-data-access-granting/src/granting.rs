@@ -148,6 +148,9 @@ impl Granting {
                 } else if let Ok(logout) =
                     user_login::UserLoggedOutNotification::decode(&message.content)
                 {
+                    // FIXME: the clients can continue to use the vaults of this user that they have
+                    // already opened. The user must not be logged out until all of these vaults are
+                    // closed, but this program doesn't know which vaults are open.
                     self.logins.remove(&(sender, logout.public_key));
                     self.logins_changed(&mut respond);
                 } else if let Ok(signed) =
