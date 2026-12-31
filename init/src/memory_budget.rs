@@ -2,38 +2,67 @@
 //!
 //! When the machine runs out of memory, the kernel can only panic, as there isn't any process that
 //! it could kill other than this one. The limits make sure that it never comes to that.
+//!
+//! The memory is measured by wrapping the allocators in a [`Limited`].
 
-use core::fmt;
+use alloc::sync::Arc;
+use core::{
+    alloc::{AllocError, Allocator, Layout},
+    fmt,
+    ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Memory that the programs and their compilation can use, and how much is being used.
 pub struct MemoryBudget {
-    /// Maximum value of [`Usage::programs`].
-    max_programs: usize,
-    /// Maximum value of [`Usage::compilation`], unless a single function is being compiled.
+    /// Compiled code, stacks, and linear memories of the programs.
+    programs: Account,
+    /// Memory used by the compilation. Never refuses an allocation, as Cranelift can't handle it.
+    compilation: Account,
+    /// Maximum amount of memory for the compilation, unless a single function is being compiled.
     max_compilation: usize,
-    usage: Mutex<Usage>,
-    /// Notified when [`Usage::compilation`] decreases.
-    compilation_finished: Condvar,
+    /// Functions being compiled.
+    reservations: Mutex<Reservations>,
+    /// Notified when a [`CompilationReservation`] is destroyed.
+    reservation_finished: Condvar,
 }
 
-/// See [`MemoryBudget::usage`].
-struct Usage {
-    /// Number of bytes allocated for the programs: compiled code, stacks, and linear memories.
-    programs: usize,
-    /// Number of bytes reserved by the [`CompilationReservation`]s that are alive.
-    compilation: usize,
+/// Number of bytes allocated through all the [`Limited`]s that share this object.
+struct Account {
+    used: AtomicUsize,
+    /// Maximum value of `used`.
+    max: usize,
+}
+
+/// See [`MemoryBudget::reservations`].
+struct Reservations {
+    /// Sum of [`CompilationReservation::size`].
+    size: usize,
     /// Number of [`CompilationReservation`]s that are alive.
-    num_compilations: usize,
+    count: usize,
 }
 
-/// Error returned when the programs would use too much memory.
-#[derive(Debug)]
-pub struct LimitReached;
+/// Wraps around an implementation of [`Allocator`], in order to count the allocated memory in a
+/// [`MemoryBudget`] and to refuse the allocations that exceed it.
+#[derive(Clone)]
+pub struct Limited<A> {
+    inner: A,
+    /// Where the allocations are counted, or `None` if they aren't.
+    budget: Option<(Arc<MemoryBudget>, MemoryUser)>,
+}
 
-/// Memory reserved in order to compile a function. Destroying it gives the memory back.
+/// See [`Limited::budget`].
+#[derive(Clone, Copy)]
+enum MemoryUser {
+    Programs,
+    Compilation,
+}
+
+/// Permission to compile a function. Must be destroyed once the function has been compiled.
 pub struct CompilationReservation<'a> {
     budget: &'a MemoryBudget,
+    /// Number of bytes that compiling the function is expected to use.
     size: usize,
 }
 
@@ -43,63 +72,68 @@ impl MemoryBudget {
     /// A quarter is for the compilation. Another quarter, but at most 256 MiB, is for everything
     /// that isn't measured, such as the kernel and the rest of `init`. The programs can use the
     /// rest.
-    #[inline]
     pub fn new(total_memory: usize) -> Self {
         MemoryBudget {
-            max_programs: total_memory
-                - total_memory / 4
-                - (total_memory / 4).min(256 * 1024 * 1024),
+            programs: Account {
+                used: AtomicUsize::new(0),
+                max: total_memory - total_memory / 4 - (total_memory / 4).min(256 * 1024 * 1024),
+            },
+            compilation: Account {
+                used: AtomicUsize::new(0),
+                max: usize::MAX,
+            },
             max_compilation: total_memory / 4,
-            usage: Mutex::new(Usage {
-                programs: 0,
-                compilation: 0,
-                num_compilations: 0,
-            }),
-            compilation_finished: Condvar::new(),
+            reservations: Mutex::new(Reservations { size: 0, count: 0 }),
+            reservation_finished: Condvar::new(),
         }
     }
 
-    /// Must be called before allocating memory for a program.
-    pub fn add_program_memory(&self, size: usize) -> Result<(), LimitReached> {
-        let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
-        usage.programs = usage
-            .programs
-            .checked_add(size)
-            .filter(|programs| *programs <= self.max_programs)
-            .ok_or(LimitReached)?;
-        Ok(())
-    }
-
-    /// Must be called after freeing memory passed to [`MemoryBudget::add_program_memory`].
-    #[inline]
-    pub fn remove_program_memory(&self, size: usize) {
-        let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
-        usage.programs -= size;
-    }
-
-    /// Reserves the memory necessary to compile a function whose Wasm code has the given size.
-    /// Blocks the current thread until enough memory is available.
+    /// Must be called before compiling a function whose Wasm code has the given size. If there isn't
+    /// enough memory for the compilation, calls `before_wait` then blocks the current thread until
+    /// other functions have been compiled.
     ///
-    /// A function that would need more than the maximum is compiled anyway, but only when no other
+    /// A function that needs more than the maximum is compiled anyway, but only when no other
     /// function is.
-    pub fn reserve_compilation(&self, function_size: usize) -> CompilationReservation<'_> {
-        // TODO: this is an estimate, as Cranelift only supports the global allocator; functions of
-        // Rust programs have been measured to need at most 930 bytes per byte of Wasm code
+    pub fn reserve_compilation(
+        &self,
+        function_size: usize,
+        before_wait: impl FnOnce(),
+    ) -> CompilationReservation<'_> {
+        // How much memory is going to be used can't be known in advance. Functions of Rust programs
+        // have been measured to need at most 930 bytes per byte of Wasm code. If this isn't enough,
+        // the measured memory prevents other functions from starting.
         let size = function_size.saturating_mul(1024);
-        let mut usage = self
-            .compilation_finished
-            .wait_while(
-                self.usage.lock().unwrap_or_else(PoisonError::into_inner),
-                |usage| {
-                    usage.num_compilations != 0
-                        && usage.compilation.saturating_add(size) > self.max_compilation
-                },
-            )
+        let mut reservations = self
+            .reservations
+            .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // Can't overflow, as `compilation` is 0 if `size` is above the maximum.
-        usage.compilation += size;
-        usage.num_compilations += 1;
+        if self.must_wait(&reservations, size) {
+            drop(reservations);
+            before_wait();
+            reservations = self
+                .reservation_finished
+                .wait_while(
+                    self.reservations
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner),
+                    |reservations| self.must_wait(reservations, size),
+                )
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        // Can't overflow, as the previous value is 0 if `size` is above the maximum.
+        reservations.size += size;
+        reservations.count += 1;
         CompilationReservation { budget: self, size }
+    }
+
+    /// Returns `true` if there isn't enough memory at the moment for compiling a function that is
+    /// expected to use the given number of bytes.
+    fn must_wait(&self, reservations: &Reservations, size: usize) -> bool {
+        // The functions that have just started haven't allocated everything yet.
+        let used = reservations
+            .size
+            .max(self.compilation.used.load(Ordering::Relaxed));
+        reservations.count != 0 && used.saturating_add(size) > self.max_compilation
     }
 }
 
@@ -111,24 +145,157 @@ impl fmt::Debug for MemoryBudget {
 
 impl Drop for CompilationReservation<'_> {
     fn drop(&mut self) {
-        let mut usage = self
+        let mut reservations = self
             .budget
-            .usage
+            .reservations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        usage.compilation -= self.size;
-        usage.num_compilations -= 1;
-        drop(usage);
-        self.budget.compilation_finished.notify_all();
+        reservations.size -= self.size;
+        reservations.count -= 1;
+        drop(reservations);
+        self.budget.reservation_finished.notify_all();
+    }
+}
+
+impl<A> Limited<A> {
+    /// Wraps around an allocator used for the memory of the programs. Allocating fails if the
+    /// programs would use more memory than allowed.
+    #[inline]
+    pub fn programs(inner: A, budget: Arc<MemoryBudget>) -> Self {
+        Limited {
+            inner,
+            budget: Some((budget, MemoryUser::Programs)),
+        }
+    }
+
+    /// Wraps around an allocator used for compiling programs. The memory is only measured, and
+    /// [`MemoryBudget::reserve_compilation`] must be used in order to enforce the limit.
+    #[inline]
+    pub fn compilation(inner: A, budget: Arc<MemoryBudget>) -> Self {
+        Limited {
+            inner,
+            budget: Some((budget, MemoryUser::Compilation)),
+        }
+    }
+
+    /// Wraps around an allocator without counting its allocations.
+    #[inline]
+    pub fn not_counted(inner: A) -> Self {
+        Limited {
+            inner,
+            budget: None,
+        }
+    }
+
+    /// Returns where the allocations are counted.
+    fn account(&self) -> Option<&Account> {
+        match &self.budget {
+            Some((budget, MemoryUser::Programs)) => Some(&budget.programs),
+            Some((budget, MemoryUser::Compilation)) => Some(&budget.compilation),
+            None => None,
+        }
+    }
+
+    /// Counts memory that is about to be allocated.
+    fn add(&self, size: usize) -> Result<(), AllocError> {
+        let Some(account) = self.account() else {
+            return Ok(());
+        };
+        account
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(size).filter(|used| *used <= account.max)
+            })
+            .map(|_| ())
+            .map_err(|_| AllocError)
+    }
+
+    /// Stops counting memory that has been freed, or that couldn't be allocated.
+    fn remove(&self, size: usize) {
+        if let Some(account) = self.account() {
+            account.used.fetch_sub(size, Ordering::Relaxed);
+        }
+    }
+}
+
+// SAFETY: everything is forwarded to the inner allocator.
+unsafe impl<A: Allocator> Allocator for Limited<A> {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.add(layout.size())?;
+        self.inner
+            .allocate(layout)
+            .inspect_err(|_| self.remove(layout.size()))
+    }
+
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.add(layout.size())?;
+        self.inner
+            .allocate_zeroed(layout)
+            .inspect_err(|_| self.remove(layout.size()))
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: the requirements are the same.
+        unsafe { self.inner.deallocate(ptr, layout) };
+        self.remove(layout.size());
+    }
+
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // Can't underflow, as the caller guarantees that the new size isn't smaller.
+        let added = new_layout.size() - old_layout.size();
+        self.add(added)?;
+        // SAFETY: the requirements are the same.
+        unsafe { self.inner.grow(ptr, old_layout, new_layout) }.inspect_err(|_| self.remove(added))
+    }
+
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // Can't underflow, as the caller guarantees that the new size isn't smaller.
+        let added = new_layout.size() - old_layout.size();
+        self.add(added)?;
+        // SAFETY: the requirements are the same.
+        unsafe { self.inner.grow_zeroed(ptr, old_layout, new_layout) }
+            .inspect_err(|_| self.remove(added))
+    }
+
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: the requirements are the same.
+        let result = unsafe { self.inner.shrink(ptr, old_layout, new_layout) }?;
+        // Can't underflow, as the caller guarantees that the new size isn't larger.
+        self.remove(old_layout.size() - new_layout.size());
+        Ok(result)
+    }
+}
+
+impl<A> fmt::Debug for Limited<A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Limited").finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::MemoryBudget;
+    use super::{Limited, MemoryBudget};
     use crate::alloc_mmap::Mmap;
     use alloc::{sync::Arc, vec::Vec};
-    use core::alloc::{Allocator as _, Layout};
+    use core::{
+        alloc::{Allocator as _, Layout},
+        sync::atomic::Ordering,
+    };
 
     /// Allocates, grows, shrinks, and frees memory at random while other threads reserve memory for
     /// the compilation, and checks that the limits are respected and that the content is preserved.
@@ -148,14 +315,14 @@ mod tests {
                         rng ^= rng << 17;
                         // Up to twice the maximum.
                         let size = usize::try_from(rng % 32768).unwrap_or_else(|_| panic!());
-                        let _reservation = budget.reserve_compilation(size);
-                        let usage = budget.usage.lock().unwrap_or_else(|_| panic!());
-                        assert!(usage.compilation <= TOTAL / 4 || usage.num_compilations == 1);
+                        let _reservation = budget.reserve_compilation(size, || {});
+                        let reservations = budget.reservations.lock().unwrap_or_else(|_| panic!());
+                        assert!(reservations.size <= TOTAL / 4 || reservations.count == 1);
                     }
                 });
             }
 
-            let allocator = Mmap::read_write(Arc::clone(&budget));
+            let allocator = Limited::programs(Mmap::read_write(), Arc::clone(&budget));
             let layout = |size| Layout::from_size_align(size, 16).unwrap_or_else(|_| panic!());
             let mut blocks = Vec::new();
             let mut allocated = 0;
@@ -207,8 +374,7 @@ mod tests {
                         blocks.extend(old);
                     }
                 }
-                let usage = budget.usage.lock().unwrap_or_else(|_| panic!());
-                assert_eq!(usage.programs, allocated);
+                assert_eq!(budget.programs.used.load(Ordering::Relaxed), allocated);
                 assert!(allocated <= TOTAL / 2);
             }
             assert_ne!(num_failures, 0);
@@ -217,10 +383,8 @@ mod tests {
                 unsafe { allocator.deallocate(ptr, layout(size)) };
             }
         });
-        let usage = budget.usage.lock().unwrap_or_else(|_| panic!());
-        assert_eq!(
-            (usage.programs, usage.compilation, usage.num_compilations),
-            (0, 0, 0)
-        );
+        let reservations = budget.reservations.lock().unwrap_or_else(|_| panic!());
+        assert_eq!((reservations.size, reservations.count), (0, 0));
+        assert_eq!(budget.programs.used.load(Ordering::Relaxed), 0);
     }
 }

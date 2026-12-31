@@ -18,6 +18,7 @@
 use crate::{
     alloc_mmap::Mmap,
     compiler::{PrepareProgramError, PreparedProgram, ProgramSource, ProgramToPrepare},
+    memory_budget::Limited,
 };
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -146,7 +147,7 @@ impl ExecutorInterface {
     /// requests.
     pub fn user_terminated(
         &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         user: &[u8; 32],
     ) {
         self.starting_programs.retain(|_, program| {
@@ -183,7 +184,7 @@ impl ExecutorInterface {
     /// case it will be returned later.
     pub fn request(
         &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         sender: [u8; 32],
         id: u32,
         message: &[u8],
@@ -335,7 +336,7 @@ impl ExecutorInterface {
     /// nothing if the external program isn't registered.
     pub fn on_message_ready(
         &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         public_key: &[u8; 32],
     ) -> Vec<Response> {
         let mut responses = Vec::new();
@@ -404,7 +405,7 @@ impl ExecutorInterface {
     /// Panics if the identifier is invalid.
     pub fn prepare_finished(
         &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         start_id: u32,
         outcome: Result<PreparedProgram, PrepareProgramError>,
     ) -> Option<Response> {
@@ -563,10 +564,10 @@ impl ExecutorInterface {
     /// are allowed.
     fn start(
         &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         user: [u8; 32],
         public_key: [u8; 32],
-        mut instance: executor::InstanceBuilder<Mmap, Mmap, Mmap>,
+        mut instance: executor::InstanceBuilder<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         interfaces: &BTreeMap<[u8; 32], [u8; 32]>,
     ) -> executor_bindings::StartResponse {
         // The executor gives access to the native interfaces to all the instances, so this must be
@@ -1005,6 +1006,7 @@ mod tests {
                         load_error.map_or(Ok(wasm), Err)
                     },
                     &memory_budget,
+                    &std::alloc::System,
                 );
                 if cancelled && !truncated && !not_found && !out_of_memory {
                     assert!(matches!(outcome, Err(PrepareProgramError::Cancelled)));

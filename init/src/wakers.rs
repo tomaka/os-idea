@@ -35,9 +35,9 @@ impl ThreadsWaker {
     pub fn run_programs(
         &self,
         executor: &executor::Executor<
-            crate::alloc_mmap::Mmap,
-            crate::alloc_mmap::Mmap,
-            crate::alloc_mmap::Mmap,
+            crate::memory_budget::Limited<crate::alloc_mmap::Mmap>,
+            crate::memory_budget::Limited<crate::alloc_mmap::Mmap>,
+            crate::memory_budget::Limited<crate::alloc_mmap::Mmap>,
         >,
     ) -> ! {
         loop {

@@ -24,6 +24,7 @@ use crate::{
         ExecutorInterface, FetchProgramError, InvalidMessage, Response,
         bindings::executor as executor_bindings,
     },
+    memory_budget::Limited,
 };
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use startup_programs_document::{Document, Handler};
@@ -168,7 +169,7 @@ impl Programs {
     #[inline]
     pub fn user_terminated(
         &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         user: &[u8; 32],
     ) {
         self.executor_interface.user_terminated(executor, user);
@@ -184,7 +185,10 @@ impl Programs {
     ///
     /// A program that fails to start doesn't prevent the other ones from starting, except for the
     /// ones that use it as a handler.
-    pub fn make_progress(&mut self, executor: &executor::Executor<Mmap, Mmap, Mmap>) {
+    pub fn make_progress(
+        &mut self,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
+    ) {
         // A program is always found after its handlers.
         for index in 0..self.startup_programs.len() {
             let program = &self.startup_programs[index];
@@ -314,7 +318,7 @@ impl Programs {
     /// Panics if the identifier is invalid.
     pub fn prepare_finished(
         &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         start_id: u32,
         outcome: Result<PreparedProgram, PrepareProgramError>,
     ) -> Option<Response> {
@@ -329,7 +333,7 @@ impl Programs {
     #[inline]
     pub fn request(
         &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         sender: [u8; 32],
         id: u32,
         message: &[u8],
@@ -351,7 +355,7 @@ impl Programs {
     /// this program runs on.
     pub fn on_message_ready(
         &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         public_key: &[u8; 32],
     ) -> Vec<Response> {
         if *public_key != self.public_key {
@@ -424,7 +428,7 @@ impl Programs {
     /// Panics if there is no such fetch.
     fn on_fetch_response(
         &mut self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         fetch_id: u32,
         response: &[u8],
     ) -> Option<Result<Vec<u8>, FetchProgramError>> {
@@ -510,7 +514,7 @@ impl Programs {
     /// Panics if the handler hasn't been set.
     fn send_to_fetch_handler(
         &self,
-        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
         request_id: Option<u32>,
         message: &[u8],
     ) {
@@ -536,7 +540,10 @@ mod tests {
     use super::{
         Mmap, PrepareProgramError, Programs, Response, StartupProgramState, executor_bindings,
     };
-    use crate::{compiler::prepare_program, memory_budget::MemoryBudget};
+    use crate::{
+        compiler::prepare_program,
+        memory_budget::{Limited, MemoryBudget},
+    };
     use alloc::{collections::BTreeMap, format, sync::Arc, vec::Vec};
     use startup_programs_document::{Binding, Document, Handler, Program, ProgramsFetchHandler};
 
@@ -553,7 +560,7 @@ mod tests {
         /// that are on the disk contain `wasm` and have a hash whose first byte is `0xdd`.
         fn start_all(
             programs: &mut Programs,
-            executor: &executor::Executor<Mmap, Mmap, Mmap>,
+            executor: &executor::Executor<Limited<Mmap>, Limited<Mmap>, Limited<Mmap>>,
             wasm: &[u8],
         ) -> Vec<Response> {
             let mut responses = Vec::new();
@@ -570,6 +577,7 @@ mod tests {
                         _ => Err(PrepareProgramError::NotFound),
                     },
                     &Arc::new(MemoryBudget::new(usize::MAX)),
+                    &std::alloc::System,
                 );
                 responses.extend(programs.prepare_finished(executor, start_id, outcome));
             }

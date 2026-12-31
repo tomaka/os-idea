@@ -1,17 +1,24 @@
 //! Global allocator that lets threads keep the memory that they free, in order to reuse it without
-//! synchronizing with the other threads.
+//! synchronizing with the other threads, and choose where their memory comes from.
 //!
 //! The allocator of musl uses a single lock for the entire process, which makes threads that
 //! allocate a lot, such as the ones that compile programs, spend most of their time waiting for each
 //! other.
 //!
-//! All the memory comes from [`System`]. By default, threads directly use [`System`]. Threads that
-//! allocate a lot opt in by calling [`ThreadCache::enable`].
+//! Additionally, Cranelift only supports the global allocator. Threads can thus provide an
+//! implementation of [`Allocator`] that is used instead of [`System`] for everything that they
+//! allocate, which makes it possible to measure how much memory the compilation uses.
+//!
+//! By default, threads directly use [`System`]. Threads opt in by calling [`ThreadCache::enable`].
+//!
+//! As memory can be freed by a different thread than the one that has allocated it, or after its
+//! [`ThreadCache`] has been destroyed, each allocation is preceded with a [`Header`].
 
 use core::{
-    alloc::{GlobalAlloc, Layout},
+    alloc::{Allocator, GlobalAlloc, Layout},
     cell::Cell,
-    ptr,
+    mem,
+    ptr::{self, NonNull},
 };
 use std::alloc::System;
 
@@ -21,6 +28,14 @@ pub struct CachedAlloc;
 #[global_allocator]
 static GLOBAL: CachedAlloc = CachedAlloc;
 
+/// Allocator that an allocation comes from, or `None` for [`System`]. Found right before the address
+/// returned to the user.
+#[derive(Clone, Copy)]
+struct Header(Option<&'static (dyn Allocator + Sync)>);
+
+// The header must fit in the padding added by `layout_with_header`.
+const _: () = assert!(mem::size_of::<Header>() <= 16 && mem::align_of::<Header>() <= 16);
+
 /// Number of classes. The largest class is 1 MiB, and larger allocations are never cached.
 const NUM_CLASSES: usize = 60;
 
@@ -28,8 +43,10 @@ const NUM_CLASSES: usize = 60;
 struct FreeBlocks {
     /// `true` if a [`ThreadCache`] exists on this thread. If `false`, all the lists are empty.
     enabled: Cell<bool>,
+    /// Where the new blocks come from. The blocks in the lists might come from somewhere else.
+    source: Cell<Header>,
     /// For each class, the first block of a linked list and the number of blocks in the list. Each
-    /// block starts with a pointer to the next one.
+    /// block starts with a pointer to the next one, which is after the header.
     lists: [Cell<(*mut u8, usize)>; NUM_CLASSES],
 }
 
@@ -38,29 +55,54 @@ std::thread_local! {
     static FREE_BLOCKS: FreeBlocks = const {
         FreeBlocks {
             enabled: Cell::new(false),
+            source: Cell::new(Header(None)),
             lists: [const { Cell::new((ptr::null_mut(), 0)) }; NUM_CLASSES],
         }
     };
 }
 
 /// As long as this object is alive, the current thread keeps the memory that it frees in order to
-/// reuse it later. Destroying it frees this memory for good.
+/// reuse it later, and allocates its memory with a specific allocator. Destroying it frees the memory
+/// that is being kept for good.
 pub struct ThreadCache {
     /// The object must be destroyed by the thread that has created it.
     _not_send: core::marker::PhantomData<*mut u8>,
 }
 
 impl ThreadCache {
-    /// Enables the cache of the current thread.
+    /// Enables the cache of the current thread. The memory comes from `source`.
+    ///
+    /// If `source` fails to allocate, the process is most likely going to abort.
     ///
     /// # Panic
     ///
     /// Panics if the cache of the current thread is already enabled.
-    pub fn enable() -> Self {
-        assert!(!FREE_BLOCKS.with(|blocks| blocks.enabled.replace(true)));
+    pub fn enable(source: &'static (dyn Allocator + Sync)) -> Self {
+        FREE_BLOCKS.with(|blocks| {
+            assert!(!blocks.enabled.replace(true));
+            blocks.source.set(Header(Some(source)));
+        });
         ThreadCache {
             _not_send: core::marker::PhantomData,
         }
+    }
+
+    /// Frees for good the memory that is being kept.
+    pub fn clear(&self) {
+        FREE_BLOCKS.with(|blocks| {
+            for (class, list) in blocks.lists.iter().enumerate() {
+                let (mut block, _) = list.replace((ptr::null_mut(), 0));
+                while !block.is_null() {
+                    // SAFETY: the blocks of the list start with a pointer to the next one. The block
+                    // has been allocated by `alloc_block` with this layout, and is no longer used.
+                    unsafe {
+                        let next = block.cast::<*mut u8>().read();
+                        dealloc_block(block, class_layout(class));
+                        block = next;
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -68,19 +110,103 @@ impl Drop for ThreadCache {
     fn drop(&mut self) {
         FREE_BLOCKS.with(|blocks| {
             blocks.enabled.set(false);
-            for (class, list) in blocks.lists.iter().enumerate() {
-                let (mut block, _) = list.replace((ptr::null_mut(), 0));
-                while !block.is_null() {
-                    // SAFETY: the blocks of the list start with a pointer to the next one. The block
-                    // has been allocated by `System` with this layout, and is no longer used.
-                    unsafe {
-                        let next = block.cast::<*mut u8>().read();
-                        System.dealloc(block, class_layout(class));
-                        block = next;
-                    }
-                }
-            }
+            blocks.source.set(Header(None));
         });
+        self.clear();
+    }
+}
+
+/// Returns the layout of an allocation including its header, and the offset of the address returned
+/// to the user. Returns `None` if the allocation is too large.
+#[inline]
+fn layout_with_header(layout: Layout) -> Option<(Layout, usize)> {
+    let align = layout.align().max(16);
+    let size = layout.size().checked_add(align)?;
+    Some((Layout::from_size_align(size, align).ok()?, align))
+}
+
+/// Allocates memory from the given source, bypassing the cache.
+fn alloc_block(source: Header, layout: Layout, zeroed: bool) -> *mut u8 {
+    let Some((full_layout, offset)) = layout_with_header(layout) else {
+        return ptr::null_mut();
+    };
+    let block = match source.0 {
+        Some(source) if zeroed => source
+            .allocate_zeroed(full_layout)
+            .map_or(ptr::null_mut(), |block| block.cast::<u8>().as_ptr()),
+        Some(source) => source
+            .allocate(full_layout)
+            .map_or(ptr::null_mut(), |block| block.cast::<u8>().as_ptr()),
+        // SAFETY: the size isn't zero, as it includes the header.
+        None if zeroed => unsafe { System.alloc_zeroed(full_layout) },
+        // SAFETY: same as above.
+        None => unsafe { System.alloc(full_layout) },
+    };
+    if block.is_null() {
+        return block;
+    }
+    // SAFETY: `offset` is at least the size of the header, is a multiple of its alignment, and is
+    // less than the size of the block.
+    unsafe {
+        let ptr = block.add(offset);
+        ptr.cast::<Header>().sub(1).write(source);
+        ptr
+    }
+}
+
+/// Frees memory, bypassing the cache.
+///
+/// # Safety
+///
+/// `ptr` must have been returned by [`alloc_block`] or [`realloc_block`] with the given layout, and
+/// must no longer be used.
+unsafe fn dealloc_block(ptr: *mut u8, layout: Layout) {
+    // The allocation would have failed if `None`.
+    let (full_layout, offset) = layout_with_header(layout).unwrap_or_else(|| unreachable!());
+    // SAFETY: `alloc_block` has written the header, and has allocated the block with this layout.
+    unsafe {
+        let block = ptr.sub(offset);
+        match ptr.cast::<Header>().sub(1).read().0 {
+            Some(source) => source.deallocate(NonNull::new_unchecked(block), full_layout),
+            None => System.dealloc(block, full_layout),
+        }
+    }
+}
+
+/// Changes the size of an allocation, bypassing the cache. The memory still comes from the same
+/// source.
+///
+/// # Safety
+///
+/// Same as [`dealloc_block`], except that the memory remains valid if a null pointer is returned.
+/// `new_layout` must have the same alignment as `layout`.
+unsafe fn realloc_block(ptr: *mut u8, layout: Layout, new_layout: Layout) -> *mut u8 {
+    // The allocation would have failed if `None`.
+    let (full_layout, offset) = layout_with_header(layout).unwrap_or_else(|| unreachable!());
+    let Some((new_full_layout, _)) = layout_with_header(new_layout) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: `alloc_block` has written the header, and has allocated the block with this layout.
+    // The header is preserved, as it is part of the content of the block.
+    unsafe {
+        let block = ptr.sub(offset);
+        let new_block = match ptr.cast::<Header>().sub(1).read().0 {
+            Some(source) => {
+                let block = NonNull::new_unchecked(block);
+                if new_full_layout.size() >= full_layout.size() {
+                    source.grow(block, full_layout, new_full_layout)
+                } else {
+                    source.shrink(block, full_layout, new_full_layout)
+                }
+                .map_or(ptr::null_mut(), |block| block.cast::<u8>().as_ptr())
+            }
+            None => System.realloc(block, full_layout, new_full_layout.size()),
+        };
+        if new_block.is_null() {
+            new_block
+        } else {
+            new_block.add(offset)
+        }
     }
 }
 
@@ -115,22 +241,24 @@ fn class_layout(class: usize) -> Layout {
     Layout::from_size_align(size, 16).unwrap_or_else(|_| unreachable!())
 }
 
-// SAFETY: the blocks come from `System`, are at least as large and as aligned as requested, and are
+// SAFETY: the blocks come from an allocator, are at least as large and as aligned as requested, and are
 // in a list of free blocks only between the moment when they are freed and the moment when they are
 // allocated again.
 unsafe impl GlobalAlloc for CachedAlloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let Some(class) = size_class(layout) else {
-            // SAFETY: the requirements are the same.
-            return unsafe { System.alloc(layout) };
+            return alloc_block(
+                FREE_BLOCKS.with(|blocks| blocks.source.get()),
+                layout,
+                false,
+            );
         };
         FREE_BLOCKS.with(|blocks| {
             // The list is empty if the cache is disabled.
             let (block, num_blocks) = blocks.lists[class].get();
             if block.is_null() {
-                // SAFETY: the size isn't zero.
-                return unsafe { System.alloc(class_layout(class)) };
+                return alloc_block(blocks.source.get(), class_layout(class), false);
             }
             // SAFETY: the blocks of the list start with a pointer to the next one.
             let next = unsafe { block.cast::<*mut u8>().read() };
@@ -143,7 +271,7 @@ unsafe impl GlobalAlloc for CachedAlloc {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let Some(class) = size_class(layout) else {
             // SAFETY: the requirements are the same.
-            unsafe { System.dealloc(ptr, layout) };
+            unsafe { dealloc_block(ptr, layout) };
             return;
         };
         FREE_BLOCKS.with(|blocks| {
@@ -153,7 +281,7 @@ unsafe impl GlobalAlloc for CachedAlloc {
             let max_blocks = (512 * 1024 / layout.size()).max(2);
             if !blocks.enabled.get() || num_blocks >= max_blocks {
                 // SAFETY: `alloc` has allocated this block with this layout.
-                unsafe { System.dealloc(ptr, layout) };
+                unsafe { dealloc_block(ptr, layout) };
                 return;
             }
             // SAFETY: the block is at least 16 bytes long, is aligned to 16 bytes, and is no
@@ -167,8 +295,7 @@ unsafe impl GlobalAlloc for CachedAlloc {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if size_class(layout).is_none() {
             // Large allocations are often already filled with zeroes by the kernel.
-            // SAFETY: the requirements are the same.
-            return unsafe { System.alloc_zeroed(layout) };
+            return alloc_block(FREE_BLOCKS.with(|blocks| blocks.source.get()), layout, true);
         }
         // SAFETY: the requirements are the same.
         let ptr = unsafe { self.alloc(layout) };
@@ -184,7 +311,7 @@ unsafe impl GlobalAlloc for CachedAlloc {
         let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
         match (size_class(layout), size_class(new_layout)) {
             // SAFETY: the requirements are the same.
-            (None, None) => return unsafe { System.realloc(ptr, layout, new_size) },
+            (None, None) => return unsafe { realloc_block(ptr, layout, new_layout) },
             (Some(old), Some(new)) if old == new => return ptr,
             _ => {}
         }
@@ -205,7 +332,12 @@ unsafe impl GlobalAlloc for CachedAlloc {
 mod tests {
     use super::{CachedAlloc, ThreadCache, class_layout, size_class};
     use alloc::vec::Vec;
-    use core::alloc::{GlobalAlloc as _, Layout};
+    use core::{
+        alloc::{AllocError, Allocator, GlobalAlloc as _, Layout},
+        ptr::NonNull,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    use std::alloc::System;
 
     /// Performs random allocations on multiple threads, whose cache is sometimes enabled, and that
     /// free the allocations of each other, and checks that the content of the allocations isn't
@@ -230,6 +362,24 @@ mod tests {
             assert!(class == 0 || class_layout(class - 1).size() < size);
         }
 
+        /// Where the memory comes from while the cache is enabled. Contains the number of bytes
+        /// allocated in total, and the number of bytes that haven't been freed.
+        struct Source(AtomicUsize, AtomicUsize);
+        // SAFETY: everything is forwarded to `System`.
+        unsafe impl Allocator for Source {
+            fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                self.0.fetch_add(layout.size(), Ordering::Relaxed);
+                self.1.fetch_add(layout.size(), Ordering::Relaxed);
+                System.allocate(layout)
+            }
+            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+                self.1.fetch_sub(layout.size(), Ordering::Relaxed);
+                // SAFETY: the requirements are the same.
+                unsafe { System.deallocate(ptr, layout) }
+            }
+        }
+        static SOURCE: Source = Source(AtomicUsize::new(0), AtomicUsize::new(0));
+
         let shared = std::sync::Mutex::new(Vec::<Block>::new());
         std::thread::scope(|scope| {
             for seed in 1..5u64 {
@@ -246,8 +396,10 @@ mod tests {
                         if random[0] == 0 {
                             cache = match cache {
                                 Some(_) => None,
-                                None => Some(ThreadCache::enable()),
+                                None => Some(ThreadCache::enable(&SOURCE)),
                             };
+                        } else if let (1, Some(cache)) = (random[0], &cache) {
+                            cache.clear();
                         }
 
                         // Up to 2 MiB.
@@ -335,5 +487,7 @@ mod tests {
             // SAFETY: the block is valid and is no longer used.
             unsafe { CachedAlloc.dealloc(block.ptr, block.layout) };
         }
+        assert_ne!(SOURCE.0.load(Ordering::Relaxed), 0);
+        assert_eq!(SOURCE.1.load(Ordering::Relaxed), 0);
     }
 }
