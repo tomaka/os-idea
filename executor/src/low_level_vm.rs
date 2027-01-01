@@ -15,8 +15,8 @@
 //!   point arithmetic and conversions, including the non-trapping float-to-int conversions.
 //!   NaNs aren't canonicalized, which Wasm allows: the bits of a NaN produced by an arithmetic
 //!   instruction depend on the architecture.
-//! - At most one linear memory, with explicit bounds checks, including `memory.copy` and
-//!   `memory.fill` but not the other bulk memory instructions.
+//! - At most one linear memory, with explicit bounds checks, including `memory.copy`,
+//!   `memory.fill`, `memory.init`, and `data.drop`. Data segments can be active or passive.
 //! - Shared memories and all the atomic instructions. See below.
 //! - Any number of non-imported `funcref` tables, initialized by active element segments and
 //!   only accessible through `call_indirect`. As no instruction can modify them, their content
@@ -332,6 +332,8 @@ struct VmCtx {
     values: *mut u64,
     /// Each table of the module. Points to the `table_infos` field of the [`Module`].
     tables: *const TableInfo,
+    /// Each data segment of the module. Points to the `_data_segments` field of the [`Instance`].
+    data_segments: *mut DataSegmentInfo,
     /// Address of each compiled function, indexed by function index. Points to the
     /// `func_addrs` field of the [`Module`].
     func_addrs: *const u64,
@@ -359,6 +361,16 @@ struct TableInfo {
     /// Pointer to the first element of the table.
     base: *const TableEntry,
     /// Number of elements of the table.
+    len: u64,
+}
+
+/// Location and size of a data segment, accessed by the compiled code.
+#[repr(C)]
+struct DataSegmentInfo {
+    /// Pointer to the first byte of the segment. Points to the `data` field of the [`Module`].
+    base: *const u8,
+    /// Size in bytes of the segment. Set to 0 when the segment is dropped, which is always the case
+    /// of active segments.
     len: u64,
 }
 
@@ -469,8 +481,9 @@ pub struct Module<TCodeAlloc: Allocator> {
     /// imported functions that haven't been compiled. Pointed to by the `func_addrs` field of
     /// the [`VmCtx`]s.
     func_addrs: Vec<u64>,
-    /// Active data segments: (offset in memory, bytes).
-    data: Vec<(u32, Vec<u8>)>,
+    /// Data segments: (offset in memory, bytes). The offset is `None` if the segment is passive.
+    /// Pointed to by the [`DataSegmentInfo`]s.
+    data: Vec<(Option<u32>, Vec<u8>)>,
     /// Number of `u64` slots of the buffer used to pass parameters and results.
     values_len: usize,
 }
@@ -578,18 +591,17 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                 Payload::DataSection(reader) => {
                     for segment in reader {
                         let segment = segment?;
-                        match segment.kind {
-                            wasmparser::DataKind::Active {
-                                memory_index: 0,
-                                offset_expr,
-                            } => {
+                        // The validator checks that the memory exists, and there is at most one.
+                        let offset = match segment.kind {
+                            wasmparser::DataKind::Active { offset_expr, .. } => {
                                 let Value::I32(offset) = eval_const_expr(&offset_expr)? else {
                                     return Err(Error::Unsupported("data segment offset"));
                                 };
-                                data.push((offset as u32, segment.data.to_vec()));
+                                Some(offset.cast_unsigned())
                             }
-                            _ => return Err(Error::Unsupported("passive data segment")),
-                        }
+                            wasmparser::DataKind::Passive => None,
+                        };
+                        data.push((offset, segment.data.to_vec()));
                     }
                 }
                 Payload::ImportSection(reader) => {
@@ -830,7 +842,7 @@ pub struct Compilation<'a, TCodeAlloc: Allocator> {
     /// See [`Module::globals`].
     globals: Vec<Value>,
     /// See [`Module::data`].
-    data: Vec<(u32, Vec<u8>)>,
+    data: Vec<(Option<u32>, Vec<u8>)>,
     /// See [`Module::values_len`].
     values_len: usize,
 }
@@ -1614,6 +1626,7 @@ pub struct Instance<
     memory: InstanceMemory<TMemAlloc>,
     // These fields are accessed through raw pointers in `vmctx`.
     _globals: Vec<u64>,
+    _data_segments: Vec<DataSegmentInfo>,
     _values: Vec<u64>,
     _code_alloc: PhantomData<TCodeAlloc>,
 }
@@ -1684,9 +1697,13 @@ impl<
                 usize::try_from(mem_len).unwrap_or_else(|_| unreachable!()),
             )
         };
-        for (offset, bytes) in &module_ref.data {
+        for (offset, bytes) in module_ref
+            .data
+            .iter()
+            .filter_map(|(offset, bytes)| offset.map(|offset| (offset, bytes)))
+        {
             // The validator doesn't check that data segments fit in the memory.
-            let Some(dest) = usize::try_from(*offset)
+            let Some(dest) = usize::try_from(offset)
                 .ok()
                 .and_then(|start| memory_slice.get_mut(start..)?.get_mut(..bytes.len()))
             else {
@@ -1763,6 +1780,20 @@ impl<
 
         let mut values = vec![0u64; module_ref.values_len];
 
+        // Active segments are dropped once the memory has been initialized.
+        let mut data_segments = module_ref
+            .data
+            .iter()
+            .map(|(offset, bytes)| DataSegmentInfo {
+                base: bytes.as_ptr(),
+                len: if offset.is_none() {
+                    u64::try_from(bytes.len()).unwrap_or_else(|_| unreachable!())
+                } else {
+                    0
+                },
+            })
+            .collect::<Vec<DataSegmentInfo>>();
+
         let vmctx = Box::into_raw(Box::new(VmCtx {
             mem_base,
             mem_len,
@@ -1775,6 +1806,7 @@ impl<
             globals: globals.as_mut_ptr(),
             values: values.as_mut_ptr(),
             tables: module_ref.table_infos.as_ptr(),
+            data_segments: data_segments.as_mut_ptr(),
             func_addrs: module_ref.func_addrs.as_ptr(),
             stack_base: stack.as_mut_ptr(),
             // The size in bytes of a slice always fits in an `isize`.
@@ -1793,6 +1825,7 @@ impl<
             stack,
             memory,
             _globals: globals,
+            _data_segments: data_segments,
             _values: values,
             _code_alloc: PhantomData,
         }
@@ -2979,6 +3012,15 @@ impl<'a> Translator<'a> {
         self.builder.ins().iadd(base, addr)
     }
 
+    /// Returns the address of the [`DataSegmentInfo`] of the given data segment.
+    fn data_segment(&mut self, data_index: u32) -> ir::Value {
+        let segments = self.vmctx_load(offset_of!(VmCtx, data_segments));
+        // Can't overflow, as the module contains all the segments.
+        let offset = i64::from(data_index)
+            * i64::try_from(size_of::<DataSegmentInfo>()).unwrap_or_else(|_| unreachable!());
+        self.builder.ins().iadd_imm_u(segments, offset)
+    }
+
     fn load(
         &mut self,
         memarg: &wasmparser::MemArg,
@@ -3570,6 +3612,73 @@ impl<'a> Translator<'a> {
                     .jump(backward_header, &[BlockArg::Value(next)]);
 
                 self.builder.switch_to_block(done);
+            }
+
+            Operator::MemoryInit { data_index, .. } => {
+                let len = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let src = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let dst = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let len = self.builder.ins().uextend(i64t, len);
+                let src = self.builder.ins().uextend(i64t, src);
+                // Both ranges are checked before anything is written, as required by the
+                // specification.
+                let dst = self.mem_range(dst, len);
+                let segment = self.data_segment(data_index);
+                let segment_len = self.builder.ins().load(
+                    i64t,
+                    MemFlagsData::trusted(),
+                    segment,
+                    offset_of!(DataSegmentInfo, len) as i32,
+                );
+                // Can't overflow, as `src` and `len` both fit in 32 bits.
+                let src_end = self.builder.ins().iadd(src, len);
+                let oob = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, src_end, segment_len);
+                self.trap_if(oob, STATUS_TRAP_OUT_OF_BOUNDS);
+                let segment_base = self.builder.ins().load(
+                    i64t,
+                    MemFlagsData::trusted(),
+                    segment,
+                    offset_of!(DataSegmentInfo, base) as i32,
+                );
+                let src = self.builder.ins().iadd(segment_base, src);
+
+                // Copies one byte at a time. The segment never overlaps with the memory. The block
+                // parameter is the offset of the next byte to copy.
+                let header = self.create_block_with_params(&[i64t]);
+                let body = self.builder.create_block();
+                let done = self.builder.create_block();
+                let zero = self.builder.ins().iconst(i64t, 0);
+                self.builder.ins().jump(header, &[BlockArg::Value(zero)]);
+                self.builder.switch_to_block(header);
+                let offset = self.builder.block_params(header)[0];
+                let finished = self.builder.ins().icmp(IntCC::Equal, offset, len);
+                self.builder.ins().brif(finished, done, &[], body, &[]);
+                self.builder.switch_to_block(body);
+                let src_ptr = self.builder.ins().iadd(src, offset);
+                let byte = self
+                    .builder
+                    .ins()
+                    .uload8(i32t, MemFlagsData::new(), src_ptr, 0);
+                let dst_ptr = self.builder.ins().iadd(dst, offset);
+                self.builder
+                    .ins()
+                    .istore8(MemFlagsData::new(), byte, dst_ptr, 0);
+                let next = self.builder.ins().iadd_imm_u(offset, 1);
+                self.builder.ins().jump(header, &[BlockArg::Value(next)]);
+                self.builder.switch_to_block(done);
+            }
+            Operator::DataDrop { data_index } => {
+                let segment = self.data_segment(data_index);
+                let zero = self.builder.ins().iconst(i64t, 0);
+                self.builder.ins().store(
+                    MemFlagsData::trusted(),
+                    zero,
+                    segment,
+                    offset_of!(DataSegmentInfo, len) as i32,
+                );
             }
 
             Operator::AtomicFence => {

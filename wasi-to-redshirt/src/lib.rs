@@ -12,6 +12,7 @@
 //! - Core Wasm modules that import functions from Wasm modules whose name starts with `wasi:`,
 //!   which is how the core modules found within WASI preview 2 and later components import
 //!   their functions.
+//! - The `wasi-threads` proposal, whose only function is `wasi.thread-spawn`. See below.
 //!
 //! WASI preview 2 and later are normally distributed as components rather than core Wasm
 //! modules. Components aren't supported, as converting a component into a core Wasm module
@@ -38,7 +39,7 @@
 //!
 //! The following WASI functions are implemented without using any Redshirt interface:
 //!
-//! - `sched_yield` does nothing and returns success.
+//! - `sched_yield` returns success. It does nothing unless the program has threads. See below.
 //! - `clock_res_get` and `wasi:clocks/*.resolution` return a resolution of one nanosecond for
 //!   the realtime and monotonic clocks. `clock_res_get` returns `ENOTSUP` for the CPU time
 //!   clocks and `EINVAL` for unknown clocks.
@@ -116,6 +117,10 @@
 //!   normally handle this by copying the files.
 //! - The standard input, output, and error aren't open, and using them returns `EBADF`.
 //!
+//! The virtual filesystem isn't available if the memory of the program is shared, which is the case of
+//! programs that have threads. These functions then trap, as if [`FilesystemAccess::None`] had been
+//! passed.
+//!
 //! The rewritten module imports the `request` function of `persistent-storage` and
 //! `personal-data-access`, and the `notification` function of `persistent-storage`, even if the
 //! program only uses `/tmp`. The virtual filesystem allocates its own memory by growing the one of
@@ -123,9 +128,11 @@
 //!
 //! # Programs that use Redshirt interfaces themselves
 //!
-//! The requests sent by the replacement functions have the identifier 0, and a replacement
-//! function only returns once it has received the response to its request. A program that
-//! also sends requests by itself must thus use other identifiers than 0.
+//! The requests sent by the replacement functions have the identifier 0 if the memory of the
+//! program isn't shared. If it is shared, multiple threads can send requests at the same time, and
+//! each thread uses its own identifier, which is the bitwise negation of a multiple of 65536. In
+//! both cases, a replacement function only returns once it has received the response to its request.
+//! A program that also sends requests by itself must thus use other identifiers than these.
 //!
 //! The replacement functions only extract the responses to their own requests, with
 //! `interface.wait_for_response`. All the other messages are left for the program.
@@ -145,12 +152,65 @@
 //! Additionally, if the module exports a function named `_start`, which is what WASI programs
 //! export as their entry point, and doesn't export anything named `main`, then the function
 //! named `_start` is also exported under the name `main`, which is the entry point of
-//! Redshirt programs.
+//! Redshirt programs. This is different if the memory of the module is shared, as explained below.
+//!
+//! # Threads
 //!
 //! Programs that have multiple threads, such as the ones built for the `wasm32-wasip1-threads` target
-//! of Rust, aren't supported.
-// TODO: support them; they import their memory and call `wasi.thread-spawn`, while Redshirt starts a
-// fixed number of threads that all call `main`
+//! of Rust, import a shared memory, which the rewritten module defines instead, as Redshirt doesn't
+//! provide any memory.
+//!
+//! Redshirt starts one thread per CPU core, and each of them calls `main` with its identifier. If
+//! the memory is shared, the function named `main` that is added to the module is thus not `_start`
+//! itself, but a function that behaves as follows:
+//!
+//! - If the program doesn't import `wasi.thread-spawn`, or can't use it (see below), the thread whose
+//!   identifier is 0 calls the start function of the module, if any, then `_start`, and the other
+//!   threads return immediately.
+//! - Otherwise, all the threads that Redshirt starts execute the threads of the program. A thread of
+//!   the program that must wait lets another one use the CPU core, and can later continue on a
+//!   different core. The number of threads is consequently only limited by the memory.
+//!
+//! In order to make this possible, the rewritten module contains a scheduler, and all the functions
+//! that can directly or indirectly wait are modified so that they can save their state in memory and
+//! restore it later. This makes these functions larger and slower. The other functions aren't
+//! modified. A thread can wait in the following ways:
+//!
+//! - The `memory.atomic.wait32` and `memory.atomic.wait64` instructions.
+//! - Calling `interface.wait_for_message`, `interface.wait_for_response`, or
+//!   `interface.wait_for_interface_message`, which includes all the WASI functions that wait for a
+//!   response.
+//! - Calling `sched_yield`, which only does something if another thread is ready to run or if a
+//!   message might have to be received.
+//!
+// TODO: this limitation makes the other threads of the program unresponsive during long calculations
+//! A thread is never interrupted while it is calculating. If there are as many threads calculating
+//! as there are CPU cores, the other threads only continue once one of them waits or ends.
+//!
+//! The first thing that a thread does is to call the start function of the module, if any. The
+//! mutable globals are saved and restored together with the state of the thread, and each new thread
+//! starts with their initial values. When `_start` returns, the program traps, as this is the only way
+//! to also end the other threads.
+//!
+//! The scheduler uses the `timer` interface, even if the program doesn't use any clock. The requests
+//! that it sends always have an identifier superior or equal to 65536. The program must only use
+//! identifiers inferior to 65536, as the scheduler could otherwise receive its responses.
+//!
+//! 20 pages are added at the end of the initial memory of the module. The program must thus not
+//! consider that all the memory that initially exists belongs to it, but only the memory before the
+//! initial size that the linker has written in the module, which is what the C library of WASI does.
+//! Additionally, each thread grows the memory by 19 pages, which are reused after it has ended. A
+//! thread whose state takes more than 1 MiB when it waits traps.
+//!
+//! `wasi.thread-spawn` fails if there isn't enough memory. It always fails if the module doesn't have
+//! exactly one memory, if this memory isn't a shared 32-bit memory or has an initial size of more than
+//! 65516 pages, if `_start` or `wasi_thread_start` aren't exported with the expected signature, or if
+//! the module exports something named `main`.
+//!
+//! [`rewrite`] returns [`Error::UnsupportedThreadedFunction`] if a function that must be modified
+//! uses exceptions, tail calls, or references.
+//!
+//! # Custom sections
 //!
 //! Custom sections other than `name`, `producers`, and `target_features` are removed, as
 //! they might refer to function indices or code offsets that are no longer valid (for
@@ -174,6 +234,7 @@ mod realtime_clock_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
 }
 
+mod threads;
 mod timer_interface {
     interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
 }
@@ -246,8 +307,13 @@ pub fn rewrite(
     let mut func_types = Vec::<Option<wasmparser::FuncType>>::new();
     // For each function index, the index of its type.
     let mut functions_types_indices = Vec::new();
-    // `Some(true)` if the first memory of the module is a 64-bit memory.
-    let mut first_memory_is_64 = None;
+    // Type of all the memories of the module, imported then defined.
+    let mut memories = Vec::<wasmparser::MemoryType>::new();
+    let mut num_imported_memories = 0u32;
+    // Function index of the start function.
+    let mut start_function = None;
+    // Function index of the export named `wasi_thread_start`.
+    let mut thread_start_export = None;
     // Function index of the export named `cabi_realloc`.
     let mut cabi_realloc_export = None;
     // Number of globals of the module, imported or defined.
@@ -261,7 +327,8 @@ pub fn rewrite(
                     let import = import.map_err(Error::InvalidWasm)?;
                     let is_wasi = import.module == "wasi_snapshot_preview1"
                         || import.module == "wasi_unstable"
-                        || import.module.starts_with("wasi:");
+                        || import.module.starts_with("wasi:")
+                        || (import.module == "wasi" && import.name == "thread-spawn");
                     match (import.ty, is_wasi) {
                         (
                             wasmparser::TypeRef::Func(type_index)
@@ -297,7 +364,8 @@ pub fn rewrite(
                             functions_types_indices.push(type_index);
                         }
                         (wasmparser::TypeRef::Memory(ty), false) => {
-                            first_memory_is_64.get_or_insert(ty.memory64);
+                            memories.push(ty);
+                            num_imported_memories += 1;
                         }
                         (wasmparser::TypeRef::Global(_), false) => {
                             num_globals += 1;
@@ -339,15 +407,19 @@ pub fn rewrite(
             }
             wasmparser::Payload::MemorySection(section) => {
                 for memory in section {
-                    first_memory_is_64.get_or_insert(memory.map_err(Error::InvalidWasm)?.memory64);
+                    memories.push(memory.map_err(Error::InvalidWasm)?);
                 }
             }
+            wasmparser::Payload::StartSection { func, .. } => start_function = Some(func),
             wasmparser::Payload::ExportSection(section) => {
                 for export in section {
                     let export = export.map_err(Error::InvalidWasm)?;
                     match (export.name, export.kind) {
                         ("_start", wasmparser::ExternalKind::Func) => {
                             start_export = Some(export.index);
+                        }
+                        ("wasi_thread_start", wasmparser::ExternalKind::Func) => {
+                            thread_start_export = Some(export.index);
                         }
                         ("main", _) => has_main_export = true,
                         ("cabi_realloc", wasmparser::ExternalKind::Func) => {
@@ -364,7 +436,10 @@ pub fn rewrite(
     // Determine which Redshirt interfaces the replacement functions use. The patterns below
     // must match the ones used when generating the replacement functions. All these functions
     // need a 32-bit linear memory, as messages are written to and read from it.
-    let has_memory32 = first_memory_is_64 == Some(false);
+    let has_memory32 = memories.first().is_some_and(|memory| !memory.memory64);
+    let has_shared_memory32 = memories
+        .first()
+        .is_some_and(|memory| !memory.memory64 && memory.shared);
     let mut uses_timer = false;
     let mut uses_realtime_clock = false;
     let mut uses_random = false;
@@ -425,9 +500,52 @@ pub fn rewrite(
     }
     let uses_interfaces = uses_timer || uses_realtime_clock || uses_random;
 
+    // Exports that are functions with the expected signature.
+    let [checked_start_export, thread_start_export] = [
+        (start_export, &[][..]),
+        (
+            thread_start_export,
+            &[wasmparser::ValType::I32, wasmparser::ValType::I32][..],
+        ),
+    ]
+    .map(|(export, expected_params)| {
+        export.filter(|function_index| {
+            // The module has been validated, so all the indices are in range.
+            let func_type = usize::try_from(*function_index)
+                .ok()
+                .and_then(|function_index| functions_types_indices.get(function_index))
+                .and_then(|type_index| usize::try_from(*type_index).ok())
+                .and_then(|type_index| func_types.get(type_index))
+                .and_then(Option::as_ref)
+                .unwrap_or_else(|| unreachable!());
+            func_type.params() == expected_params && func_type.results().is_empty()
+        })
+    });
+
+    // If `Some`, a `main` function that calls this function on the main thread must be generated,
+    // either here or by the scheduler.
+    let multithreaded_start =
+        checked_start_export.filter(|_| has_shared_memory32 && !has_main_export);
+    // If `true`, the module must be passed to `threads::add_scheduler` after having been rewritten.
+    let use_scheduler = matches!(memories[..], [memory] if memory.initial <= 65536 - 20)
+        && multithreaded_start.is_some()
+        && thread_start_export.is_some()
+        && wasi_imports
+            .iter()
+            .any(|import| import.normalized_module == "wasi" && import.name == "thread-spawn");
+    // Memory that the module imports and that must be defined by the rewritten module instead. The
+    // indices of the memories only stay the same if there isn't any other imported memory.
+    let memory_to_define = memories
+        .first()
+        .copied()
+        .filter(|memory| memory.shared && num_imported_memories == 1);
+
     // Programs that don't have any function that accepts a path can't open any file. In particular,
     // almost all programs import `fd_write` in order to write to the standard output.
+    // TODO: support programs whose memory is shared. All the threads must then use the same virtual
+    // filesystem, whose globals must thus be in memory, and only one thread at a time must use it
     let filesystem = if has_memory32
+        && !has_shared_memory32
         && filesystem_access == FilesystemAccess::PersonalData
         && wasi_imports.iter().any(|import| {
             import.normalized_module == "wasi_snapshot_preview1"
@@ -456,8 +574,14 @@ pub fn rewrite(
     let timer_request_import = wait_for_response_import + u32::from(uses_interfaces);
     let realtime_clock_request_import = timer_request_import + u32::from(uses_timer);
     let random_request_import = realtime_clock_request_import + u32::from(uses_realtime_clock);
-    let filesystem_first_import = random_request_import + u32::from(uses_random);
-    let num_added_imports = filesystem_first_import
+    // The functions provided by `threads::add_scheduler`.
+    let spawn_import = random_request_import + u32::from(uses_random);
+    let yield_import = spawn_import + 1;
+    let thread_scratch_import = spawn_import + 2;
+    // The virtual filesystem and the scheduler are never used at the same time.
+    let filesystem_first_import = spawn_import;
+    let num_added_imports = spawn_import
+        + if use_scheduler { 3 } else { 0 }
         + filesystem
             .as_ref()
             .map_or(0, |filesystem| filesystem.num_added_imports())
@@ -494,6 +618,10 @@ pub fn rewrite(
         next_replacement
     };
 
+    // Only added if `multithreaded_start` is `Some` and `use_scheduler` is `false`, in which case the
+    // virtual filesystem isn't used.
+    let main_function = filesystem_first_function;
+
     // Types added to the rewritten module, placed after the existing ones.
     let num_types = u32::try_from(func_types.len()).unwrap_or_else(|_| unreachable!());
     let request_type = num_types;
@@ -502,11 +630,21 @@ pub fn rewrite(
     let i32_to_i64_type = num_types + 3;
     let void_to_i64_type = num_types + 4;
     let i64_to_void_type = num_types + 5;
-    let filesystem_first_type = num_types + if uses_interfaces { 6 } else { 0 };
+    // Only added if `main_function` is.
+    let main_type = num_types + if uses_interfaces { 6 } else { 0 };
+    // Only added if `use_scheduler` is `true`.
+    let spawn_type = main_type;
+    let yield_type = main_type + 1;
+    // The virtual filesystem is never used if one of the types above is added.
+    let filesystem_first_type = main_type;
 
     // Index of the global that holds the address of the scratch buffer, added after the
     // existing globals if `uses_interfaces` is `true`.
     let scratch_global = num_globals;
+    // Parameter to pass to `write_request_id`.
+    let request_id_global = has_shared_memory32.then_some(scratch_global);
+    // Size of the CBOR encoding of the identifiers of the requests.
+    let request_id_len = if has_shared_memory32 { 5 } else { 1 };
     let filesystem_first_global = num_globals + u32::from(uses_interfaces);
 
     // Generate the body of each replacement function.
@@ -633,8 +771,12 @@ pub fn rewrite(
             cabi_realloc,
         ) {
             ("wasi_snapshot_preview1", "sched_yield", [], [wasmparser::ValType::I32], _, _) => {
-                // Success.
-                instructions.i32_const(0);
+                if use_scheduler {
+                    instructions.call(yield_import);
+                } else {
+                    // Success.
+                    instructions.i32_const(0);
+                }
             }
             (
                 "wasi_snapshot_preview1",
@@ -1232,8 +1374,9 @@ pub fn rewrite(
                     .i32_store8(mem_arg(request_prefix_len))
                     .local_get(2)
                     .local_get(3)
-                    .i32_store8(mem_arg(request_prefix_len + 1))
-                    .i32_const(0)
+                    .i32_store8(mem_arg(request_prefix_len + 1));
+                write_request_id(&mut instructions, request_id_global);
+                instructions
                     .local_get(2)
                     .i32_const(i32::try_from(request.len()).unwrap_or_else(|_| unreachable!()))
                     .call(random_request_import)
@@ -1275,6 +1418,23 @@ pub fn rewrite(
                     // Success.
                     .i32_const(0);
             }
+            (
+                "wasi",
+                "thread-spawn",
+                [wasmparser::ValType::I32],
+                [wasmparser::ValType::I32],
+                _,
+                _,
+            ) => {
+                // The parameter is an opaque value to pass to `wasi_thread_start`. Returns the
+                // identifier of the new thread, between 1 and 0x1fffffff, or a negative value on
+                // failure.
+                if use_scheduler {
+                    instructions.local_get(0).call(spawn_import);
+                } else {
+                    instructions.i32_const(-1);
+                }
+            }
             _ => {
                 if let Some(filesystem) = &filesystem
                     && module == "wasi_snapshot_preview1"
@@ -1303,12 +1463,13 @@ pub fn rewrite(
     // Generate the functions, types, and imports that the replacement functions use in order
     // to send requests on Redshirt interfaces.
     //
-    // Requests are sent with the identifier 0. As WASI programs are single-threaded, only one
-    // of these requests is ever in progress.
+    // Requests are sent with the identifier written by `write_request_id`. Each thread only ever has
+    // one of these requests in progress.
     //
     // Requests are written to and responses read from a 128 kiB scratch buffer, allocated at the
-    // end of the linear memory the first time it is needed. Requests are written at the start
-    // of the buffer, and messages are received at offset 16.
+    // end of the linear memory the first time it is needed. Each thread has its own, as each thread
+    // has its own globals. If the scheduler is used, it provides the buffer instead. Requests are
+    // written at the start of the buffer, and messages are received at offset 16.
     let mut added_types = Vec::new();
     let mut added_globals = Vec::new();
     let mut added_imports = Vec::new();
@@ -1381,48 +1542,52 @@ pub fn rewrite(
         // someone else, which isn't great; find a mechanism that doesn't modify the layout of
         // the memory of the program
         let mut function = wasm_encoder::Function::new([]);
-        function
-            .instructions()
-            .global_get(scratch_global)
-            .i32_const(-1)
-            .i32_eq()
-            .if_(wasm_encoder::BlockType::Empty)
-            .i32_const(2)
-            .memory_grow(0)
-            .global_set(scratch_global)
-            .global_get(scratch_global)
-            .i32_const(-1)
-            .i32_eq()
-            .if_(wasm_encoder::BlockType::Empty)
-            .unreachable()
-            .end()
-            .global_get(scratch_global)
-            .i32_const(16)
-            .i32_shl()
-            .global_set(scratch_global)
-            .end()
-            .global_get(scratch_global)
-            .end();
+        let mut instructions = function.instructions();
+        if use_scheduler {
+            instructions
+                .call(thread_scratch_import)
+                .global_set(scratch_global);
+        } else {
+            instructions
+                .global_get(scratch_global)
+                .i32_const(-1)
+                .i32_eq()
+                .if_(wasm_encoder::BlockType::Empty)
+                .i32_const(2)
+                .memory_grow(0)
+                .global_set(scratch_global)
+                .global_get(scratch_global)
+                .i32_const(-1)
+                .i32_eq()
+                .if_(wasm_encoder::BlockType::Empty)
+                .unreachable()
+                .end()
+                .global_get(scratch_global)
+                .i32_const(16)
+                .i32_shl()
+                .global_set(scratch_global)
+                .end();
+        }
+        instructions.global_get(scratch_global).end();
         helper_functions.push((void_to_i32_type, function));
 
-        // Waits for the response to the request with the identifier 0, and returns the
+        // Waits for the response to the request sent by the current thread, and returns the
         // address of the response in the scratch buffer. Local 0 holds the address of the
         // scratch buffer, local 1 the length of the received message, and local 2 the
         // additional information of the head of the response.
         //
         // The received message consists in the public key of the sender, always encoded in 34
         // bytes, the kind of message, always encoded in one byte, the identifier of the request,
-        // encoded as the single byte 0, and the message as a CBOR byte string.
+        // always encoded in `request_id_len` bytes, and the message as a CBOR byte string.
         let mut function = wasm_encoder::Function::new_with_locals_types([
             wasm_encoder::ValType::I32,
             wasm_encoder::ValType::I32,
             wasm_encoder::ValType::I32,
         ]);
-        function
-            .instructions()
-            .call(scratch_function)
-            .local_set(0)
-            .i32_const(0)
+        let mut instructions = function.instructions();
+        instructions.call(scratch_function).local_set(0);
+        write_request_id(&mut instructions, request_id_global);
+        instructions
             .local_get(0)
             .i32_const(16)
             .i32_add()
@@ -1448,12 +1613,14 @@ pub fn rewrite(
             // Skip the head of the byte string. Its argument, if not in the additional
             // information, is 1, 2, or 4 bytes.
             .local_get(0)
-            .i32_load8_u(mem_arg(16 + 36))
+            .i32_load8_u(mem_arg(16 + 35 + request_id_len))
             .i32_const(0x1f)
             .i32_and()
             .local_set(2)
             .local_get(0)
-            .i32_const(16 + 36 + 1)
+            .i32_const(
+                i32::try_from(16 + 35 + request_id_len + 1).unwrap_or_else(|_| unreachable!()),
+            )
             .i32_add()
             .local_get(2)
             .i32_const(24)
@@ -1595,8 +1762,8 @@ pub fn rewrite(
             let mut instructions = function.instructions();
             instructions.call(scratch_function).local_set(0);
             write_bytes(&mut instructions, 0, 0, &request);
+            write_request_id(&mut instructions, request_id_global);
             instructions
-                .i32_const(0)
                 .local_get(0)
                 .i32_const(i32::try_from(request.len()).unwrap_or_else(|_| unreachable!()))
                 .call(request_import)
@@ -1662,8 +1829,8 @@ pub fn rewrite(
                         u64::try_from(offset).unwrap_or_else(|_| unreachable!()),
                     ));
             }
+            write_request_id(&mut instructions, request_id_global);
             instructions
-                .i32_const(0)
                 .local_get(1)
                 .i32_const(i32::try_from(request.len()).unwrap_or_else(|_| unreachable!()))
                 .call(timer_request_import)
@@ -1673,6 +1840,18 @@ pub fn rewrite(
             instructions.end();
             helper_functions.push((i64_to_void_type, function));
         }
+    }
+
+    if use_scheduler {
+        added_types.extend([
+            wasm_encoder::FuncType::new([wasm_encoder::ValType::I32], [wasm_encoder::ValType::I32]),
+            wasm_encoder::FuncType::new([], [wasm_encoder::ValType::I32]),
+        ]);
+        added_imports.extend([
+            (String::from("redshirt-threads"), "spawn", spawn_type),
+            (String::from("redshirt-threads"), "yield", yield_type),
+            (String::from("redshirt-threads"), "scratch", yield_type),
+        ]);
     }
 
     let mut added_table = None;
@@ -1703,20 +1882,84 @@ pub fn rewrite(
         helper_functions,
         added_globals,
         global_section_emitted: false,
+        memory_to_define,
+        memory_section_emitted: false,
+        main_export: if use_scheduler {
+            None
+        } else if multithreaded_start.is_some() {
+            Some(main_function)
+        } else {
+            start_export.filter(|_| !has_main_export).map(|start| {
+                usize::try_from(start)
+                    .ok()
+                    .and_then(|start| function_indices.get(start))
+                    .copied()
+                    .unwrap_or_else(|| unreachable!())
+            })
+        },
         added_table,
         table_section_emitted: false,
         element_section_emitted: false,
         function_indices,
-        main_export: start_export.filter(|_| !has_main_export),
         function_section_emitted: false,
         code_section_emitted: false,
     };
+
+    // Generate the `main` function if the memory is shared and the scheduler doesn't do it. The parameter is the identifier of the
+    // thread started by Redshirt.
+    if let Some(start) = multithreaded_start.filter(|_| !use_scheduler) {
+        rewriter.added_types.push(wasm_encoder::FuncType::new(
+            [wasm_encoder::ValType::I32],
+            [],
+        ));
+
+        let start = rewriter.function_index(start).map_err(Error::Reencode)?;
+        let start_function = start_function
+            .map(|function| rewriter.function_index(function))
+            .transpose()
+            .map_err(Error::Reencode)?;
+
+        let mut function = wasm_encoder::Function::new([]);
+        let mut instructions = function.instructions();
+        instructions
+            .local_get(0)
+            .i32_eqz()
+            .if_(wasm_encoder::BlockType::Empty);
+        if let Some(start_function) = start_function {
+            instructions.call(start_function);
+        }
+        instructions.call(start).end().end();
+        rewriter.helper_functions.push((main_type, function));
+    }
 
     let mut module = wasm_encoder::Module::new();
     rewriter
         .parse_core_module(&mut module, wasmparser::Parser::new(0), wasm)
         .map_err(Error::Reencode)?;
-    Ok(module.finish())
+    let mut output = module.finish();
+
+    if use_scheduler {
+        return threads::add_scheduler(&output);
+    }
+
+    // The start function is called by `main`.
+    if multithreaded_start.is_some() {
+        let start_section = wasmparser::Parser::new(0)
+            .parse_all(&output)
+            .find_map(|payload| match payload {
+                Ok(wasmparser::Payload::StartSection { range, .. }) => Some(range),
+                _ => None,
+            });
+        if let Some(range) = start_section {
+            // The content of the section is a single `u32`, and is thus preceded with one byte for
+            // the identifier of the section and one byte for its size.
+            let start = usize::try_from(range.start).unwrap_or_else(|_| unreachable!()) - 2;
+            let end = usize::try_from(range.end).unwrap_or_else(|_| unreachable!());
+            output.drain(start..end);
+        }
+    }
+
+    Ok(output)
 }
 
 /// Error that can happen during [`rewrite`].
@@ -1738,6 +1981,8 @@ pub enum Error {
     /// environment variable contains `=`, or the arguments and environment variables are too
     /// large.
     InvalidArgsOrEnv,
+    /// The module creates threads, and one of its functions that can wait uses an unsupported feature.
+    UnsupportedThreadedFunction,
     /// Failed to re-encode the module.
     Reencode(reencode::Error),
 }
@@ -1751,6 +1996,11 @@ impl fmt::Display for Error {
                 write!(f, "WASI import isn't a function: {module:?}.{name:?}")
             }
             Error::InvalidArgsOrEnv => write!(f, "invalid arguments or environment variables"),
+            Error::UnsupportedThreadedFunction => write!(
+                f,
+                "a function that can wait uses features that aren't supported in combination with \
+                threads"
+            ),
             Error::Reencode(err) => write!(f, "failed to re-encode the Wasm module: {err}"),
         }
     }
@@ -1760,9 +2010,10 @@ impl core::error::Error for Error {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Error::InvalidWasm(err) => Some(err),
-            Error::Component | Error::NonFunctionWasiImport { .. } | Error::InvalidArgsOrEnv => {
-                None
-            }
+            Error::Component
+            | Error::NonFunctionWasiImport { .. }
+            | Error::InvalidArgsOrEnv
+            | Error::UnsupportedThreadedFunction => None,
             Error::Reencode(err) => Some(err),
         }
     }
@@ -1830,6 +2081,11 @@ struct Rewriter<'a> {
     added_imports: Vec<(String, &'static str, u32)>,
     /// Functions to add after the replacement functions, as type index and body.
     helper_functions: Vec<(u32, wasm_encoder::Function)>,
+    /// Memory that must be removed from the imports of the module and defined instead. It is
+    /// necessarily the first memory of the module.
+    memory_to_define: Option<wasmparser::MemoryType>,
+    /// `true` if the memory section of the rewritten module has been written.
+    memory_section_emitted: bool,
     /// Globals to add after the globals of the original module.
     added_globals: Vec<(wasm_encoder::GlobalType, wasm_encoder::ConstExpr)>,
     /// `true` if the global section of the rewritten module has been written.
@@ -1844,7 +2100,7 @@ struct Rewriter<'a> {
     /// the rewritten module.
     function_indices: Vec<u32>,
     /// If `Some`, a function export named `main` must be added for the function with this
-    /// index in the original module.
+    /// index in the rewritten module.
     main_export: Option<u32>,
     /// `true` if the function section of the rewritten module has been written.
     function_section_emitted: bool,
@@ -1879,6 +2135,11 @@ impl Reencode for Rewriter<'_> {
             {
                 continue;
             }
+            if self.memory_to_define.is_some()
+                && matches!(import.ty, wasmparser::TypeRef::Memory(_))
+            {
+                continue;
+            }
             self.parse_import(imports, import)?;
         }
         for (module, name, type_index) in &self.added_imports {
@@ -1900,6 +2161,20 @@ impl Reencode for Rewriter<'_> {
         for func_type in &self.added_types {
             types.ty().func_type(func_type);
         }
+        Ok(())
+    }
+
+    fn parse_memory_section(
+        &mut self,
+        memories: &mut wasm_encoder::MemorySection,
+        section: wasmparser::MemorySectionReader<'_>,
+    ) -> Result<(), reencode::Error> {
+        // Imported memories are always before the ones defined by the module.
+        if let Some(memory) = self.memory_to_define {
+            memories.memory(self.memory_type(memory)?);
+        }
+        reencode::utils::parse_memory_section(self, memories, section)?;
+        self.memory_section_emitted = true;
         Ok(())
     }
 
@@ -1980,8 +2255,7 @@ impl Reencode for Rewriter<'_> {
         section: wasmparser::ExportSectionReader<'_>,
     ) -> Result<(), reencode::Error> {
         reencode::utils::parse_export_section(self, exports, section)?;
-        if let Some(main_export) = self.main_export {
-            let index = self.function_index(main_export)?;
+        if let Some(index) = self.main_export {
             exports.export("main", wasm_encoder::ExportKind::Func, index);
         }
         Ok(())
@@ -2000,6 +2274,14 @@ impl Reencode for Rewriter<'_> {
         }
     }
 
+    fn parse_custom_name_subsection(
+        &mut self,
+        names: &mut wasm_encoder::NameSection,
+        section: wasmparser::Name<'_>,
+    ) -> Result<(), reencode::Error> {
+        parse_name_subsection(self, names, section)
+    }
+
     fn intersperse_section_hook(
         &mut self,
         module: &mut wasm_encoder::Module,
@@ -2007,12 +2289,10 @@ impl Reencode for Rewriter<'_> {
         before: Option<wasm_encoder::SectionId>,
     ) -> Result<(), reencode::Error> {
         // If the original module doesn't have any function or code section, they must be
-        // added in order to hold the replacement functions.
-        if self.wasi_imports.is_empty() {
-            return Ok(());
-        }
-
-        if !self.function_section_emitted
+        // added in order to hold the replacement functions. There are no other functions to add if
+        // both don't exist.
+        if !self.wasi_imports.is_empty()
+            && !self.function_section_emitted
             && !matches!(
                 before,
                 Some(
@@ -2049,6 +2329,25 @@ impl Reencode for Rewriter<'_> {
             added_table.write_table(&mut tables);
             module.section(&tables);
             self.table_section_emitted = true;
+        }
+
+        if let Some(memory) = self.memory_to_define
+            && !self.memory_section_emitted
+            && !matches!(
+                before,
+                Some(
+                    wasm_encoder::SectionId::Type
+                        | wasm_encoder::SectionId::Import
+                        | wasm_encoder::SectionId::Function
+                        | wasm_encoder::SectionId::Table
+                        | wasm_encoder::SectionId::Memory
+                )
+            )
+        {
+            let mut memories = wasm_encoder::MemorySection::new();
+            memories.memory(self.memory_type(memory)?);
+            module.section(&memories);
+            self.memory_section_emitted = true;
         }
 
         if !self.added_globals.is_empty()
@@ -2107,6 +2406,56 @@ impl Reencode for Rewriter<'_> {
 
         Ok(())
     }
+}
+
+/// Equivalent to [`reencode::utils::parse_custom_name_subsection`], but supports rewritings that change
+/// the order of the functions, as names must be sorted by function index.
+fn parse_name_subsection<T: Reencode>(
+    reencoder: &mut T,
+    names: &mut wasm_encoder::NameSection,
+    section: wasmparser::Name<'_>,
+) -> Result<(), reencode::Error<T::Error>> {
+    match section {
+        wasmparser::Name::Function(map) => {
+            let mut functions = Vec::new();
+            for naming in map {
+                let naming = naming?;
+                functions.push((reencoder.function_index(naming.index)?, naming.name));
+            }
+            functions.sort_unstable();
+            let mut map = wasm_encoder::NameMap::new();
+            for (index, name) in functions {
+                map.append(index, name);
+            }
+            names.functions(&map);
+        }
+        section @ (wasmparser::Name::Local(_) | wasmparser::Name::Label(_)) => {
+            let is_local = matches!(section, wasmparser::Name::Local(_));
+            let (wasmparser::Name::Local(map) | wasmparser::Name::Label(map)) = section else {
+                unreachable!()
+            };
+            let mut functions = Vec::new();
+            for naming in map {
+                let naming = naming?;
+                functions.push((
+                    reencoder.function_index(naming.index)?,
+                    reencode::utils::name_map(naming.names, Ok)?,
+                ));
+            }
+            functions.sort_unstable_by_key(|(index, _)| *index);
+            let mut map = wasm_encoder::IndirectNameMap::new();
+            for (index, function_names) in &functions {
+                map.append(*index, function_names);
+            }
+            if is_local {
+                names.locals(&map);
+            } else {
+                names.labels(&map);
+            }
+        }
+        section => reencode::utils::parse_custom_name_subsection(reencoder, names, section)?,
+    }
+    Ok(())
 }
 
 /// Appends to `instructions` instructions that write `bytes` in the linear memory 0, at the
@@ -2168,6 +2517,33 @@ fn mem_arg(offset: u64) -> wasm_encoder::MemArg {
         align: 0,
         target: wasm_encoder::MemArgTarget::Memory(0),
         ordering: None,
+    }
+}
+
+/// Appends to `instructions` instructions that push the identifier of the requests sent by the
+/// current thread.
+///
+/// If the memory is shared, `scratch_global` must be the global that contains the address of the
+/// scratch buffer of the thread, which must have been allocated before the instructions are executed.
+/// This address is different for each thread. The identifier is its bitwise negation, as this is
+/// unlikely to be an identifier that the program itself uses. It is always superior to 65535, and its
+/// CBOR encoding thus always has 5 bytes.
+///
+/// If the memory isn't shared, `scratch_global` must be `None`, and the identifier is always 0.
+fn write_request_id(
+    instructions: &mut wasm_encoder::InstructionSink<'_>,
+    scratch_global: Option<u32>,
+) {
+    match scratch_global {
+        Some(scratch_global) => {
+            instructions
+                .global_get(scratch_global)
+                .i32_const(-1)
+                .i32_xor();
+        }
+        None => {
+            instructions.i32_const(0);
+        }
     }
 }
 

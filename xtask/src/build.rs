@@ -123,7 +123,7 @@ pub fn build(
 
     // Document that describes the programs to start. It is generated, as the hashes of the programs
     // are only known after they have been built.
-    // `http3-test` and `p2p-bin` also use the interfaces that WASI functions are converted to.
+    // `http3-test`, `p2p-bin`, and `threads-test` also use the interfaces that WASI functions are converted to.
     // `init` starts the programs in alphabetical order, after the ones that they depend on.
     // `blitz-browser` and `doom` aren't in the list, as `compositor` starts them when the user asks for
     // it.
@@ -174,6 +174,11 @@ pub fn build(
             &[(p2p_server::HASH, "p2p-bin")][..],
         ),
         ("test", &[test::HASH][..], &[][..]),
+        (
+            "threads-test",
+            &[realtime_clock::HASH, test::HASH, timer::HASH][..],
+            &[][..],
+        ),
         ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
     ] {
         if name == "compositor" && !include_graphical {

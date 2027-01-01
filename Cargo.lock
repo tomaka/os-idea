@@ -724,12 +724,14 @@ dependencies = [
  "crossbeam-queue",
  "fnv",
  "hashbrown 0.17.1",
+ "interface-bindings",
  "libc",
  "libm",
  "program-mailbox",
  "spin",
  "syscalls",
  "target-lexicon",
+ "wasi-to-redshirt",
  "wasmparser 0.249.0",
  "wat-to-wasm",
 ]
@@ -2214,7 +2216,10 @@ name = "wasi-to-redshirt"
 version = "0.1.0"
 dependencies = [
  "arbitrary",
+ "fnv",
+ "hashbrown 0.17.1",
  "interface-bindings",
+ "program-mailbox",
  "wasm-encoder 0.263.0",
  "wasm-smith",
  "wasmi",

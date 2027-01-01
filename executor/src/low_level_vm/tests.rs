@@ -1427,6 +1427,150 @@ fn random_atomic_operations() {
     }
 }
 
+/// Executes random `memory.init` and `data.drop` instructions from multiple threads that share their
+/// memory, and compares the outcome with a simple model. Each thread drops its segments
+/// independently from the others.
+#[test]
+fn random_data_segments_operations() {
+    let wasm = wat_to_wasm::wat_to_wasm!(
+        r#"
+        (module
+          (memory 1 1 shared)
+          (data "hello world")
+          (data (i32.const 65530) "active")
+          (data "")
+          (data "0123456789abcdefghijklmnopqrstuvwxyz")
+
+          (func (export "init0") (param i32 i32 i32)
+            (memory.init 0 (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "init1") (param i32 i32 i32)
+            (memory.init 1 (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "init2") (param i32 i32 i32)
+            (memory.init 2 (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "init3") (param i32 i32 i32)
+            (memory.init 3 (local.get 0) (local.get 1) (local.get 2)))
+          (func (export "drop0") (data.drop 0))
+          (func (export "drop1") (data.drop 1))
+          (func (export "drop2") (data.drop 2))
+          (func (export "drop3") (data.drop 3)))
+        "#
+    );
+
+    let module = alloc::sync::Arc::new(
+        Mmap::read_write_exec()
+            .with_jit_write_access(|alloc| Builder::new(&wasm, alloc).build())
+            .unwrap_or_else(|err| panic!("{err}")),
+    );
+
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut num_success = 0;
+    for _ in 0..50 {
+        let first = Instance::new(
+            alloc::sync::Arc::clone(&module),
+            Box::new_in([0u64; 1024], Mmap::read_write()),
+            Mmap::read_write(),
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+        let second = first
+            .new_thread(Box::new_in([0u64; 1024], Mmap::read_write()))
+            .unwrap_or_else(|err| panic!("{err}"));
+        let mut threads = [first, second];
+
+        // Content of each segment from the point of view of each thread. Active segments are
+        // dropped when the module is instantiated.
+        let mut segments = [[
+            &b"hello world"[..],
+            &[],
+            &[],
+            &b"0123456789abcdefghijklmnopqrstuvwxyz"[..],
+        ]; 2];
+        let mut memory = vec![0u8; 65536];
+        memory[65530..].copy_from_slice(b"active");
+
+        for _ in 0..200 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            // Independent random values.
+            let [
+                thread_index,
+                segment_index,
+                drop,
+                dest,
+                dest_at_end,
+                src,
+                len,
+                extreme,
+                extreme_index,
+                extreme_offset,
+            ] = [
+                (0, 2),
+                (1, 4),
+                (3, 64),
+                (9, 40),
+                (15, 2),
+                (16, 14),
+                (20, 14),
+                (24, 16),
+                (28, 3),
+                (30, 4),
+            ]
+            .map(|(shift, max)| {
+                usize::try_from((rng >> shift) % max).unwrap_or_else(|_| unreachable!())
+            });
+            let thread = &mut threads[thread_index];
+            let segment = &mut segments[thread_index][segment_index];
+
+            if drop == 0 {
+                let name = ["drop0", "drop1", "drop2", "drop3"][segment_index];
+                assert!(matches!(
+                    thread.call(name, &[]),
+                    Ok(RunOutcome::Return(values)) if values.is_empty()
+                ));
+                *segment = &[];
+                continue;
+            }
+
+            // Often close to the limits, and sometimes extremely large.
+            let mut parameters = [dest + dest_at_end * 65500, src, len];
+            if extreme == 0 {
+                parameters[extreme_index] =
+                    usize::try_from(u32::MAX).unwrap_or_else(|_| unreachable!()) - extreme_offset;
+            }
+            let [dest, src, len] = parameters;
+            let outcome = thread.call(
+                ["init0", "init1", "init2", "init3"][segment_index],
+                &parameters.map(|parameter| {
+                    Value::I32(
+                        u32::try_from(parameter)
+                            .unwrap_or_else(|_| unreachable!())
+                            .cast_signed(),
+                    )
+                }),
+            );
+            if let (Some(source), Some(dest)) = (
+                segment.get(src..src + len),
+                memory.get_mut(dest..dest + len),
+            ) {
+                assert!(matches!(
+                    outcome,
+                    Ok(RunOutcome::Return(values)) if values.is_empty()
+                ));
+                dest.copy_from_slice(source);
+                num_success += 1;
+            } else {
+                assert!(matches!(outcome, Err(Error::Trap(Trap::OutOfBounds))));
+            }
+            for thread in &threads {
+                assert_eq!(thread.read_memory(0, 65536).as_deref(), Some(&memory[..]));
+            }
+        }
+    }
+
+    // Make sure that the test is meaningful.
+    assert!(num_success >= 500, "{num_success}");
+}
+
 /// Compiles random modules on multiple CPU cores at once, and checks that the outcome is the same as
 /// when compiling them on a single core.
 #[test]

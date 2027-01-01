@@ -5,7 +5,8 @@ use std::{fs, path::Path, path::PathBuf, process};
 /// program, as calculated by [`blob_hash::Tree`], alongside the path to its binary, in no
 /// particular order.
 ///
-/// The programs are built for the `wasm32-wasip1` target, then passed through
+/// The programs are built for the `wasm32-wasip1` target, or `wasm32-wasip1-threads` for the ones that
+/// create threads, then passed through
 /// [`wasi_to_redshirt::rewrite`] so that they use Redshirt interfaces instead of WASI. The
 /// returned paths and hashes are the ones of the rewritten binaries, which are written to the
 /// `target/redshirt` directory of the workspace.
@@ -27,17 +28,33 @@ pub fn build_wasm_programs_unordered(
     bar.set_prefix("Wasm programs");
     bar.enable_steady_tick(core::time::Duration::from_millis(100));
 
-    let status = cargo::run(
-        multi,
-        &bar,
-        process::Command::new(env!("CARGO"))
-            .current_dir(&workspace_dir)
-            .args(["build", "--release", "--workspace"])
-            .args(["--target", "wasm32-wasip1"]),
-    );
-    if !status.success() {
-        bar.abandon_with_message("failed");
-        panic!("cargo build of the Wasm programs failed");
+    for args in [
+        &[
+            "--workspace",
+            "--exclude",
+            "threads-test",
+            "--target",
+            "wasm32-wasip1",
+        ][..],
+        &[
+            "--package",
+            "threads-test",
+            "--target",
+            "wasm32-wasip1-threads",
+        ][..],
+    ] {
+        let status = cargo::run(
+            multi,
+            &bar,
+            process::Command::new(env!("CARGO"))
+                .current_dir(&workspace_dir)
+                .args(["build", "--release"])
+                .args(args),
+        );
+        if !status.success() {
+            bar.abandon_with_message("failed");
+            panic!("cargo build of the Wasm programs failed");
+        }
     }
 
     let output_dir = workspace_dir.join("target").join("redshirt");
@@ -58,6 +75,7 @@ pub fn build_wasm_programs_unordered(
         "personal-data-access-granting",
         "tcp-denied",
         "test",
+        "threads-test",
         "udp-denied",
         "udp-test",
         // Must be after all the programs that its menu contains.
@@ -69,7 +87,11 @@ pub fn build_wasm_programs_unordered(
     for program_name in programs {
         let wasi_path = workspace_dir
             .join("target")
-            .join("wasm32-wasip1")
+            .join(if program_name == "threads-test" {
+                "wasm32-wasip1-threads"
+            } else {
+                "wasm32-wasip1"
+            })
             .join("release")
             .join(format!("{program_name}.wasm"));
         let wasi_wasm = fs::read(&wasi_path)
