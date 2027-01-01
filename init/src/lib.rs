@@ -371,8 +371,20 @@ pub fn run() -> ! {
                 }
             )
         });
+    // Keys used for the compilation cache. Never written anywhere. The first one is the secret key of a
+    // second identity of `init`, and the second one authenticates the content of the cache.
+    let [cache_user_secret_key, artifacts_key] = [(); 2].map(|()| {
+        let mut key = [0u8; 32];
+        // SAFETY: `key` is a valid writable buffer of the given length.
+        unsafe { syscalls::syscall!(syscalls::Sysno::getrandom, key.as_mut_ptr(), key.len(), 0) }
+            .unwrap_or_else(|err| panic!("getrandom failed: {err}"));
+        key
+    });
     let mut programs = programs::Programs::new(
         x25519_dalek::PublicKey::from(&secret_key).to_bytes(),
+        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(cache_user_secret_key))
+            .to_bytes(),
+        artifacts_key,
         &startup_programs,
     );
 

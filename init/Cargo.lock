@@ -440,6 +440,7 @@ version = "0.1.0"
 dependencies = [
  "allocator-api2 0.4.0",
  "atomicbox",
+ "blake3",
  "drm",
  "executor",
  "fnv",

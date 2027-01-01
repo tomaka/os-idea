@@ -1,6 +1,9 @@
 #![cfg(test)]
 
-use super::{Builder, CompilationBuffers, Error, Instance, Module, RunOutcome, Trap, Value};
+use super::{
+    Builder, CompilationBuffers, CompiledFunction, Error, Instance, Module, Reloc, RelocTarget,
+    RunOutcome, Trap, Value,
+};
 use crate::test_alloc_mmap::Mmap;
 
 #[test]
@@ -1578,6 +1581,7 @@ fn random_parallel_compilation() {
     // State of the xorshift random number generator.
     let mut rng = 0x2545_f491_4f6c_dd1du64;
     let mut num_errors = 0;
+    let mut num_imported = 0;
     // The buffers are reused between modules, including after an error.
     let mut buffers = [const { None::<CompilationBuffers> }; 8];
 
@@ -1589,6 +1593,7 @@ fn random_parallel_compilation() {
         // Function whose body is invalid, if any.
         let invalid = usize::try_from((rng >> 8) % 100).unwrap_or_else(|_| unreachable!());
         let num_threads = 1 + usize::try_from((rng >> 32) % 8).unwrap_or_else(|_| unreachable!());
+        let random_export = (rng >> 40) % 4;
 
         // Each function adds multiple small constants, then optionally adds the value returned by one
         // of the functions that follow it. Generated from the last to the first.
@@ -1649,7 +1654,7 @@ fn random_parallel_compilation() {
 
         let expected = Mmap::read_write_exec()
             .with_jit_write_access(|alloc| Builder::new(&wasm, alloc).build());
-        let compilation = Builder::new(&wasm, Mmap::read_write_exec())
+        let mut compilation = Builder::new(&wasm, Mmap::read_write_exec())
             .prepare()
             .unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(
@@ -1670,6 +1675,63 @@ fn random_parallel_compilation() {
                 });
             }
         });
+        // Most of the time, export the code then import it in another compilation.
+        let mut exported = None;
+        if random_export != 0 {
+            exported = compilation.export_code();
+            assert_eq!(exported.is_none(), invalid < num_functions);
+        }
+        if let Some(code) = &exported {
+            let mut imported = Builder::new(&wasm, Mmap::read_write_exec())
+                .prepare()
+                .unwrap_or_else(|err| panic!("{err}"));
+            // The functions that have already been compiled are discarded.
+            for _ in 0..random_export {
+                imported.compile_next(buffers[0].get_or_insert_with(CompilationBuffers::new));
+            }
+            // SAFETY: the code comes from the same module.
+            unsafe { imported.import_code(code) };
+            assert!(!imported.compile_next(buffers[0].get_or_insert_with(CompilationBuffers::new)));
+            assert!(imported.export_code().as_ref() == Some(code));
+
+            // The relocations below aren't generated on all the architectures.
+            let fake_relocs = [
+                Reloc::X86CallPCRel4,
+                Reloc::X86PCRel4,
+                Reloc::Arm64Call,
+                Reloc::RiscvCallPlt,
+                Reloc::Abs8,
+            ]
+            .map(|kind| (7, kind, RelocTarget::Host(u64::MAX - 3), -4));
+            compilation.compiled.push(CompiledFunction {
+                name: (u32::MAX, 5),
+                code: vec![1, 2, 3],
+                relocs: fake_relocs.into(),
+            });
+            let with_fake = compilation.export_code().unwrap_or_else(|| panic!());
+            assert!(with_fake.starts_with(code));
+            // SAFETY: the module is never built.
+            unsafe { compilation.import_code(&with_fake) };
+            assert!(compilation.export_code() == Some(with_fake));
+            let Some(fake) = compilation.compiled.into_iter().last() else {
+                panic!()
+            };
+            assert_eq!((fake.name, &fake.code[..]), ((u32::MAX, 5), &[1, 2, 3][..]));
+            for (reloc, expected) in fake.relocs.iter().zip([
+                Reloc::X86CallPCRel4,
+                Reloc::X86PCRel4,
+                Reloc::Arm64Call,
+                Reloc::RiscvCallPlt,
+                Reloc::Abs8,
+            ]) {
+                assert_eq!((reloc.0, reloc.1, reloc.3), (7, expected, -4));
+                assert!(matches!(reloc.2, RelocTarget::Host(addr) if addr == u64::MAX - 3));
+            }
+            assert_eq!(fake.relocs.len(), 5);
+
+            compilation = imported;
+            num_imported += 1;
+        }
         let module = Mmap::read_write_exec().with_jit_write_access(|_| compilation.finish());
 
         let (expected, module) = match (expected, module) {
@@ -1706,6 +1768,7 @@ fn random_parallel_compilation() {
     }
 
     assert!((5..25).contains(&num_errors), "{num_errors}");
+    assert!(num_imported >= 5, "{num_imported}");
 }
 
 /// Compiles random functions twice, once with calls to a function that does nothing, and once with
