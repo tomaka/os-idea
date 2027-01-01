@@ -493,10 +493,10 @@ index c5ca178e8..083872da8 100644
  pub mod http_loader;
 diff --git a/components/net/redshirt_tcp.rs b/components/net/redshirt_tcp.rs
 new file mode 100644
-index 000000000..535a1fd1d
+index 000000000..cdfbc0c77
 --- /dev/null
 +++ b/components/net/redshirt_tcp.rs
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,452 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -523,11 +523,14 @@ index 000000000..535a1fd1d
 +use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 +
 +mod bindings {
++    interface_bindings::interface_bindings!(
++        "../../third_party/redshirt/root/interfaces/machine-id-public.cddl"
++    );
 +    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/tcp.cddl");
 +    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/udp.cddl");
 +}
 +
-+use bindings::{tcp, udp};
++use bindings::{machine_id_public, tcp, udp};
 +
 +/// DNS resolvers, which are queried in turn.
 +// TODO: obtain the resolvers from the system instead.
@@ -727,7 +730,28 @@ index 000000000..535a1fd1d
 +        let query = encode_dns_query(query_id, host).ok_or_else(not_found)?;
 +
 +        let id = RequestId::allocate();
-+        udp::emit_bind_any_request_with_id(id.get(), &udp::BindAnyRequest { tag: () });
++        // The port belongs to the machine that the program runs on.
++        machine_id_public::emit_public_key_request_with_id(
++            id.get(),
++            &machine_id_public::PublicKeyRequest { tag: () },
++        );
++        let response = kernel_bindings::next_response(id.get()).map_err(|_| {
++            io::Error::other("the handler of the `machine-id-public` interface has terminated")
++        })?;
++        let Ok(machine_id_public::PublicKeyResponse {
++            public_key: machine_public_key,
++            ..
++        }) = machine_id_public::PublicKeyResponse::decode(&response)
++        else {
++            return Err(io::Error::other("invalid response from `machine-id-public`"));
++        };
++        udp::emit_bind_any_request_with_id(
++            id.get(),
++            &udp::BindAnyRequest {
++                tag: (),
++                machine_public_key,
++            },
++        );
 +        let response = kernel_bindings::next_response(id.get())
 +            .map_err(|_| io::Error::other("the handler of the `udp` interface has terminated"))?;
 +        let Ok(udp::BindAnyResponse::BoundAny(bound)) = udp::BindAnyResponse::decode(&response)
