@@ -198,7 +198,16 @@
 //! the module exports something named `main`.
 //!
 //! [`rewrite`] returns [`Error::UnsupportedThreadedFunction`] if a function that must be modified
-//! uses exceptions, tail calls, or references.
+//! uses tail calls, references other than `exnref`, or the legacy exception handling instructions, or if
+//! the exceptions of the module contain references.
+//!
+//! # Exceptions
+//!
+//! Redshirt supports the standard exception handling instructions (`try_table`, `throw`, and
+//! `throw_ref`), but not the legacy ones (`try`, `catch`, `delegate`, etc.) that LLVM generates by
+//! default. In order to use `setjmp` and `longjmp` in a C program, pass
+//! `-mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false` when compiling, and `-lsetjmp` when
+//! linking. For C++ exceptions, pass `-fwasm-exceptions -mllvm -wasm-use-legacy-eh=false`.
 //!
 //! # Custom sections
 //!

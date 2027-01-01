@@ -1929,3 +1929,769 @@ fn random_locals_across_calls() {
     }
     assert!(num_with_many_calls > 6, "{num_with_many_calls}");
 }
+
+/// Executes random programs that throw and catch exceptions, and compares them with an interpreter.
+/// Each program is executed a second time after `wasi-to-redshirt` has added a scheduler to it, in which
+/// case the functions regularly save and restore their state, including references to exceptions.
+#[test]
+fn random_exceptions() {
+    use alloc::{collections::VecDeque, rc::Rc};
+    use wasm_encoder::{BlockType, Catch, ValType};
+
+    mod timer_interface {
+        interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cddl");
+    }
+    use timer_interface::timer;
+
+    // Each function has the local variables 0 to 5 of type `i64`, the first one being its parameter,
+    // then 6 to 8 of type `exnref`, then one `i32` and one `f64` that are only used temporarily.
+    // The tags have as values `()`, `(i64)`, `(i64, i32, f64)`, and `(i64, exnref)`.
+
+    enum Statement {
+        /// `a = b * 3 + constant`
+        Set(u32, u32, i64),
+        /// Calls the host with the value of the local variable.
+        Log(u32),
+        /// `a = a + now()`, where `a` stays on the operand stack during the call.
+        Now(u32),
+        /// `a = a + f(b)`, where `a` stays on the operand stack during the call. The boolean indicates
+        /// whether to use `call_indirect`.
+        Call(u32, u32, u32, bool),
+        /// Creates and forgets many exceptions, and keeps the last one.
+        Churn(u32, u32),
+        /// Copies a reference.
+        SetException(u32, u32),
+        /// Throws an exception with the given tag, whose values are calculated from the local variables.
+        Throw(u32, u32, u32),
+        /// Throws a reference. The first boolean indicates whether to check that it isn't null, and the
+        /// second one whether this is done by another function.
+        ThrowRef(u32, bool, bool),
+        /// `if a & 1 { break label; }`
+        BreakIf(u32, usize),
+        /// A block, or a loop if the boolean is `true`. The local variable stays on the operand stack, and
+        /// is added to itself at the end.
+        Block(bool, u32, Vec<Statement>),
+        /// The body, then the handlers, with for each of them the tag to catch if any, the local variable
+        /// where to put the reference if any, and the local variable where to put the value if any. The
+        /// first local variable is used in the same way as for blocks.
+        Try(
+            u32,
+            Vec<Statement>,
+            Vec<(Option<u32>, Option<u32>, u32, Vec<Statement>)>,
+        ),
+    }
+
+    struct Generator {
+        rng_state: u64,
+        /// Index of the function being generated. Functions only call the next ones.
+        function: u32,
+        num_functions: u32,
+        /// If `false`, the exceptions never contain references.
+        nested_exceptions: bool,
+    }
+
+    impl Generator {
+        fn random(&mut self, max: u32) -> u32 {
+            self.rng_state ^= self.rng_state << 13;
+            self.rng_state ^= self.rng_state >> 7;
+            self.rng_state ^= self.rng_state << 17;
+            u32::try_from(self.rng_state >> 32).unwrap_or_else(|_| unreachable!()) % max
+        }
+
+        /// `labels` is the number of constructs that it is possible to break out of.
+        fn statements(&mut self, labels: usize) -> Vec<Statement> {
+            let mut output = Vec::new();
+            for _ in 0..1 + self.random(6) {
+                let (a, b) = (self.random(6), self.random(6));
+                let (exception_a, exception_b) = (6 + self.random(3), 6 + self.random(3));
+                let num_tags = if self.nested_exceptions { 4 } else { 3 };
+                output.push(match self.random(20) {
+                    0..3 => Statement::Set(a, b, i64::from(self.random(100))),
+                    3 | 4 => Statement::Log(a),
+                    5 | 6 => Statement::Now(a),
+                    7..10 if self.function + 1 < self.num_functions => {
+                        let next = self.function + 1;
+                        let callee = next + self.random(self.num_functions - next);
+                        Statement::Call(a, callee, b, self.random(2) == 0)
+                    }
+                    10 if self.random(4) == 0 => Statement::Churn(exception_a, a),
+                    11 => Statement::SetException(exception_a, exception_b),
+                    // Exceptions that are necessarily thrown to the caller must be rare.
+                    12 if labels != 0 || self.random(8) == 0 => {
+                        Statement::Throw(self.random(num_tags), a, exception_a)
+                    }
+                    13 if labels != 0 || self.random(8) == 0 => {
+                        Statement::ThrowRef(exception_a, self.random(30) != 0, self.random(2) == 0)
+                    }
+                    14 if labels != 0 => Statement::BreakIf(
+                        a,
+                        usize::try_from(self.random(4)).unwrap_or_else(|_| unreachable!()) % labels,
+                    ),
+                    15 if labels < 4 => {
+                        Statement::Block(self.random(2) == 0, a, self.statements(labels + 1))
+                    }
+                    16.. if labels < 4 => {
+                        let mut body = self.statements(labels + 1);
+                        if self.random(2) == 0 {
+                            body.push(Statement::Throw(self.random(num_tags), b, exception_b));
+                        }
+                        // Assign a local variable that only the handlers read, and overwrite it
+                        // after having called a function that might throw.
+                        let only_in_handlers = self.random(6);
+                        body.insert(0, Statement::Set(only_in_handlers, b, 1));
+                        let position = usize::try_from(self.random(3))
+                            .unwrap_or_else(|_| unreachable!())
+                            .clamp(1, body.len());
+                        let other = (only_in_handlers + 1) % 6;
+                        body.splice(
+                            position..position,
+                            [
+                                if self.random(2) == 0 {
+                                    Statement::Churn(exception_b, a)
+                                } else {
+                                    Statement::SetException(exception_b, exception_a)
+                                },
+                                Statement::Now(a),
+                                Statement::ThrowRef(exception_b, true, true),
+                                Statement::Set(only_in_handlers, other, 2),
+                            ],
+                        );
+                        let handlers = (0..self.random(4))
+                            .map(|_| {
+                                let mut handler = self.statements(labels + 1);
+                                handler.insert(0, Statement::Log(only_in_handlers));
+                                (
+                                    (self.random(4) != 0).then(|| self.random(num_tags)),
+                                    (self.random(2) == 0).then(|| 6 + self.random(3)),
+                                    self.random(6),
+                                    handler,
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        Statement::Try(a, body, handlers)
+                    }
+                    _ => continue,
+                });
+            }
+            output
+        }
+    }
+
+    struct Exception {
+        tag: u32,
+        value: i64,
+        inner: Option<Rc<Exception>>,
+    }
+
+    /// Reason why the execution doesn't continue with the next statement.
+    enum Interrupt {
+        Break(usize),
+        Return,
+        Throw(Rc<Exception>),
+        NullReference,
+    }
+
+    struct Interpreter<'a> {
+        /// Content of each function, and the local variable whose value it returns.
+        functions: &'a [(Vec<Statement>, u32)],
+        fuel: i32,
+        num_now: i64,
+        logs: Vec<i64>,
+        num_caught: usize,
+    }
+
+    impl Interpreter<'_> {
+        fn function(&mut self, index: u32, param: i64) -> Result<i64, Interrupt> {
+            let mut numbers = [param, 0, 0, 0, 0, 0];
+            let mut exceptions = [None, None, None];
+            let functions = self.functions;
+            let index = usize::try_from(index).unwrap_or_else(|_| unreachable!());
+            let (statements, result) = &functions[index];
+            match self.statements(statements, &mut numbers, &mut exceptions) {
+                Ok(()) | Err(Interrupt::Return) => {}
+                Err(err) => return Err(err),
+            }
+            Ok(numbers[usize::try_from(*result).unwrap_or_else(|_| unreachable!())])
+        }
+
+        fn statements(
+            &mut self,
+            statements: &[Statement],
+            numbers: &mut [i64; 6],
+            exceptions: &mut [Option<Rc<Exception>>; 3],
+        ) -> Result<(), Interrupt> {
+            let number = |n: u32| usize::try_from(n).unwrap_or_else(|_| unreachable!());
+            let exception = |n: u32| number(n) - 6;
+            for statement in statements {
+                match statement {
+                    Statement::Set(a, b, constant) => {
+                        numbers[number(*a)] =
+                            numbers[number(*b)].wrapping_mul(3).wrapping_add(*constant);
+                    }
+                    Statement::Log(a) => self.logs.push(numbers[number(*a)]),
+                    Statement::Now(a) => {
+                        self.num_now += 1;
+                        numbers[number(*a)] = numbers[number(*a)].wrapping_add(self.num_now);
+                    }
+                    Statement::Call(a, callee, b, _) => {
+                        let result = self.function(*callee, numbers[number(*b)])?;
+                        numbers[number(*a)] = numbers[number(*a)].wrapping_add(result);
+                    }
+                    Statement::Churn(a, b) => {
+                        exceptions[exception(*a)] = Some(Rc::new(Exception {
+                            tag: 1,
+                            value: numbers[number(*b)].wrapping_add(699),
+                            inner: None,
+                        }));
+                    }
+                    Statement::SetException(a, b) => {
+                        exceptions[exception(*a)] = exceptions[exception(*b)].clone();
+                    }
+                    Statement::Throw(tag, a, b) => {
+                        return Err(Interrupt::Throw(Rc::new(Exception {
+                            tag: *tag,
+                            value: numbers[number(*a)],
+                            inner: (*tag == 3)
+                                .then(|| exceptions[exception(*b)].clone())
+                                .flatten(),
+                        })));
+                    }
+                    Statement::ThrowRef(a, check, _) => match &exceptions[exception(*a)] {
+                        Some(exception) => return Err(Interrupt::Throw(Rc::clone(exception))),
+                        None if *check => {}
+                        None => return Err(Interrupt::NullReference),
+                    },
+                    Statement::BreakIf(a, label) => {
+                        if numbers[number(*a)] & 1 != 0 {
+                            return Err(Interrupt::Break(*label));
+                        }
+                    }
+                    Statement::Block(is_loop, a, body) => {
+                        let saved = numbers[number(*a)];
+                        loop {
+                            if *is_loop {
+                                self.fuel -= 1;
+                                if self.fuel <= 0 {
+                                    return Err(Interrupt::Return);
+                                }
+                            }
+                            match self.statements(body, numbers, exceptions) {
+                                // Loops continue if the variable is odd.
+                                Ok(()) if *is_loop && numbers[number(*a)] & 1 != 0 => {}
+                                Ok(()) | Err(Interrupt::Break(0)) => break,
+                                Err(Interrupt::Break(n)) => return Err(Interrupt::Break(n - 1)),
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        numbers[number(*a)] = numbers[number(*a)].wrapping_add(saved);
+                    }
+                    Statement::Try(a, body, handlers) => {
+                        let saved = numbers[number(*a)];
+                        let mut outcome = self.statements(body, numbers, exceptions);
+                        if let Err(Interrupt::Throw(thrown)) = &outcome
+                            && let Some((tag, reference, value, handler)) = handlers
+                                .iter()
+                                .find(|(tag, ..)| tag.is_none_or(|tag| tag == thrown.tag))
+                        {
+                            self.num_caught += 1;
+                            if tag.is_some() && thrown.tag != 0 {
+                                numbers[number(*value)] = match thrown.tag {
+                                    2 => {
+                                        // See how the values are calculated below.
+                                        let low = i64::from(
+                                            u32::try_from(thrown.value & 0xffff_ffff)
+                                                .unwrap_or_else(|_| unreachable!())
+                                                .cast_signed(),
+                                        );
+                                        thrown.value.wrapping_add(low) ^ thrown.value
+                                    }
+                                    _ => thrown.value,
+                                };
+                            }
+                            if *tag == Some(3) {
+                                exceptions[0] = thrown.inner.clone();
+                            }
+                            if let Some(reference) = reference {
+                                exceptions[exception(*reference)] = Some(Rc::clone(thrown));
+                            }
+                            outcome = self.statements(handler, numbers, exceptions);
+                        }
+                        match outcome {
+                            Ok(()) | Err(Interrupt::Break(0)) => {}
+                            Err(Interrupt::Break(n)) => return Err(Interrupt::Break(n - 1)),
+                            Err(err) => return Err(err),
+                        }
+                        numbers[number(*a)] = numbers[number(*a)].wrapping_add(saved);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    // Indices of the functions: the imports `log`, `now`, and `thread-spawn`, then `_start`,
+    // `wasi_thread_start`, `churn`, `throw_ref`, and the random functions.
+    /// `labels` contains, for each construct, the number of labels that exist outside of it, and
+    /// `num_labels` the total number of labels.
+    fn encode(
+        function: &mut wasm_encoder::Function,
+        statements: &[Statement],
+        labels: &mut Vec<u32>,
+        num_labels: u32,
+    ) {
+        for statement in statements {
+            let mut code = function.instructions();
+            match statement {
+                Statement::Set(a, b, constant) => {
+                    code.local_get(*b).i64_const(3).i64_mul();
+                    code.i64_const(*constant).i64_add().local_set(*a);
+                }
+                Statement::Log(a) => {
+                    code.local_get(*a).call(0);
+                }
+                Statement::Now(a) => {
+                    code.local_get(*a).call(1).i64_add().local_set(*a);
+                }
+                Statement::Call(a, callee, b, is_indirect) => {
+                    code.local_get(*a).local_get(*b);
+                    if *is_indirect {
+                        code.i32_const(callee.cast_signed()).call_indirect(0, 3);
+                    } else {
+                        code.call(7 + *callee);
+                    }
+                    code.i64_add().local_set(*a);
+                }
+                Statement::Churn(a, b) => {
+                    code.local_get(*b).call(5).local_set(*a);
+                }
+                Statement::SetException(a, b) => {
+                    code.local_get(*b).local_set(*a);
+                }
+                Statement::Throw(tag, a, b) => {
+                    // Value that must be ignored.
+                    code.i64_const(5);
+                    match tag {
+                        0 => {}
+                        1 => {
+                            code.local_get(*a);
+                        }
+                        2 => {
+                            code.local_get(*a).local_get(*a).i32_wrap_i64();
+                            code.local_get(*a).f64_reinterpret_i64();
+                        }
+                        _ => {
+                            code.local_get(*a).local_get(*b);
+                        }
+                    }
+                    code.throw(*tag);
+                }
+                Statement::ThrowRef(a, check, in_function) => {
+                    if *check {
+                        code.local_get(*a).ref_is_null().i32_eqz();
+                        code.if_(BlockType::Empty);
+                    }
+                    code.local_get(*a);
+                    if *in_function {
+                        code.call(6);
+                    } else {
+                        code.throw_ref();
+                    }
+                    if *check {
+                        code.end();
+                    }
+                }
+                Statement::BreakIf(a, label) => {
+                    let label = num_labels - 1 - labels[labels.len() - 1 - *label];
+                    code.local_get(*a).i32_wrap_i64().i32_const(1).i32_and();
+                    code.br_if(label);
+                }
+                Statement::Block(is_loop, a, body) => {
+                    code.local_get(*a).block(BlockType::Empty);
+                    let mut num_inner_labels = num_labels + 1;
+                    if *is_loop {
+                        code.loop_(BlockType::Empty).global_get(0).i32_const(1);
+                        code.i32_sub().global_set(0).global_get(0).i32_const(0);
+                        code.i32_le_s().if_(BlockType::Empty);
+                        // Goes to the end of the function, which has the label 0.
+                        code.br(num_labels + 2).end();
+                        num_inner_labels += 1;
+                    }
+                    labels.push(num_labels);
+                    encode(function, body, labels, num_inner_labels);
+                    labels.pop();
+                    let mut code = function.instructions();
+                    if *is_loop {
+                        code.local_get(*a).i32_wrap_i64().i32_const(1).i32_and();
+                        code.br_if(0).end();
+                    }
+                    code.end().local_get(*a).i64_add().local_set(*a);
+                }
+                Statement::Try(a, body, handlers) => {
+                    code.local_get(*a).block(BlockType::Empty);
+                    labels.push(num_labels);
+                    // The first handler is the innermost block. Types 7 and above are the types of the
+                    // blocks, for each tag, without then with a reference.
+                    for (tag, reference, ..) in handlers.iter().rev() {
+                        let ty = tag.map_or(0, |tag| tag + 1) * 2 + u32::from(reference.is_some());
+                        code.block(BlockType::FunctionType(7 + ty));
+                    }
+                    let num_handlers =
+                        u32::try_from(handlers.len()).unwrap_or_else(|_| unreachable!());
+                    let catches = (0..)
+                        .zip(handlers)
+                        .map(|(label, (tag, reference, ..))| match (*tag, reference) {
+                            (Some(tag), None) => Catch::One { tag, label },
+                            (Some(tag), Some(_)) => Catch::OneRef { tag, label },
+                            (None, None) => Catch::All { label },
+                            (None, Some(_)) => Catch::AllRef { label },
+                        })
+                        .collect::<Vec<_>>();
+                    code.try_table(BlockType::Empty, catches);
+                    encode(function, body, labels, num_labels + num_handlers + 2);
+                    function.instructions().end().br(num_handlers);
+                    for (remaining, (tag, reference, value, handler)) in
+                        (0..num_handlers).rev().zip(handlers)
+                    {
+                        let mut code = function.instructions();
+                        code.end();
+                        if let Some(reference) = reference {
+                            code.local_set(*reference);
+                        }
+                        match tag {
+                            None | Some(0) => {}
+                            Some(1) => {
+                                code.local_set(*value);
+                            }
+                            Some(2) => {
+                                code.local_set(10).local_set(9).local_get(9);
+                                code.i64_extend_i32_s().i64_add().local_get(10);
+                                code.i64_reinterpret_f64().i64_xor().local_set(*value);
+                            }
+                            Some(_) => {
+                                // If both are the same variable, it must contain the exception.
+                                if *reference == Some(6) {
+                                    code.drop().local_set(*value);
+                                } else {
+                                    code.local_set(6).local_set(*value);
+                                }
+                            }
+                        }
+                        encode(function, handler, labels, num_labels + 1 + remaining);
+                        function.instructions().br(remaining);
+                    }
+                    labels.pop();
+                    let mut code = function.instructions();
+                    code.end().local_get(*a).i64_add().local_set(*a);
+                }
+            }
+        }
+    }
+
+    let mut generator = Generator {
+        rng_state: 0x2545_f491_4f6c_dd1d,
+        function: 0,
+        num_functions: 0,
+        nested_exceptions: false,
+    };
+    let mut num_caught = 0;
+    let mut num_now = 0;
+    let mut num_finished = 0;
+    let mut num_uncaught = 0;
+    for iteration in 0..40 {
+        // `wasi-to-redshirt` doesn't support exceptions that contain references.
+        generator.nested_exceptions = iteration % 2 == 0;
+        generator.num_functions = 2 + generator.random(5);
+        let functions = (0..generator.num_functions)
+            .map(|index| {
+                generator.function = index;
+                (generator.statements(0), generator.random(6))
+            })
+            .collect::<Vec<_>>();
+
+        let mut interpreter = Interpreter {
+            functions: &functions,
+            fuel: 50,
+            num_now: 0,
+            logs: Vec::new(),
+            num_caught: 0,
+        };
+        let expected = match interpreter.function(0, 1) {
+            Ok(result) => {
+                interpreter.logs.push(result);
+                num_finished += 1;
+                None
+            }
+            Err(Interrupt::Throw(_)) => {
+                num_uncaught += 1;
+                Some(Trap::UncaughtException)
+            }
+            Err(Interrupt::NullReference) => Some(Trap::NullExceptionReference),
+            Err(Interrupt::Break(_) | Interrupt::Return) => unreachable!(),
+        };
+        num_caught += interpreter.num_caught;
+
+        let mut types = wasm_encoder::TypeSection::new();
+        let exnref = ValType::EXNREF;
+        types.ty().function([ValType::I64], []);
+        types.ty().function([], [ValType::I64]);
+        types.ty().function([ValType::I32], [ValType::I32]);
+        types.ty().function([ValType::I64], [ValType::I64]);
+        types.ty().function([], []);
+        types.ty().function([ValType::I32; 2], []);
+        types.ty().function([ValType::I64], [exnref]);
+        let mut tags_values = vec![
+            vec![],
+            vec![],
+            vec![ValType::I64],
+            vec![ValType::I64, ValType::I32, ValType::F64],
+        ];
+        if generator.nested_exceptions {
+            tags_values.push(vec![ValType::I64, exnref]);
+        }
+        for values in &tags_values {
+            types.ty().function([], values.iter().copied());
+            types.ty().function(
+                [],
+                values.iter().copied().chain([exnref]).collect::<Vec<_>>(),
+            );
+        }
+        let first_tag_type = types.len();
+        let mut tags = wasm_encoder::TagSection::new();
+        // The first entry corresponds to the absence of a tag.
+        for (n, values) in (0..).zip(&tags_values[1..]) {
+            types.ty().function(values.iter().copied(), []);
+            tags.tag(wasm_encoder::TagType {
+                kind: wasm_encoder::TagKind::Exception,
+                func_type_idx: first_tag_type + n,
+            });
+        }
+        let throw_ref_type = types.len();
+        types.ty().function([exnref], []);
+
+        let mut imports = wasm_encoder::ImportSection::new();
+        for (ty, module, name) in [
+            (0, "env", "log"),
+            (1, "wasi:clocks/monotonic-clock", "now"),
+            (2, "wasi", "thread-spawn"),
+        ] {
+            imports.import(module, name, wasm_encoder::EntityType::Function(ty));
+        }
+
+        let mut function_types = wasm_encoder::FunctionSection::new();
+        let mut code = wasm_encoder::CodeSection::new();
+        // `_start`
+        function_types.function(4);
+        let mut function = wasm_encoder::Function::new([]);
+        function.instructions().i64_const(1).call(7).call(0).end();
+        code.function(&function);
+        // `wasi_thread_start`
+        function_types.function(5);
+        let mut function = wasm_encoder::Function::new([]);
+        function.instructions().end();
+        code.function(&function);
+        // `churn`, which throws and catches 700 exceptions.
+        function_types.function(6);
+        let mut function = wasm_encoder::Function::new([(1, exnref), (1, ValType::I64)]);
+        let mut instructions = function.instructions();
+        instructions.loop_(BlockType::Empty);
+        instructions.block(BlockType::Result(exnref));
+        instructions.try_table(BlockType::Empty, [Catch::AllRef { label: 0 }]);
+        instructions.local_get(0).local_get(2).i64_add().throw(1);
+        instructions.end().unreachable().end().local_set(1);
+        instructions.local_get(2).i64_const(1).i64_add();
+        instructions.local_tee(2).i64_const(700).i64_lt_s();
+        instructions.br_if(0).end().local_get(1).end();
+        code.function(&function);
+        // `throw_ref`
+        function_types.function(throw_ref_type);
+        let mut function = wasm_encoder::Function::new([]);
+        function.instructions().local_get(0).throw_ref().end();
+        code.function(&function);
+        for (statements, result) in &functions {
+            function_types.function(3);
+            let mut function = wasm_encoder::Function::new([
+                (5, ValType::I64),
+                (3, exnref),
+                (1, ValType::I32),
+                (1, ValType::F64),
+            ]);
+            function.instructions().block(BlockType::Empty);
+            encode(&mut function, statements, &mut Vec::new(), 1);
+            let mut instructions = function.instructions();
+            instructions.end().local_get(*result).end();
+            code.function(&function);
+        }
+
+        let num_functions = generator.num_functions;
+        let mut module = wasm_encoder::Module::new();
+        module
+            .section(&types)
+            .section(&imports)
+            .section(&function_types)
+            .section(
+                wasm_encoder::TableSection::new().table(wasm_encoder::TableType {
+                    element_type: wasm_encoder::RefType::FUNCREF,
+                    table64: false,
+                    minimum: num_functions.into(),
+                    maximum: None,
+                    shared: false,
+                }),
+            )
+            .section(
+                wasm_encoder::MemorySection::new().memory(wasm_encoder::MemoryType {
+                    minimum: 1,
+                    maximum: Some(10),
+                    memory64: false,
+                    shared: true,
+                    page_size_log2: None,
+                }),
+            )
+            .section(&tags)
+            .section(wasm_encoder::GlobalSection::new().global(
+                wasm_encoder::GlobalType {
+                    val_type: ValType::I32,
+                    mutable: true,
+                    shared: false,
+                },
+                &wasm_encoder::ConstExpr::i32_const(50),
+            ))
+            .section(
+                wasm_encoder::ExportSection::new()
+                    .export("_start", wasm_encoder::ExportKind::Func, 3)
+                    .export("wasi_thread_start", wasm_encoder::ExportKind::Func, 4),
+            )
+            .section(wasm_encoder::ElementSection::new().active(
+                None,
+                &wasm_encoder::ConstExpr::i32_const(0),
+                wasm_encoder::Elements::Functions(
+                    (7..7 + num_functions).collect::<Vec<_>>().into(),
+                ),
+            ))
+            .section(&code);
+        let original = module.finish();
+        let mut programs = vec![("_start", original)];
+        if !generator.nested_exceptions {
+            let rewritten = wasi_to_redshirt::rewrite(
+                &programs[0].1,
+                &[],
+                &[],
+                wasi_to_redshirt::FilesystemAccess::None,
+            )
+            .unwrap_or_else(|err| panic!("{err}"));
+            programs.push(("main", rewritten));
+        }
+
+        for (entry_point, wasm) in programs {
+            let module = Mmap::read_write_exec()
+                .with_jit_write_access(|alloc| Builder::new(&wasm, alloc).build())
+                .unwrap_or_else(|err| panic!("{err}"));
+            let imports = module
+                .imports_by_index()
+                .map(|(module, name, _)| (module, name))
+                .collect::<Vec<_>>();
+            let mut instance = Instance::new(
+                &module,
+                Box::new_in([0u64; 16384], Mmap::read_write()),
+                Mmap::read_write(),
+            )
+            .unwrap_or_else(|err| panic!("{err}"));
+
+            let mut logs = Vec::new();
+            let mut num_now_calls = 0u32;
+            // Messages to return from `wait_for_message`.
+            let mut messages = VecDeque::<Vec<u8>>::new();
+            let args: &[Value] = if entry_point == "main" {
+                &[Value::I32(0)]
+            } else {
+                &[]
+            };
+            let mut outcome = instance.call(entry_point, args);
+            let trap = loop {
+                outcome = match outcome {
+                    Ok(RunOutcome::Return(_)) => break None,
+                    Err(Error::Trap(trap)) => break Some(trap),
+                    Err(err) => panic!("{err}"),
+                    Ok(RunOutcome::MemoryGrow { delta }) => {
+                        let pages = instance.grow_memory(delta).unwrap_or_else(|| panic!());
+                        instance.resume(Some(Value::I32(pages.cast_signed())))
+                    }
+                    Ok(RunOutcome::AtomicNotify { .. }) => instance.resume(Some(Value::I32(0))),
+                    Ok(RunOutcome::AtomicWait { .. }) => panic!(),
+                    Ok(RunOutcome::ImportCall { import, args }) => {
+                        let import = usize::try_from(import).unwrap_or_else(|_| unreachable!());
+                        match (imports[import], &args[..]) {
+                            (("env", "log"), [Value::I64(value)]) => {
+                                logs.push(*value);
+                                instance.resume(None)
+                            }
+                            (("wasi:clocks/monotonic-clock", "now"), []) => {
+                                num_now_calls += 1;
+                                instance.resume(Some(Value::I64(num_now_calls.into())))
+                            }
+                            (
+                                ("interface", "wait_for_message"),
+                                [Value::I32(address), Value::I32(_)],
+                            ) => {
+                                let message = messages.pop_front().unwrap_or_else(|| panic!());
+                                instance
+                                    .write_memory(address.cast_unsigned(), &message)
+                                    .unwrap_or_else(|| panic!());
+                                let len = i32::try_from(message.len()).unwrap_or_else(|_| panic!());
+                                instance.resume(Some(Value::I32(len)))
+                            }
+                            (
+                                (_, "request"),
+                                [Value::I32(id), Value::I32(address), Value::I32(len)],
+                            ) => {
+                                let request = instance
+                                    .read_memory(address.cast_unsigned(), len.cast_unsigned())
+                                    .unwrap_or_else(|| panic!());
+                                let mut response = Vec::new();
+                                if timer::MonotonicNowRequest::decode(&request).is_ok() {
+                                    num_now_calls += 1;
+                                    timer::MonotonicNowResponse {
+                                        tag: (),
+                                        nanoseconds: num_now_calls.into(),
+                                    }
+                                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                                } else {
+                                    assert!(timer::WakeUpInRequest::decode(&request).is_ok());
+                                    timer::WakeUpInResponse { tag: () }
+                                        .encode_into(|bytes| response.extend_from_slice(bytes));
+                                }
+                                let mut message = vec![0x58, 0x20];
+                                message.extend([0xab; 32]);
+                                message.extend([2, 0x1a]);
+                                message.extend(id.to_be_bytes());
+                                message.push(
+                                    0x40 | u8::try_from(response.len())
+                                        .unwrap_or_else(|_| panic!()),
+                                );
+                                message.extend(response);
+                                messages.push_back(message);
+                                instance.resume(None)
+                            }
+                            _ => panic!(),
+                        }
+                    }
+                };
+            };
+
+            assert_eq!(logs, interpreter.logs, "{iteration} {entry_point} {trap:?}");
+            assert_eq!(i64::from(num_now_calls), interpreter.num_now);
+            if entry_point == "main" {
+                num_now += num_now_calls;
+                // The scheduler ends the program with a trap.
+                assert_eq!(trap, expected.or(Some(Trap::Unreachable)));
+            } else {
+                assert_eq!(trap, expected);
+            }
+        }
+    }
+
+    // Make sure that the test is meaningful.
+    assert!(num_caught >= 20, "{num_caught}");
+    assert!(num_now >= 20, "{num_now}");
+    assert!(num_finished >= 8, "{num_finished}");
+    assert!(num_uncaught >= 8, "{num_uncaught}");
+}

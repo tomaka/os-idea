@@ -19,6 +19,7 @@ wasmparser = { version = "0.249.0", default-features = false, features = ["valid
 [dev-dependencies]
 interface-bindings = { path = "../interface-bindings" }
 wasi-to-redshirt = { path = "../wasi-to-redshirt" }
+wasm-encoder = { version = "0.263.0", default-features = false }
 wat-to-wasm = { path = "../wat-to-wasm" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

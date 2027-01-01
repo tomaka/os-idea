@@ -2109,6 +2109,7 @@ fn wasi_threads_random() {
           (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
           (import "interface-0202020202020202020202020202020202020202020202020202020202020202"
             "notification" (func $report (param i32 i32)))
+          (tag $tag (param i32))
           (global $state (mut i32) (i32.const 1234))
           (data $magic "\11\22\33\44")
           (start $init)
@@ -2141,13 +2142,24 @@ fn wasi_threads_random() {
               (br $wait)))
 
           (func $run (param $tid i32) (param $index i32) (local $buffer i32) (local $n i32)
+            (local $exception exnref)
             (if (i32.ne (global.get $state) (i32.const 1)) (then unreachable))
             (global.set $state (i32.const 2))
             (local.set $buffer (i32.add
               (i32.const 65536) (i32.mul (local.get $index) (i32.const 512))))
             (memory.init $magic (local.get $buffer) (i32.const 0) (i32.const 4))
             (i32.store offset=4 (local.get $buffer) (local.get $tid))
-            (if (i32.load (i32.const 12)) (then (call $barrier (local.get $index))))
+            (if (i32.load (i32.const 12)) (then
+              ;; Keep a reference to an exception while the thread moves between cores.
+              (local.set $exception (block $catch (result exnref)
+                (try_table (catch_all_ref $catch) (throw $tag (local.get $index)))
+                unreachable))
+              (call $barrier (local.get $index))
+              (if (i32.ne (local.get $index)
+                  (block $catch (result i32)
+                    (try_table (catch $tag $catch) (throw_ref (local.get $exception)))
+                    unreachable))
+                (then unreachable))))
             (if (call $random_get (i32.add (local.get $buffer) (i32.const 8)) (i32.const 300))
               (then unreachable))
             (if (call $clock_time_get (i32.const 1) (i64.const 0)
