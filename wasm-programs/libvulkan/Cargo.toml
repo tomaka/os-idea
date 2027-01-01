@@ -1,0 +1,21 @@
+[package]
+name = "libvulkan"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "vulkan"
+# `staticlib` is for programs written in C or C++, such as ANGLE.
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+ash = { version = "0.38.0", default-features = false }
+fnv = { version = "1.0.7", default-features = false }
+hashbrown = { version = "0.17.1", default-features = false }
+interface-bindings = { path = "../../interface-bindings" }
+kernel-bindings = { path = "../../kernel-bindings" }
+
+[dev-dependencies]
+naga = { version = "31.0.1", default-features = false, features = ["spv-out", "wgsl-in"] }
+rand = "0.10.3"
