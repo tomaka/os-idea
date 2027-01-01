@@ -1,0 +1,652 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 4d67bab38..30cc2e1c8 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -28,6 +28,10 @@ linker = "lld-link.exe"
+ [target.aarch64-uwp-windows-msvc]
+ linker = "lld-link.exe"
+ 
++[target.wasm32-wasip1-threads]
++# Redshirt: Tokio only allows its `fs`, `net` and `rt-multi-thread` features on WASI with this flag.
++rustflags = ["--cfg", "tokio_unstable"]
++
+ [env]
+ MACOSX_DEPLOYMENT_TARGET = "13.0"
+ RUSTC_BOOTSTRAP = "crown,script,script_webcrypto,script_webgpu,script_bindings,style_tests,mozjs,mozjs_sys"
+diff --git a/Cargo.toml b/Cargo.toml
+index 86e07b198..bd571ef56 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -283,7 +283,7 @@ vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "m
+ walkdir = "2.5"
+ warp = "0.4.2"
+ web_atoms = "0.3.0"
+-webdriver = "0.54.0"
++webdriver = { version = "0.54.0", default-features = false }
+ webpki-roots = "1.0"
+ webrender = { version = "0.70.1", features = ["serde"] }
+ webrender_api = "0.70"
+@@ -469,6 +469,15 @@ lto = "thin"
+ codegen-units = 1
+ 
+ [patch.crates-io]
++# Redshirt: crates patched to support the `wasm32-wasip1-threads` target.
++async-tungstenite = { path = "third_party/redshirt/async-tungstenite" }
++glow = { path = "third_party/redshirt/glow" }
++hyper-rustls = { path = "third_party/redshirt/hyper-rustls" }
++imsz = { path = "third_party/redshirt/imsz" }
++mozjs_sys = { path = "third_party/redshirt/mozjs_sys" }
++surfman = { path = "third_party/redshirt/surfman" }
++wr_glyph_rasterizer = { path = "third_party/redshirt/wr_glyph_rasterizer" }
++
+ # If you need to temporarily test Servo with a local fork of some upstream
+ # crate, add that here. Use the form:
+ #
+diff --git a/components/constellation/Cargo.toml b/components/constellation/Cargo.toml
+index ac09cba70..694ebdbc6 100644
+--- a/components/constellation/Cargo.toml
++++ b/components/constellation/Cargo.toml
+@@ -68,7 +68,7 @@ webgpu = { workspace = true, optional = true }
+ webgpu_traits = { workspace = true, optional = true }
+ webxr-api = { workspace = true }
+ 
+-[target.'cfg(any(target_os="macos", all(not(target_os = "windows"), not(target_os = "ios"), not(target_os="android"), not(target_env="ohos"), not(target_arch="arm"), not(target_arch="aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64"))))'.dependencies]
++[target.'cfg(any(target_os="macos", all(not(target_os = "windows"), not(target_os = "ios"), not(target_os="android"), not(target_env="ohos"), not(target_arch="arm"), not(target_arch="aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64"), not(target_os = "wasi"))))'.dependencies]
+ gaol = { workspace = true }
+ 
+ [dev-dependencies]
+diff --git a/components/constellation/sandboxing.rs b/components/constellation/sandboxing.rs
+index 0552a7340..8f3971195 100644
+--- a/components/constellation/sandboxing.rs
++++ b/components/constellation/sandboxing.rs
+@@ -15,7 +15,8 @@ use std::{env, process};
+         not(target_arch = "arm"),
+         not(target_arch = "aarch64"),
+         not(target_arch = "riscv32"),
+-        not(target_arch = "riscv64")
++        not(target_arch = "riscv64"),
++        not(target_os = "wasi")
+     )
+ ))]
+ use gaol::profile::{Operation, PathPattern, Profile};
+@@ -105,7 +106,8 @@ pub fn content_process_sandbox_profile() -> Profile {
+     not(target_arch = "arm"),
+     not(target_arch = "aarch64"),
+     not(target_arch = "riscv32"),
+-    not(target_arch = "riscv64")
++    not(target_arch = "riscv64"),
++    not(target_os = "wasi")
+ ))]
+ pub fn content_process_sandbox_profile() -> Profile {
+     use std::path::PathBuf;
+@@ -189,7 +191,8 @@ pub fn spawn_multiprocess(
+     not(target_arch = "arm"),
+     not(target_arch = "aarch64"),
+     not(target_arch = "riscv32"),
+-    not(target_arch = "riscv64")
++    not(target_arch = "riscv64"),
++    not(target_os = "wasi")
+ ))]
+ pub fn spawn_multiprocess(
+     content: UnprivilegedContent,
+diff --git a/components/fonts/Cargo.toml b/components/fonts/Cargo.toml
+index 7a3047566..ed1d09f49 100644
+--- a/components/fonts/Cargo.toml
++++ b/components/fonts/Cargo.toml
+@@ -88,6 +88,11 @@ xml = { workspace = true }
+ # Always bundle freetype on android and openharmony
+ freetype-sys = { workspace = true, features = ["bundled"] }
+ 
++[target.'cfg(target_os = "wasi")'.dependencies]
++# Redshirt: FreeType is always compiled from source.
++freetype-sys = { workspace = true, features = ["bundled"] }
++servo-allocator = { workspace = true }
++
+ [target.'cfg(target_os = "windows")'.dependencies]
+ dwrote = { workspace = true }
+ winapi = { workspace = true }
+diff --git a/components/fonts/platform/freetype/mod.rs b/components/fonts/platform/freetype/mod.rs
+index c1f3c4e18..d0d70cab1 100644
+--- a/components/fonts/platform/freetype/mod.rs
++++ b/components/fonts/platform/freetype/mod.rs
+@@ -27,4 +27,11 @@ mod ohos {
+ #[cfg(any(target_env = "ohos", ohos_mock))]
+ pub use self::ohos::font_list;
+ 
++#[cfg(target_os = "wasi")]
++mod redshirt {
++    pub mod font_list;
++}
++#[cfg(target_os = "wasi")]
++pub use self::redshirt::font_list;
++
+ mod library_handle;
+diff --git a/components/fonts/platform/freetype/redshirt/font_list.rs b/components/fonts/platform/freetype/redshirt/font_list.rs
+new file mode 100644
+index 000000000..f2bc9f95b
+--- /dev/null
++++ b/components/fonts/platform/freetype/redshirt/font_list.rs
+@@ -0,0 +1,48 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Font list for Redshirt.
++//!
++//! Redshirt has no system font configuration. The font files are obtained by the embedder
++//! through the `content-address-fetch` interface, and Servo shapes and rasterizes them itself.
++
++use fonts_traits::FontTemplate;
++use style::values::computed::font::GenericFontFamily;
++
++use crate::platform::add_noto_fallback_families;
++use crate::{FallbackFontSelectionOptions, LowercaseFontFamilyName};
++
++// TODO: list the fonts that the embedder has fetched through `content-address-fetch`. Until then,
++// no local font is available, and only web fonts can be used.
++pub(crate) fn for_each_available_family<F>(_callback: F)
++where
++    F: FnMut(&str),
++{
++}
++
++// TODO: see `for_each_available_family`.
++pub(crate) fn for_each_variation<F>(_family_name: &str, _callback: F)
++where
++    F: FnMut(FontTemplate),
++{
++}
++
++pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'static str> {
++    let mut families = Vec::new();
++    add_noto_fallback_families(options, &mut families);
++    families
++}
++
++pub(crate) fn default_system_generic_font_family(
++    generic: GenericFontFamily,
++) -> LowercaseFontFamilyName {
++    match generic {
++        GenericFontFamily::None | GenericFontFamily::Serif => "Noto Serif",
++        GenericFontFamily::SansSerif | GenericFontFamily::SystemUi => "Noto Sans",
++        GenericFontFamily::Monospace => "Noto Sans Mono",
++        GenericFontFamily::Cursive => "Comic Sans MS",
++        GenericFontFamily::Fantasy => "Impact",
++    }
++    .into()
++}
+diff --git a/components/fonts/platform/mod.rs b/components/fonts/platform/mod.rs
+index 86567f6bb..cc4cdd16a 100644
+--- a/components/fonts/platform/mod.rs
++++ b/components/fonts/platform/mod.rs
+@@ -3,32 +3,57 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "wasi"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+ use servo_base::text::{UnicodeBlock, UnicodeBlockMethod};
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "wasi"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+ use unicode_script::Script;
+ 
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "wasi"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+ use crate::FallbackFontSelectionOptions;
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    target_os = "freebsd",
++    target_os = "wasi"
++))]
+ pub use crate::platform::freetype::{font, font_list};
+ #[cfg(target_os = "macos")]
+ pub use crate::platform::macos::{font, font_list};
+ #[cfg(target_os = "windows")]
+ pub use crate::platform::windows::{font, font_list};
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    target_os = "freebsd",
++    target_os = "wasi"
++))]
+ pub mod freetype;
+ 
+ #[cfg(target_os = "macos")]
+@@ -44,7 +69,12 @@ mod windows {
+ }
+ 
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "wasi"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+diff --git a/components/net/connector.rs b/components/net/connector.rs
+index 5de63d30a..340ee7282 100644
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -20,9 +20,9 @@ use hyper::rt::Executor;
+ use hyper_rustls::{HttpsConnector as HyperRustlsHttpsConnector, MaybeHttpsStream};
+ use hyper_util::client::legacy::Client;
+ use hyper_util::client::legacy::connect::proxy::Tunnel;
+-use hyper_util::client::legacy::connect::{
+-    Connected, Connection, HttpConnector as HyperHttpConnector,
+-};
++#[cfg(not(target_os = "wasi"))]
++use hyper_util::client::legacy::connect::HttpConnector as HyperHttpConnector;
++use hyper_util::client::legacy::connect::{Connected, Connection};
+ use hyper_util::rt::{TokioIo, TokioTimer};
+ use log::warn;
+ use net_traits::ConnectionTimingInfo;
+@@ -34,6 +34,7 @@ use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
+ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_config::pref;
++#[cfg(not(target_os = "wasi"))]
+ use tokio::net::TcpStream;
+ use tower::Service;
+ 
+@@ -47,12 +48,27 @@ pub const ALPN_H2: &str = "h2";
+ 
+ const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
+ 
++/// A TCP connection, as returned by [`ServoHttpConnector`].
++#[cfg(not(target_os = "wasi"))]
++type TcpConnection = TokioIo<TcpStream>;
++/// A TCP connection, as returned by [`ServoHttpConnector`].
++#[cfg(target_os = "wasi")]
++type TcpConnection = crate::redshirt_tcp::TcpStream;
++
+ #[derive(Clone)]
+ pub struct ServoHttpConnector {
++    #[cfg(not(target_os = "wasi"))]
+     inner: HyperHttpConnector,
+ }
+ 
+ impl ServoHttpConnector {
++    // Redshirt: WASI has no way to open connections. They are opened by `crate::redshirt_tcp`.
++    #[cfg(target_os = "wasi")]
++    fn new() -> ServoHttpConnector {
++        ServoHttpConnector {}
++    }
++
++    #[cfg(not(target_os = "wasi"))]
+     fn new() -> ServoHttpConnector {
+         let mut inner = HyperHttpConnector::new();
+         inner.enforce_http(false);
+@@ -63,10 +79,10 @@ impl ServoHttpConnector {
+ }
+ 
+ impl Service<Destination> for ServoHttpConnector {
+-    type Response = TokioIo<TcpStream>;
++    type Response = TcpConnection;
+     type Error = ConnectionError;
+     type Future =
+-        std::pin::Pin<Box<dyn Future<Output = Result<TokioIo<TcpStream>, ConnectionError>> + Send>>;
++        std::pin::Pin<Box<dyn Future<Output = Result<TcpConnection, ConnectionError>> + Send>>;
+ 
+     fn call(&mut self, dest: Destination) -> Self::Future {
+         // Perform host replacement when making the actual TCP connection.
+@@ -91,6 +107,20 @@ impl Service<Destination> for ServoHttpConnector {
+             }
+         }
+ 
++        #[cfg(target_os = "wasi")]
++        {
++            let host = new_dest.host().unwrap_or_default().to_owned();
++            let port = new_dest
++                .port_u16()
++                .unwrap_or(if new_dest.scheme_str() == Some("https") { 443 } else { 80 });
++            Box::pin(async move {
++                crate::redshirt_tcp::connect(&host, port)
++                    .await
++                    .map_err(|error| ConnectionError::HttpError(BoxError::from(error)))
++            })
++        }
++
++        #[cfg(not(target_os = "wasi"))]
+         Box::pin(
+             self.inner
+                 .call(new_dest)
+@@ -667,10 +697,10 @@ impl ProxyConnector {
+ 
+ // Just forward everything to the inner type except that we modify the errors returned.
+ impl Service<Destination> for ProxyConnector {
+-    type Response = TokioIo<TcpStream>;
++    type Response = TcpConnection;
+     type Error = ConnectionError;
+     type Future =
+-        std::pin::Pin<Box<dyn Future<Output = Result<TokioIo<TcpStream>, ConnectionError>> + Send>>;
++        std::pin::Pin<Box<dyn Future<Output = Result<TcpConnection, ConnectionError>> + Send>>;
+ 
+     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+         self.client
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index c5ca178e8..083872da8 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -14,6 +14,8 @@ mod disk_cache;
+ pub mod embedder;
+ pub mod filemanager_thread;
+ mod hosts;
++#[cfg(target_os = "wasi")]
++mod redshirt_tcp;
+ pub mod hsts;
+ pub mod http_cache;
+ pub mod http_loader;
+diff --git a/components/net/redshirt_tcp.rs b/components/net/redshirt_tcp.rs
+new file mode 100644
+index 000000000..b4ab3fc12
+--- /dev/null
++++ b/components/net/redshirt_tcp.rs
+@@ -0,0 +1,95 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! TCP connections on Redshirt.
++//!
++//! WASI has no way to open a connection, so on Redshirt the connections are opened through the
++//! `tcp` interface instead of `tokio::net::TcpStream`. Each connection is exposed to the rest of
++//! the networking code as one end of an in-memory byte pipe, whose other end is connected to the
++//! `tcp` interface.
++
++use std::io;
++use std::pin::Pin;
++use std::task::{Context, Poll};
++
++use hyper_util::client::legacy::connect::{Connected, Connection};
++use hyper_util::rt::TokioIo;
++use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
++
++/// An open TCP connection.
++pub struct TcpStream {
++    inner: TokioIo<DuplexStream>,
++}
++
++/// Opens a TCP connection to the given host and port.
++pub async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
++    // TODO: resolve `host` and open the connection through Redshirt's `tcp` interface.
++    let _ = (host, port);
++    Err(io::Error::new(
++        io::ErrorKind::Unsupported,
++        "opening connections isn't implemented on Redshirt yet",
++    ))
++}
++
++impl hyper::rt::Read for TcpStream {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: hyper::rt::ReadBufCursor<'_>,
++    ) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.inner).poll_read(cx, buf)
++    }
++}
++
++impl hyper::rt::Write for TcpStream {
++    fn poll_write(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        hyper::rt::Write::poll_write(Pin::new(&mut self.inner), cx, buf)
++    }
++
++    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        hyper::rt::Write::poll_flush(Pin::new(&mut self.inner), cx)
++    }
++
++    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        hyper::rt::Write::poll_shutdown(Pin::new(&mut self.inner), cx)
++    }
++}
++
++impl AsyncRead for TcpStream {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        Pin::new(self.inner.inner_mut()).poll_read(cx, buf)
++    }
++}
++
++impl AsyncWrite for TcpStream {
++    fn poll_write(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(self.inner.inner_mut()).poll_write(cx, buf)
++    }
++
++    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(self.inner.inner_mut()).poll_flush(cx)
++    }
++
++    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(self.inner.inner_mut()).poll_shutdown(cx)
++    }
++}
++
++impl Connection for TcpStream {
++    fn connected(&self) -> Connected {
++        Connected::new()
++    }
++}
+diff --git a/components/net/websocket_loader.rs b/components/net/websocket_loader.rs
+index 909c98f80..87b2c0960 100644
+--- a/components/net/websocket_loader.rs
++++ b/components/net/websocket_loader.rs
+@@ -15,7 +15,9 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use async_tungstenite::WebSocketStream;
+-use async_tungstenite::tokio::{ConnectStream, client_async_tls_with_connector_and_config};
++use async_tungstenite::tokio::client_async_tls_with_connector_and_config;
++#[cfg(not(target_os = "wasi"))]
++use async_tungstenite::tokio::ConnectStream;
+ use futures::stream::StreamExt;
+ use headers::{
+     Authorization, Connection, HeaderMapExt, SecWebsocketKey, SecWebsocketVersion, Upgrade,
+@@ -28,7 +30,12 @@ use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetwork
+ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+ use servo_base::generic_channel::CallbackSetter;
+ use servo_url::ServoUrl;
++#[cfg(not(target_os = "wasi"))]
+ use tokio::net::TcpStream;
++
++/// The stream of an open WebSocket connection.
++#[cfg(target_os = "wasi")]
++type ConnectStream = async_tungstenite::tokio::ClientStream<crate::redshirt_tcp::TcpStream>;
+ use tokio::select;
+ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+ use tokio_rustls::TlsConnector;
+@@ -338,7 +345,10 @@ pub(crate) async fn start_websocket(
+     // Race the entire connection attempt (including DNS, TCP and TLS) against
+     // cancellation, so a stalled handshake cannot retain the DOM callback.
+     let connection = async {
++        #[cfg(not(target_os = "wasi"))]
+         let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
++        #[cfg(target_os = "wasi")]
++        let try_socket = crate::redshirt_tcp::connect(&domain.to_string(), port).await;
+         let socket = try_socket.map_err(Error::Io)?;
+         let connector = TlsConnector::from(Arc::new(tls_config));
+ 
+diff --git a/components/script/dom/navigator/navigatorinfo.rs b/components/script/dom/navigator/navigatorinfo.rs
+index df2b4b466..2e1809559 100644
+--- a/components/script/dom/navigator/navigatorinfo.rs
++++ b/components/script/dom/navigator/navigatorinfo.rs
+@@ -63,6 +63,13 @@ pub(crate) fn Platform() -> DOMString {
+     DOMString::from_static("iOS")
+ }
+ 
++// Redshirt: the underlying Linux kernel is an implementation detail, and must not be visible.
++#[expect(non_snake_case)]
++#[cfg(target_os = "wasi")]
++pub(crate) fn Platform() -> DOMString {
++    DOMString::from_static("Redshirt")
++}
++
+ #[expect(non_snake_case)]
+ pub(crate) fn UserAgent(user_agent: &str) -> DOMString {
+     DOMString::from(user_agent)
+diff --git a/components/servo/Cargo.toml b/components/servo/Cargo.toml
+index f83744772..3209520e0 100644
+--- a/components/servo/Cargo.toml
++++ b/components/servo/Cargo.toml
+@@ -218,7 +218,7 @@ gstreamer = { workspace = true, optional = true }
+ servo-media-gstreamer = { workspace = true, optional = true }
+ webxr = { workspace = true, optional = true, features = ["glwindow", "headless"] }
+ 
+-[target.'cfg(all(not(target_os = "windows"), not(target_os = "ios"), not(target_os = "android"), not(target_env = "ohos"), not(target_arch = "arm"), not(target_arch = "aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64")))'.dependencies]
++[target.'cfg(all(not(target_os = "windows"), not(target_os = "ios"), not(target_os = "android"), not(target_env = "ohos"), not(target_arch = "arm"), not(target_arch = "aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64"), not(target_os = "wasi")))'.dependencies]
+ gaol = { workspace = true }
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+diff --git a/components/shared/base/Cargo.toml b/components/shared/base/Cargo.toml
+index 6db62daa6..3e14538c0 100644
+--- a/components/shared/base/Cargo.toml
++++ b/components/shared/base/Cargo.toml
+@@ -40,7 +40,7 @@ webrender_api = { workspace = true }
+ [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+ mach2 = { workspace = true }
+ 
+-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))'.dependencies]
++[target.'cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios"))), target_os = "wasi"))'.dependencies]
+ libc = { workspace = true }
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+diff --git a/components/shared/base/cross_process_instant.rs b/components/shared/base/cross_process_instant.rs
+index a8a2fd2ce..a2c089272 100644
+--- a/components/shared/base/cross_process_instant.rs
++++ b/components/shared/base/cross_process_instant.rs
+@@ -71,7 +71,10 @@ impl Sub<Duration> for CrossProcessInstant {
+     }
+ }
+ 
+-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
++#[cfg(any(
++    all(unix, not(any(target_os = "macos", target_os = "ios"))),
++    target_os = "wasi"
++))]
+ mod platform {
+     use libc::timespec;
+ 
+diff --git a/components/shared/fonts/font_identifier.rs b/components/shared/fonts/font_identifier.rs
+index b9dab8c66..2fe21909c 100644
+--- a/components/shared/fonts/font_identifier.rs
++++ b/components/shared/fonts/font_identifier.rs
+@@ -24,7 +24,12 @@ impl FontIdentifier {
+     }
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    target_os = "freebsd",
++    target_os = "wasi"
++))]
+ mod platform {
+     use std::fs::File;
+     use std::path::{Path, PathBuf};
+@@ -66,6 +71,17 @@ mod platform {
+             }
+         }
+ 
++        // Redshirt: `memmap2` doesn't support WASI, so the font is read into memory.
++        #[cfg(target_os = "wasi")]
++        pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
++            let bytes = std::fs::read(Path::new(&*self.path)).ok()?;
++            Some(FontDataAndIndex {
++                data: FontData::from_bytes(&bytes),
++                index: self.face_index as u32,
++            })
++        }
++
++        #[cfg(not(target_os = "wasi"))]
+         #[expect(unsafe_code)]
+         pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
+             let file = File::open(Path::new(&*self.path)).ok()?;
+diff --git a/components/webdriver_server/Cargo.toml b/components/webdriver_server/Cargo.toml
+index d4a0cd591..5c42e4579 100644
+--- a/components/webdriver_server/Cargo.toml
++++ b/components/webdriver_server/Cargo.toml
+@@ -33,7 +33,7 @@ servo-url = { workspace = true }
+ stylo_traits = { workspace = true }
+ time = { workspace = true }
+ uuid = { workspace = true }
+-webdriver = { workspace = true }
++webdriver = { workspace = true, features = ["server"] }
+ 
+ [lints]
+ workspace = true
+diff --git a/third_party/redshirt/include/setjmp.h b/third_party/redshirt/include/setjmp.h
+new file mode 100644
+index 000000000..1264abf99
+--- /dev/null
++++ b/third_party/redshirt/include/setjmp.h
+@@ -0,0 +1,26 @@
++/* Redshirt: replacement for the `setjmp.h` of wasi-libc.
++ *
++ * Real `setjmp` and `longjmp` need the Wasm exception handling proposal, which Redshirt's VM
++ * doesn't implement yet. This header lets code that uses them compile.
++ *
++ * TODO: `setjmp` always returns 0, and `longjmp` aborts the program instead of jumping. FreeType's
++ * rasterizer calls `longjmp` when a glyph needs more memory than its working buffer, so large
++ * glyphs abort the program. Remove this header once the VM supports exception handling.
++ */
++#ifndef REDSHIRT_SETJMP_H
++#define REDSHIRT_SETJMP_H
++
++#include <stdlib.h>
++
++typedef int jmp_buf[1];
++typedef int sigjmp_buf[1];
++
++#define setjmp(env) 0
++#define _setjmp(env) 0
++#define sigsetjmp(env, savemask) 0
++
++static inline _Noreturn void longjmp(jmp_buf env, int val) { (void)env; (void)val; abort(); }
++static inline _Noreturn void _longjmp(jmp_buf env, int val) { (void)env; (void)val; abort(); }
++static inline _Noreturn void siglongjmp(sigjmp_buf env, int val) { (void)env; (void)val; abort(); }
++
++#endif
