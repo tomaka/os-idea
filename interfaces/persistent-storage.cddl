@@ -160,7 +160,7 @@ other-failure = [
 ; `unlock-vault-request` has succeeded.
 open-vault-request = [
     tag: 0xae5b969bd25e41d8,
-    ; Public key of the machine that stores the vault, as returned by the `machine-id` interface.
+    ; Public key of the machine that stores the vault, as returned by the `machine-id-public` interface.
     machine-public-key: bytes .size 32,
     ; Ed25519 public key.
     public-key: bytes .size 32,

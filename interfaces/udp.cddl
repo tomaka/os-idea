@@ -21,7 +21,8 @@ message =
 ; program can't bind the same port number of two different machines.
 bind-request = [
     tag: 0,
-    ; Public key of the machine that the port belongs to, as returned by the `machine-id` interface.
+    ; Public key of the machine that the port belongs to, as returned by the `machine-id-public`
+    ; interface.
     machine-public-key: bytes .size 32,
     local-port: 1..65535,
 ]

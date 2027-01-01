@@ -9,7 +9,6 @@ members = [
     "http3-test",
     "legacy-files-to-persistent-storage",
     "machine-id",
-    "machine-id-public-key",
     "p2p-bin",
     "p2p-lib",
     "p2p-lib-mdns",

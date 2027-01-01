@@ -24,7 +24,7 @@
 //! and are thus not processed in parallel.
 //!
 //! Only the disks of the machine that this program runs on are supported, and the public key of this
-//! machine is obtained with the `machine-id` interface.
+//! machine is obtained with the `machine-id-public` interface.
 
 extern crate alloc;
 
@@ -34,7 +34,7 @@ mod vaults;
 
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/cache.cddl");
 interface_bindings::interface_bindings!("../../interfaces/files-disks.cddl");
-interface_bindings::interface_bindings!("../../interfaces/machine-id.cddl");
+interface_bindings::interface_bindings!("../../interfaces/machine-id-public.cddl");
 interface_bindings::interface_bindings_definitions_only!(
     "../../interfaces/persistent-storage.cddl"
 );
@@ -60,15 +60,18 @@ fn main() {
         .unwrap_or_else(|err| panic!("invalid maximum size: {err}"));
 
     // Answered immediately.
-    machine_id::emit_public_key_request_with_id(0, &machine_id::PublicKeyRequest { tag: () });
-    let Ok(Ok(machine_id::PublicKeyResponse {
+    machine_id_public::emit_public_key_request_with_id(
+        0,
+        &machine_id_public::PublicKeyRequest { tag: () },
+    );
+    let Ok(Ok(machine_id_public::PublicKeyResponse {
         tag: (),
         public_key: machine_public_key,
     })) = kernel_bindings::next_response(0)
         .as_deref()
-        .map(machine_id::PublicKeyResponse::decode)
+        .map(machine_id_public::PublicKeyResponse::decode)
     else {
-        panic!("no valid response from the handler of `machine-id`")
+        panic!("no valid response from the handler of `machine-id-public`")
     };
 
     let mut storage = storage::Storage::new(directory.clone(), max_cache_size);
@@ -97,7 +100,7 @@ fn main() {
                 let response = match files_disks::ListDisksResponse::decode(&message.content) {
                     Ok(files_disks::ListDisksResponse::DisksList(response)) => response,
                     Ok(files_disks::ListDisksResponse::UnknownMachine(_)) => {
-                        panic!("the system and the handler of `machine-id` disagree")
+                        panic!("the system and the handler of `machine-id-public` disagree")
                     }
                     // The system always sends valid responses.
                     Err(_) => unreachable!(),

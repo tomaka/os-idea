@@ -46,7 +46,7 @@
 //!
 //! It has the following fields:
 //!
-//! - `name`: Name of a program of the document, which must handle the `machine-id` interface.
+//! - `name`: Name of a program of the document, which must handle the `machine-id-public` interface.
 //! - `after`: List of names of programs of the document that must have been started before the program
 //!   above is used, for example because it can't do anything without them. Can be omitted.
 //!
@@ -527,8 +527,8 @@ pub enum ErrorKind {
     InvalidHash,
     /// The `type` of a handler is neither `program` nor `system`.
     UnknownHandlerType(String),
-    /// The handler of an interface, or a program of `machine-id-handler`, of `programs-fetch-handler`, or
-    /// of `programs-compilation-cache`, isn't in the document.
+    /// The handler of an interface, or a program of `machine-id-handler`, of
+    /// `programs-fetch-handler`, or of `programs-compilation-cache`, isn't in the document.
     UnknownProgram(String),
     /// Each program of the list uses an interface handled by the next one, and the last program
     /// uses an interface handled by the first one. Never empty.

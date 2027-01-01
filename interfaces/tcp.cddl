@@ -102,7 +102,7 @@ other-failure = [
 ; listening.
 listen-request = [
     tag: 0xa282bd8b35cbcfad,
-    ; Public key of the machine to listen on, as returned by the `machine-id` interface.
+    ; Public key of the machine to listen on, as returned by the `machine-id-public` interface.
     machine-public-key: bytes .size 32,
     ; If 0, the handler chooses a port that isn't in use.
     local-port: 0..65535,

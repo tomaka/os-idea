@@ -13,7 +13,7 @@
 //! - The message of the vault. Messages that aren't UTF-8 aren't supported.
 //!
 //! The vault is stored on the machine that this program runs on, whose public key is obtained with the
-//! `machine-id` interface.
+//! `machine-id-public` interface.
 //!
 //! The vault is opened as soon as the `personal-data-access` interface lists it, and the signature is
 //! obtained through this same interface. The requests of the users wait in the meantime. If the user
@@ -29,7 +29,7 @@ mod files;
 mod vault;
 
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/legacy-files.cddl");
-interface_bindings::interface_bindings!("../../interfaces/machine-id.cddl");
+interface_bindings::interface_bindings!("../../interfaces/machine-id-public.cddl");
 interface_bindings::interface_bindings!("../../interfaces/persistent-storage.cddl");
 interface_bindings::interface_bindings!("../../interfaces/personal-data-access.cddl");
 interface_bindings::interface_bindings!("../../interfaces/realtime-clock.cddl");
@@ -74,15 +74,18 @@ fn main() {
     };
 
     // Answered immediately.
-    machine_id::emit_public_key_request_with_id(0, &machine_id::PublicKeyRequest { tag: () });
-    let Ok(Ok(machine_id::PublicKeyResponse {
+    machine_id_public::emit_public_key_request_with_id(
+        0,
+        &machine_id_public::PublicKeyRequest { tag: () },
+    );
+    let Ok(Ok(machine_id_public::PublicKeyResponse {
         tag: (),
         public_key: machine_public_key,
     })) = kernel_bindings::next_response(0)
         .as_deref()
-        .map(machine_id::PublicKeyResponse::decode)
+        .map(machine_id_public::PublicKeyResponse::decode)
     else {
-        panic!("no valid response from the handler of `machine-id`")
+        panic!("no valid response from the handler of `machine-id-public`")
     };
 
     let mut state = State::Waiting(Vec::new());

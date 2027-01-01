@@ -3,15 +3,17 @@
 //! Binds a UDP port, sends a datagram to itself over IPv6 and over IPv4, waits for both, and
 //! reports the outcome through the `test` interface.
 
-interface_bindings::interface_bindings!("../../interfaces/machine-id.cddl");
+interface_bindings::interface_bindings!("../../interfaces/machine-id-public.cddl");
 interface_bindings::interface_bindings!("../../interfaces/test.cddl");
 interface_bindings::interface_bindings!("../../interfaces/udp.cddl");
 
 fn main() {
-    let machine_id::PublicKeyResponse {
+    let machine_id_public::PublicKeyResponse {
         tag: (),
         public_key: machine_public_key,
-    } = machine_id::emit_public_key_request(&machine_id::PublicKeyRequest { tag: () });
+    } = machine_id_public::emit_public_key_request(&machine_id_public::PublicKeyRequest {
+        tag: (),
+    });
     let udp::BindAnyResponse::BoundAny(udp::BoundAny {
         tag: (),
         local_port,

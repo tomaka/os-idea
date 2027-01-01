@@ -13,7 +13,7 @@ mod http;
 
 pub use http::Response;
 
-use crate::{machine_id, tcp, timer, udp};
+use crate::{machine_id_public, tcp, timer, udp};
 use alloc::{
     collections::{BTreeMap, VecDeque},
     format,
@@ -493,18 +493,18 @@ impl Network {
                 // Both requests are answered immediately.
                 let request_id = self.insert_pending(PendingRequest::Send);
                 self.pending.remove(&request_id);
-                machine_id::emit_public_key_request_with_id(
+                machine_id_public::emit_public_key_request_with_id(
                     request_id,
-                    &machine_id::PublicKeyRequest { tag: () },
+                    &machine_id_public::PublicKeyRequest { tag: () },
                 );
-                let Ok(Ok(machine_id::PublicKeyResponse {
+                let Ok(Ok(machine_id_public::PublicKeyResponse {
                     tag: (),
                     public_key: machine_public_key,
                 })) = kernel_bindings::next_response(request_id)
                     .as_deref()
-                    .map(machine_id::PublicKeyResponse::decode)
+                    .map(machine_id_public::PublicKeyResponse::decode)
                 else {
-                    panic!("no valid response from the handler of `machine-id`")
+                    panic!("no valid response from the handler of `machine-id-public`")
                 };
                 udp::emit_bind_any_request_with_id(
                     request_id,

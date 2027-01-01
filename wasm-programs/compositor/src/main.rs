@@ -30,7 +30,7 @@ mod windows;
 
 interface_bindings::interface_bindings!("../../interfaces/executor.cddl");
 interface_bindings::interface_bindings!("../../interfaces/input.cddl");
-interface_bindings::interface_bindings!("../../interfaces/machine-id.cddl");
+interface_bindings::interface_bindings!("../../interfaces/machine-id-public.cddl");
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/random.cddl");
 interface_bindings::interface_bindings!("../../interfaces/realtime-clock.cddl");
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/tcp.cddl");
@@ -65,7 +65,7 @@ enum PendingRequest {
     ClockTimer,
     /// Request of the [`launcher`] module whose response is sent by the system.
     SystemPublicKey,
-    /// Request of the [`launcher`] module whose response is sent by the handler of `machine-id`.
+    /// Request of the [`launcher`] module whose response is sent by the handler of `machine-id-public`.
     MachineIdHandlerPublicKey,
     /// Starts the program that has this index in the menu.
     StartProgram(usize),

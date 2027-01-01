@@ -6,10 +6,10 @@
 ; with anyone.
 ;
 ; The handler signs any message that it is asked to, as it can't know what the messages mean. A program
-; that it accepts to sign messages for can consequently impersonate the machine, including towards the
-; other machines of the peer-to-peer network, for as long as it has access to this interface. Most
-; programs only need the public key, in order to indicate to other interfaces which machine to use. They
-; must be given access to a handler that refuses everything else.
+; that has access to this interface can consequently impersonate the machine, including towards the
+; other machines of the peer-to-peer network, for as long as it has access to this interface. Only
+; programs that are trusted to do so must be given access to it. The other ones must use the
+; `machine-id-public` interface instead, which only gives access to the public key.
 ;
 ; All the programs that have access to this interface use the same key pair. In order for a signature
 ; made for one purpose to never be valid for another one, the messages to sign should start with a
@@ -40,15 +40,8 @@ sign-request = [
     message: bytes,
 ]
 
-sign-response = signature-response / access-refused-response
-
-; The handler only lets the sender obtain the public key of the machine.
-access-refused-response = [
-    tag: 0xb9c60ac2dc650f78,
-]
-
-signature-response = [
-    tag: 0x85c00e68e88e6131,
+sign-response = [
+    tag: 0xeffd5a697d74911e,
     ; Ed25519 signature of the message, as defined in RFC 8032. This is the variant without any context
     ; or prior hashing.
     signature: bytes .size 64,
@@ -67,10 +60,7 @@ diffie-hellman-request = [
     public-key: bytes .size 32,
 ]
 
-diffie-hellman-response =
-    shared-secret-response /
-    invalid-public-key-response /
-    access-refused-response
+diffie-hellman-response = shared-secret-response / invalid-public-key-response
 
 shared-secret-response = [
     tag: 0x0e2e466c09e28eb0,

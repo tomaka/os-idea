@@ -26,7 +26,7 @@ message =
 ; Asks for the value of an entry.
 get-request = [
     tag: 0x8f20767e84f67479,
-    ; Public key of the machine that stores the entry, as returned by the `machine-id` interface.
+    ; Public key of the machine that stores the entry, as returned by the `machine-id-public` interface.
     machine-public-key: bytes .size 32,
     key: bytes,
 ]

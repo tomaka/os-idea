@@ -17,9 +17,9 @@
 //! interface through a second external program, as the two handlers aren't ready at the same
 //! time.
 //!
-//! Before starting anything else, `init` asks for the public key of the machine through the `machine-id`
-//! interface. The interfaces implemented by `init` only accept to be used for this machine, and the
-//! other programs can thus rely on it being known.
+//! Before starting anything else, `init` asks for the public key of the machine through the
+//! `machine-id-public` interface. The interfaces implemented by `init` only accept to be used for
+//! this machine, and the other programs can thus rely on it being known.
 //!
 //! As the entries of a program disappear from the cache when it terminates, and as `init` only terminates
 //! when the system stops, all the programs are compiled again after a reboot.
@@ -62,10 +62,12 @@ mod cache_bindings {
 use cache_bindings::cache;
 
 mod machine_id_bindings {
-    interface_bindings::interface_bindings_definitions_only!("../interfaces/machine-id.cddl");
+    interface_bindings::interface_bindings_definitions_only!(
+        "../interfaces/machine-id-public.cddl"
+    );
 }
 
-use machine_id_bindings::machine_id;
+use machine_id_bindings::machine_id_public;
 
 /// Programs started by `init`, and state of the native implementation of the `executor` interface.
 pub struct Programs {
@@ -90,7 +92,7 @@ pub struct Programs {
     /// [`ExecutorInterface::next_program_to_fetch`]. For each of them, exactly one request that has
     /// this identifier has been sent to the handler and hasn't been answered yet.
     fetches: BTreeMap<u32, Fetch>,
-    /// Public key of the external program that uses the `machine-id` interface as long as
+    /// Public key of the external program that uses the `machine-id-public` interface as long as
     /// [`Programs::machine_id`] is [`MachineId::Pending`], then the `cache` interface.
     cache_user_public_key: [u8; 32],
     /// Secret key passed to the `compiler` module.
@@ -140,7 +142,7 @@ enum MachineId {
     // TODO: if the handler never answers, or if one of these programs isn't on the boot disk, the other
     // programs never start
     Pending {
-        /// Program to use as the handler of the `machine-id` interface.
+        /// Program to use as the handler of the `machine-id-public` interface.
         handler: PendingHandler,
         /// `true` if the public key has been asked for. In that case, an external program whose public
         /// key is [`Programs::cache_user_public_key`] is registered in the executor and has sent
@@ -282,7 +284,8 @@ impl Programs {
         }
     }
 
-    /// Returns the public key of the machine, as returned by the handler of the `machine-id` interface.
+    /// Returns the public key of the machine, as returned by the handler of the `machine-id-public`
+    /// interface.
     ///
     /// Returns `None` if it isn't known, or isn't known yet. In the latter case, the only programs that
     /// are running are the ones necessary to obtain it.
@@ -330,11 +333,11 @@ impl Programs {
                     StartupProgramState::Started(public_key) => {
                         match executor.register_external_program(
                             self.cache_user_public_key,
-                            [(machine_id::HASH, public_key)],
+                            [(machine_id_public::HASH, public_key)],
                         ) {
                             Ok(()) => {
                                 let mut message = Vec::new();
-                                machine_id::PublicKeyRequest { tag: () }
+                                machine_id_public::PublicKeyRequest { tag: () }
                                     .encode_into(|bytes| message.extend_from_slice(bytes));
                                 executor
                                     .send_external_message(
@@ -342,7 +345,7 @@ impl Programs {
                                         program_mailbox::Delivery {
                                             sender_public_key: &self.cache_user_public_key,
                                             kind: program_mailbox::DeliveryKind::Request {
-                                                interface: machine_id::HASH,
+                                                interface: machine_id_public::HASH,
                                                 id: 0,
                                             },
                                             message: &message,
@@ -637,7 +640,7 @@ impl Programs {
                     // There is only one request. Its response is the only possible message.
                     let machine_public_key = match message.kind {
                         program_mailbox::DeliveryKind::Response { .. } => {
-                            machine_id::PublicKeyResponse::decode(message.message)
+                            machine_id_public::PublicKeyResponse::decode(message.message)
                                 .ok()
                                 .map(|response| response.public_key)
                         }
@@ -973,7 +976,7 @@ impl PendingHandler {
 mod tests {
     use super::{
         ArtifactsCache, Mmap, PrepareProgramError, Programs, Response, StartupProgramState, cache,
-        executor_bindings, machine_id,
+        executor_bindings, machine_id_public,
     };
     use crate::compiler::{ProgramArtifact, prepare_program};
     use alloc::{
@@ -1653,8 +1656,8 @@ mod tests {
             let is_designated = random[0] % 16 != 0;
             let is_broken = random[1] % 16 == 0;
             let has_machine_id = random[2] % 16 != 0;
-            // What `machine-id` does when it is asked for the public key: terminate, send an invalid
-            // response, or answer.
+            // What `machine-id-public` does when it is asked for the public key: terminate, send an
+            // invalid response, or answer.
             let machine_id_behavior = random[3] % 16;
             let is_machine_known = has_machine_id && machine_id_behavior >= 2;
             let system_interface = BTreeMap::from([(
@@ -1844,7 +1847,8 @@ mod tests {
                             };
                             assert_eq!(*message.sender_public_key, CACHE_USER_PUBLIC_KEY);
                             let mut response = Vec::new();
-                            if machine_id::PublicKeyRequest::decode(message.message).is_ok() {
+                            if machine_id_public::PublicKeyRequest::decode(message.message).is_ok()
+                            {
                                 assert!(has_machine_id && round == 0);
                                 // No other program has been started yet.
                                 assert!(programs.startup_programs.iter().all(|program| {
@@ -1859,7 +1863,7 @@ mod tests {
                                         continue;
                                     }
                                     1 => response.push(0xff),
-                                    _ => machine_id::PublicKeyResponse {
+                                    _ => machine_id_public::PublicKeyResponse {
                                         tag: (),
                                         public_key: MACHINE_PUBLIC_KEY,
                                     }

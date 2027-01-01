@@ -142,7 +142,7 @@ other-failure = [
 ; that response. No change can be missed.
 list-disks-request = [
     tag: 0x4ab85af2cf111303,
-    ; Public key of the machine that the disks are connected to, as returned by the `machine-id`
+    ; Public key of the machine that the disks are connected to, as returned by the `machine-id-public`
     ; interface.
     machine-public-key: bytes .size 32,
     ; If `nil`, the request is answered immediately. Otherwise, it is answered as soon as the

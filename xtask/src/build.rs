@@ -37,7 +37,10 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/cache.cd
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/files-disks.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cddl");
-interface_bindings::interface_bindings_definitions_only!("../interfaces/machine-id.cddl");
+interface_bindings::interface_bindings_definitions_only!(
+    "../interfaces/machine-id-private-public.cddl"
+);
+interface_bindings::interface_bindings_definitions_only!("../interfaces/machine-id-public.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
@@ -134,8 +137,8 @@ pub fn build(
     // it.
     // `p2p-bin` obtains the programs that aren't on the boot disk from the peer-to-peer network, which
     // it only connects to once `p2p-server-starter` has asked it to.
-    // `init` starts `machine-id` before all the other ones, in order to know the public key of the machine.
-    // `cache-prefix-wrapper` adds a prefix to the entries that `init` stores in the cache.
+    // `init` starts `machine-id` before all the other ones, in order to know the public key of the
+    // machine. `cache-prefix-wrapper` adds a prefix to the entries that `init` stores in the cache.
     let mut startup_programs = String::from(
         "[machine-id-handler]\nname = \"machine-id\"\n\n\
          [programs-fetch-handler]\nname = \"p2p-bin\"\nafter = [\"p2p-server-starter\"]\n\n\
@@ -160,12 +163,12 @@ pub fn build(
                 vulkan::HASH,
             ][..],
             // The programs that it starts use the same handler.
-            &[(machine_id::HASH, "machine-id-public-key")][..],
+            &[(machine_id_public::HASH, "machine-id")][..],
         ),
         (
             "filesystem-coordinator",
             &[files_disks::HASH, random::HASH, timer::HASH][..],
-            &[(machine_id::HASH, "machine-id-public-key")][..],
+            &[(machine_id_public::HASH, "machine-id")][..],
         ),
         (
             "http3-test",
@@ -176,20 +179,15 @@ pub fn build(
                 timer::HASH,
                 udp::HASH,
             ][..],
-            &[(machine_id::HASH, "machine-id-public-key")][..],
+            &[(machine_id_public::HASH, "machine-id")][..],
         ),
         ("machine-id", &[][..], &[][..]),
         (
-            "machine-id-public-key",
-            &[][..],
-            &[(machine_id::HASH, "machine-id")][..],
-        ),
-        (
             "p2p-bin",
             &[random::HASH, realtime_clock::HASH, timer::HASH, udp::HASH][..],
-            // No other program must have access to `machine-id` rather than to
-            // `machine-id-public-key`, as it makes it possible to impersonate the machine.
-            &[(machine_id::HASH, "machine-id")][..],
+            // No other program must have access to `machine-id-private-public` rather than to
+            // `machine-id-public`, as it makes it possible to impersonate the machine.
+            &[(machine_id_private_public::HASH, "machine-id")][..],
         ),
         (
             "p2p-server-starter",
@@ -205,7 +203,7 @@ pub fn build(
         (
             "udp-test",
             &[test::HASH, udp::HASH][..],
-            &[(machine_id::HASH, "machine-id-public-key")][..],
+            &[(machine_id_public::HASH, "machine-id")][..],
         ),
     ] {
         if name == "compositor" && !include_graphical {

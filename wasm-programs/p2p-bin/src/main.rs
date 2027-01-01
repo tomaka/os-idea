@@ -9,7 +9,7 @@
 //! The program doesn't run any node until it is asked to, and the node is shut down when the program
 //! that has asked for it terminates. The node is identified by the public key of the machine, and
 //! there is consequently never more than one. The private key is never known by this program, which
-//! instead uses the `machine-id` interface in order to sign messages.
+//! instead uses the `machine-id-private-public` interface in order to sign messages.
 //!
 //! The blobs that are downloaded are never entirely in memory. The node stops downloading when the
 //! program that has asked for the blob is too far behind.
@@ -41,7 +41,7 @@ interface_bindings::interface_bindings_definitions_only!(
     "../../interfaces/content-address-fetch.cddl"
 );
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/p2p-server.cddl");
-interface_bindings::interface_bindings!("../../interfaces/machine-id.cddl");
+interface_bindings::interface_bindings!("../../interfaces/machine-id-private-public.cddl");
 interface_bindings::interface_bindings!("../../interfaces/random.cddl");
 interface_bindings::interface_bindings!("../../interfaces/realtime-clock.cddl");
 interface_bindings::interface_bindings!("../../interfaces/timer.cddl");
@@ -145,15 +145,18 @@ struct RunningNode {
 
 fn main() {
     // Answered immediately. This is also the public key of all the nodes.
-    machine_id::emit_public_key_request_with_id(0, &machine_id::PublicKeyRequest { tag: () });
-    let Ok(Ok(machine_id::PublicKeyResponse {
+    machine_id_private_public::emit_public_key_request_with_id(
+        0,
+        &machine_id_private_public::PublicKeyRequest { tag: () },
+    );
+    let Ok(Ok(machine_id_private_public::PublicKeyResponse {
         tag: (),
         public_key: machine_public_key,
     })) = kernel_bindings::next_response(0)
         .as_deref()
-        .map(machine_id::PublicKeyResponse::decode)
+        .map(machine_id_private_public::PublicKeyResponse::decode)
     else {
-        panic!("no valid response from the handler of `machine-id`")
+        panic!("no valid response from the handler of `machine-id-private-public`")
     };
 
     // All the moments passed to the nodes are measured since this one.
@@ -329,9 +332,9 @@ fn main() {
                             PendingRequest::Sign { local_port },
                         );
                         node.signatures.insert(request_id, signature_id);
-                        machine_id::emit_sign_request_with_id(
+                        machine_id_private_public::emit_sign_request_with_id(
                             request_id,
-                            &machine_id::SignRequest {
+                            &machine_id_private_public::SignRequest {
                                 tag: (),
                                 message: &message,
                             },
@@ -831,15 +834,10 @@ fn main() {
                 nodes_to_poll.insert(node.local_port);
             }
             PendingRequest::Sign { local_port } => {
-                let Ok(response) = machine_id::SignResponse::decode(&message.content) else {
-                    unreachable!()
-                };
-                let machine_id::SignResponse::SignatureResponse(machine_id::SignatureResponse {
-                    tag: (),
-                    signature,
-                }) = response
+                let Ok(machine_id_private_public::SignResponse { tag: (), signature }) =
+                    machine_id_private_public::SignResponse::decode(&message.content)
                 else {
-                    panic!("the handler of `machine-id` refuses to sign")
+                    unreachable!()
                 };
                 let Some((node, signature_id)) = nodes.get_mut(&local_port).and_then(|node| {
                     let signature_id = node.signatures.remove(&request_id)?;
