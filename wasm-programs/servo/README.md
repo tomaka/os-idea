@@ -13,12 +13,14 @@ instead of being sent upstream:
 
 ## Status
 
-`ports/redshirt` is a program that loads a page, takes a screenshot of it, and sends the screenshot
-through the `test` interface. It draws pages with text, boxes and colors correctly, and was checked
-in Redshirt's executor with lavapipe as GPU. What's missing:
+`ports/redshirt` is a program that shows a page on the preferred display of the `vulkan`
+interface, which is a window when the program is started by the compositor. With `--screenshot`, it
+instead sends an image of the page through the `test` interface once the page has loaded. It draws
+pages with text, boxes and colors correctly, and was checked in Redshirt's executor with lavapipe as
+GPU, both with a virtual display and with `--screenshot`. What's missing:
 
-- **Showing the page.** The program draws into an image in memory, not into a window of the
-  compositor, and doesn't handle input.
+- **Input.** The program doesn't handle the mouse and the keyboard, and the URL can only be passed
+  as an argument.
 - **Files.** Programs with threads can't open files yet, so nothing that Servo stores (cookies, local
   storage, cache) is kept. Servo logs a warning each time it fails to open one.
 - **`setjmp` and `longjmp`.** `third_party/redshirt/include/setjmp.h` replaces them with a version

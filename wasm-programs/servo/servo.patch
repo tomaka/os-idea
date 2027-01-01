@@ -1059,10 +1059,10 @@ index ba81b526c..35ca860eb 100644
  dwrote = { workspace = true }
  
 diff --git a/components/shared/fonts/font_identifier.rs b/components/shared/fonts/font_identifier.rs
-index b9dab8c66..f9aa93b3e 100644
+index b9dab8c66..005110a10 100644
 --- a/components/shared/fonts/font_identifier.rs
 +++ b/components/shared/fonts/font_identifier.rs
-@@ -24,7 +24,12 @@ impl FontIdentifier {
+@@ -24,7 +24,14 @@ impl FontIdentifier {
      }
  }
  
@@ -1073,10 +1073,12 @@ index b9dab8c66..f9aa93b3e 100644
 +    target_os = "freebsd",
 +    target_os = "wasi"
 +))]
++// Redshirt doesn't use the functions that open files.
++#[cfg_attr(target_os = "wasi", allow(unused_imports))]
  mod platform {
      use std::fs::File;
      use std::path::{Path, PathBuf};
-@@ -66,6 +71,16 @@ mod platform {
+@@ -66,6 +73,16 @@ mod platform {
              }
          }
  
@@ -1108,7 +1110,7 @@ index 9f501bae9..b58c15a2f 100644
  
 diff --git a/components/shared/fonts/redshirt.rs b/components/shared/fonts/redshirt.rs
 new file mode 100644
-index 000000000..556d2b8a7
+index 000000000..937a6c41d
 --- /dev/null
 +++ b/components/shared/fonts/redshirt.rs
 @@ -0,0 +1,114 @@
@@ -1123,7 +1125,7 @@ index 000000000..556d2b8a7
 +//! its hash through the `content-address-fetch` interface.
 +
 +use std::collections::HashMap;
-+use std::sync::{Arc, Mutex, RwLock};
++use std::sync::{Mutex, RwLock};
 +
 +use crate::FontData;
 +
@@ -1277,10 +1279,10 @@ index d4a0cd591..5c42e4579 100644
  workspace = true
 diff --git a/ports/redshirt/Cargo.toml b/ports/redshirt/Cargo.toml
 new file mode 100644
-index 000000000..163480333
+index 000000000..14d89f82b
 --- /dev/null
 +++ b/ports/redshirt/Cargo.toml
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,29 @@
 +[package]
 +name = "servo-redshirt"
 +version = "0.1.0"
@@ -1296,6 +1298,7 @@ index 000000000..163480333
 +path = "src/main.rs"
 +
 +[dependencies]
++ash = { version = "0.38.0", default-features = false }
 +base64 = { workspace = true }
 +dpi = { workspace = true }
 +euclid = { workspace = true }
@@ -1311,10 +1314,10 @@ index 000000000..163480333
 +url = { workspace = true }
 diff --git a/ports/redshirt/src/main.rs b/ports/redshirt/src/main.rs
 new file mode 100644
-index 000000000..ea679245e
+index 000000000..8cf26a7b0
 --- /dev/null
 +++ b/ports/redshirt/src/main.rs
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,262 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -1327,12 +1330,16 @@ index 000000000..ea679245e
 +//! hexadecimal, `<weight>` is between 1 and 1000, and `<italic>` is `0` or `1`. The files are
 +//! obtained through the `content-address-fetch` interface.
 +//!
-+//! TODO: show the page in a window of the compositor instead of reporting the image on the `test`
-+//! interface.
++//! The page is shown on the preferred display of the `vulkan` interface, which is a window when the
++//! program is started by the compositor. With the `--screenshot` argument, the program instead
++//! sends an image of the page through the `test` interface once the page has loaded, then exits.
++//!
++//! TODO: handle the mouse and the keyboard.
 +
 +// Provides the `vk*` functions that ANGLE uses.
 +extern crate vulkan;
 +
++use std::cell::Cell;
 +use std::rc::Rc;
 +use std::time::Duration;
 +
@@ -1342,6 +1349,8 @@ index 000000000..ea679245e
 +    EventLoopWaker, LoadStatus, RenderingContext, ServoBuilder, SoftwareRenderingContext,
 +    WebViewBuilder, WebViewDelegate,
 +};
++
++mod screen;
 +
 +mod bindings {
 +    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/test.cddl");
@@ -1383,11 +1392,15 @@ index 000000000..ea679245e
 +    fn wake(&self) {}
 +}
 +
-+struct Delegate;
++struct Delegate {
++    /// Set to `true` when a new frame has been painted.
++    new_frame: Rc<Cell<bool>>,
++}
 +
 +impl WebViewDelegate for Delegate {
 +    fn notify_new_frame_ready(&self, webview: servo::WebView) {
 +        webview.paint();
++        self.new_frame.set(true);
 +    }
 +}
 +
@@ -1403,7 +1416,12 @@ index 000000000..ea679245e
 +    }));
 +    let mut url = String::from("data:text/html,<h1>Hello from Servo</h1>");
 +    let mut fonts = Vec::new();
++    let mut screenshot = false;
 +    for argument in std::env::args().skip(1) {
++        if argument == "--screenshot" {
++            screenshot = true;
++            continue;
++        }
 +        let Some(font) = argument.strip_prefix("--font=") else {
 +            url = argument;
 +            continue;
@@ -1451,7 +1469,19 @@ index 000000000..ea679245e
 +    // compiled for Redshirt.
 +    let _ = rustls_rustcrypto::provider().install_default();
 +
-+    let size = PhysicalSize::new(800, 600);
++    let mut screen = if screenshot {
++        None
++    } else {
++        match screen::Screen::new() {
++            Some(screen) => Some(screen),
++            None => {
++                report("no display\n");
++                return;
++            },
++        }
++    };
++    let (width, height) = screen.as_ref().map_or((800, 600), |screen| screen.size());
++    let size = PhysicalSize::new(width, height);
 +    let rendering_context: Rc<dyn RenderingContext> = match SoftwareRenderingContext::new(size) {
 +        Ok(context) => Rc::new(context),
 +        Err(error) => {
@@ -1470,10 +1500,35 @@ index 000000000..ea679245e
 +        .event_loop_waker(Box::new(Waker))
 +        .build();
 +    report("servo started\n");
++    let new_frame = Rc::new(Cell::new(false));
 +    let webview = WebViewBuilder::new(&servo, rendering_context.clone())
-+        .delegate(Rc::new(Delegate))
++        .delegate(Rc::new(Delegate {
++            new_frame: new_frame.clone(),
++        }))
 +        .url(url)
 +        .build();
++
++    if let Some(screen) = &mut screen {
++        let Ok(rectangle_width) = i32::try_from(width) else {
++            unreachable!()
++        };
++        let Ok(rectangle_height) = i32::try_from(height) else {
++            unreachable!()
++        };
++        let rectangle =
++            servo::DeviceIntRect::from_size(servo::DeviceIntSize::new(rectangle_width, rectangle_height));
++        loop {
++            servo.spin_event_loop();
++            if new_frame.replace(false) {
++                match rendering_context.read_to_image(rectangle) {
++                    Some(image) => screen.present(image.as_raw()),
++                    None => report("failed to read the frame\n"),
++                }
++            }
++            // TODO: wait for the event loop waker or for input instead of polling
++            std::thread::sleep(Duration::from_millis(5));
++        }
++    }
 +
 +    while !matches!(
 +        webview.load_status(),
@@ -1524,6 +1579,441 @@ index 000000000..ea679245e
 +) -> ! {
 +    report("a C++ exception has been thrown\n");
 +    std::process::abort()
++}
+diff --git a/ports/redshirt/src/screen.rs b/ports/redshirt/src/screen.rs
+new file mode 100644
+index 000000000..0c08a3c9a
+--- /dev/null
++++ b/ports/redshirt/src/screen.rs
+@@ -0,0 +1,429 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Shows images on the preferred display of the `vulkan` interface, which is a window when the
++//! program is started by the compositor.
++//!
++//! Servo draws into an image in memory. Each frame is copied to a buffer of the GPU, then from this
++//! buffer to an image of the swapchain.
++
++use ash::vk;
++
++/// Display, and everything that is necessary in order to show images on it.
++pub struct Screen {
++    instance: ash::Instance,
++    surface_instance: ash::khr::surface::Instance,
++    surface: vk::SurfaceKHR,
++    device: ash::Device,
++    swapchain_device: ash::khr::swapchain::Device,
++    queue: vk::Queue,
++    swapchain: vk::SwapchainKHR,
++    images: Vec<vk::Image>,
++    /// `true` if the images of the swapchain start with the blue rather than the red.
++    blue_first: bool,
++    /// Size of the images in pixels.
++    extent: vk::Extent2D,
++    /// Host-visible memory of [`Screen::buffer`], and its mapping.
++    memory: vk::DeviceMemory,
++    mapping: *mut u8,
++    /// Buffer that is copied to the images, with four bytes per pixel.
++    buffer: vk::Buffer,
++    command_pool: vk::CommandPool,
++    command_buffer: vk::CommandBuffer,
++    /// Signaled when an image has been acquired.
++    acquired: vk::Fence,
++    /// Signaled when the GPU isn't using the buffer anymore.
++    copied: vk::Fence,
++    /// Signaled when the image can be presented.
++    rendered: vk::Semaphore,
++}
++
++impl Screen {
++    /// Uses the first mode of the preferred display. Returns `None` if there is no display.
++    ///
++    /// # Panic
++    ///
++    /// Panics if the GPU doesn't work.
++    pub fn new() -> Option<Screen> {
++        // SAFETY: the function is the `vkGetInstanceProcAddr` of the Vulkan library.
++        let entry = unsafe {
++            ash::Entry::from_static_fn(ash::StaticFn {
++                get_instance_proc_addr: vulkan::vkGetInstanceProcAddr,
++            })
++        };
++        let instance_extensions = [ash::khr::surface::NAME.as_ptr(), ash::khr::display::NAME.as_ptr()];
++        // SAFETY: the parameters are valid.
++        let instance = unsafe {
++            entry.create_instance(
++                &vk::InstanceCreateInfo::default()
++                    .application_info(&vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1))
++                    .enabled_extension_names(&instance_extensions),
++                None,
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkCreateInstance failed: {err}"));
++        let surface_instance = ash::khr::surface::Instance::new(&entry, &instance);
++        let display_instance = ash::khr::display::Instance::new(&entry, &instance);
++
++        // SAFETY: the instance is valid.
++        let physical_devices = unsafe { instance.enumerate_physical_devices() }
++            .unwrap_or_else(|err| panic!("vkEnumeratePhysicalDevices failed: {err}"));
++        let &physical_device = physical_devices.first()?;
++        // SAFETY: the physical device is valid.
++        let display = *unsafe {
++            display_instance.get_physical_device_display_properties(physical_device)
++        }
++        .unwrap_or_else(|err| panic!("vkGetPhysicalDeviceDisplayPropertiesKHR failed: {err}"))
++        .first()?;
++        // SAFETY: the display is valid.
++        let mode = *unsafe {
++            display_instance.get_display_mode_properties(physical_device, display.display)
++        }
++        .unwrap_or_else(|err| panic!("vkGetDisplayModePropertiesKHR failed: {err}"))
++        .first()?;
++        let extent = mode.parameters.visible_region;
++        // SAFETY: the parameters are valid.
++        let surface = unsafe {
++            display_instance.create_display_plane_surface(
++                &vk::DisplaySurfaceCreateInfoKHR::default()
++                    .display_mode(mode.display_mode)
++                    .image_extent(extent),
++                None,
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkCreateDisplayPlaneSurfaceKHR failed: {err}"));
++
++        // SAFETY: the physical device is valid.
++        let families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
++        let Some(family_index) = (0..).zip(&families).map(|(index, _)| index).find(|index| {
++            families[usize::try_from(*index).unwrap_or(usize::MAX)]
++                .queue_flags
++                .intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER) &&
++                // SAFETY: the parameters are valid.
++                unsafe {
++                    surface_instance.get_physical_device_surface_support(
++                        physical_device,
++                        *index,
++                        surface,
++                    )
++                }
++                .unwrap_or(false)
++        }) else {
++            panic!("no queue can present images")
++        };
++        let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
++        // SAFETY: the parameters are valid.
++        let device = unsafe {
++            instance.create_device(
++                physical_device,
++                &vk::DeviceCreateInfo::default()
++                    .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
++                        .queue_family_index(family_index)
++                        .queue_priorities(&[1.0])])
++                    .enabled_extension_names(&device_extensions),
++                None,
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkCreateDevice failed: {err}"));
++        // SAFETY: the queue exists.
++        let queue = unsafe { device.get_device_queue(family_index, 0) };
++        let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
++
++        // SAFETY: the parameters are valid.
++        let (capabilities, formats) = unsafe {
++            (
++                surface_instance.get_physical_device_surface_capabilities(physical_device, surface),
++                surface_instance.get_physical_device_surface_formats(physical_device, surface),
++            )
++        };
++        let capabilities = capabilities
++            .unwrap_or_else(|err| panic!("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: {err}"));
++        let formats =
++            formats.unwrap_or_else(|err| panic!("vkGetPhysicalDeviceSurfaceFormatsKHR failed: {err}"));
++        // The frames of Servo are in sRGB, so they must be copied as they are.
++        let Some(format) = formats.iter().map(|format| format.format).find(|format| {
++            [
++                vk::Format::B8G8R8A8_UNORM,
++                vk::Format::R8G8B8A8_UNORM,
++                vk::Format::B8G8R8A8_SRGB,
++                vk::Format::R8G8B8A8_SRGB,
++            ]
++            .contains(format)
++        }) else {
++            panic!("the display doesn't support any format with 8 bits per component")
++        };
++        // SAFETY: the parameters are valid.
++        let swapchain = unsafe {
++            swapchain_device.create_swapchain(
++                &vk::SwapchainCreateInfoKHR::default()
++                    .surface(surface)
++                    .min_image_count(capabilities.min_image_count.max(2))
++                    .image_format(format)
++                    .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
++                    .image_extent(extent)
++                    .image_array_layers(1)
++                    .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
++                    .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
++                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
++                    .present_mode(vk::PresentModeKHR::FIFO)
++                    .clipped(true),
++                None,
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkCreateSwapchainKHR failed: {err}"));
++        // SAFETY: the swapchain is valid.
++        let images = unsafe { swapchain_device.get_swapchain_images(swapchain) }
++            .unwrap_or_else(|err| panic!("vkGetSwapchainImagesKHR failed: {err}"));
++
++        let buffer_size = u64::from(extent.width) * u64::from(extent.height) * 4;
++        // SAFETY: the parameters are valid.
++        let buffer = unsafe {
++            device.create_buffer(
++                &vk::BufferCreateInfo::default()
++                    .size(buffer_size)
++                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
++                None,
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkCreateBuffer failed: {err}"));
++        // SAFETY: the buffer is valid.
++        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
++        // SAFETY: the physical device is valid.
++        let memory_properties =
++            unsafe { instance.get_physical_device_memory_properties(physical_device) };
++        let Some(memory_type) = (0..memory_properties.memory_type_count).find(|index| {
++            requirements.memory_type_bits & (1 << index) != 0 &&
++                memory_properties.memory_types[usize::try_from(*index).unwrap_or(usize::MAX)]
++                    .property_flags
++                    .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
++        }) else {
++            panic!("no host-visible memory")
++        };
++        // SAFETY: the parameters are valid.
++        let (memory, mapping) = unsafe {
++            let memory = device
++                .allocate_memory(
++                    &vk::MemoryAllocateInfo::default()
++                        .allocation_size(requirements.size)
++                        .memory_type_index(memory_type),
++                    None,
++                )
++                .unwrap_or_else(|err| panic!("vkAllocateMemory failed: {err}"));
++            device
++                .bind_buffer_memory(buffer, memory, 0)
++                .unwrap_or_else(|err| panic!("vkBindBufferMemory failed: {err}"));
++            let mapping = device
++                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
++                .unwrap_or_else(|err| panic!("vkMapMemory failed: {err}"));
++            (memory, mapping.cast::<u8>())
++        };
++
++        // SAFETY: the parameters are valid.
++        let (command_pool, acquired, copied, rendered) = unsafe {
++            (
++                device.create_command_pool(
++                    &vk::CommandPoolCreateInfo::default()
++                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
++                        .queue_family_index(family_index),
++                    None,
++                ),
++                device.create_fence(&vk::FenceCreateInfo::default(), None),
++                device.create_fence(
++                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
++                    None,
++                ),
++                device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None),
++            )
++        };
++        let command_pool =
++            command_pool.unwrap_or_else(|err| panic!("vkCreateCommandPool failed: {err}"));
++        // SAFETY: the parameters are valid.
++        let command_buffer = unsafe {
++            device.allocate_command_buffers(
++                &vk::CommandBufferAllocateInfo::default()
++                    .command_pool(command_pool)
++                    .level(vk::CommandBufferLevel::PRIMARY)
++                    .command_buffer_count(1),
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkAllocateCommandBuffers failed: {err}"))[0];
++
++        Some(Screen {
++            instance,
++            surface_instance,
++            surface,
++            device,
++            swapchain_device,
++            queue,
++            swapchain,
++            images,
++            blue_first: format == vk::Format::B8G8R8A8_UNORM || format == vk::Format::B8G8R8A8_SRGB,
++            extent,
++            memory,
++            mapping,
++            buffer,
++            command_pool,
++            command_buffer,
++            acquired: acquired.unwrap_or_else(|err| panic!("vkCreateFence failed: {err}")),
++            copied: copied.unwrap_or_else(|err| panic!("vkCreateFence failed: {err}")),
++            rendered: rendered.unwrap_or_else(|err| panic!("vkCreateSemaphore failed: {err}")),
++        })
++    }
++
++    /// Returns the width and height of the display in pixels.
++    #[inline]
++    pub fn size(&self) -> (u32, u32) {
++        (self.extent.width, self.extent.height)
++    }
++
++    /// Shows an image, whose pixels are in the RGBA order, row by row, and which must have the
++    /// size returned by [`Screen::size`].
++    ///
++    /// # Panic
++    ///
++    /// Panics if the image doesn't have the right size, or if the GPU doesn't work.
++    pub fn present(&mut self, pixels: &[u8]) {
++        let length = usize::try_from(u64::from(self.extent.width) * u64::from(self.extent.height) * 4)
++            .unwrap_or(usize::MAX);
++        assert_eq!(pixels.len(), length);
++
++        // SAFETY: the objects are valid, and the buffer isn't used by the GPU once `copied` is
++        // signaled.
++        unsafe {
++            self.device
++                .wait_for_fences(&[self.copied], true, u64::MAX)
++                .unwrap_or_else(|err| panic!("vkWaitForFences failed: {err}"));
++            self.device
++                .reset_fences(&[self.copied])
++                .unwrap_or_else(|err| panic!("vkResetFences failed: {err}"));
++
++            let mapping = std::slice::from_raw_parts_mut(self.mapping, length);
++            if self.blue_first {
++                for (out, pixel) in mapping.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
++                    out.copy_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
++                }
++            } else {
++                mapping.copy_from_slice(pixels);
++            }
++            self.device
++                .flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
++                    .memory(self.memory)
++                    .size(vk::WHOLE_SIZE)])
++                .unwrap_or_else(|err| panic!("vkFlushMappedMemoryRanges failed: {err}"));
++
++            let (image_index, _) = self
++                .swapchain_device
++                .acquire_next_image(self.swapchain, u64::MAX, vk::Semaphore::null(), self.acquired)
++                .unwrap_or_else(|err| panic!("vkAcquireNextImageKHR failed: {err}"));
++            self.device
++                .wait_for_fences(&[self.acquired], true, u64::MAX)
++                .unwrap_or_else(|err| panic!("vkWaitForFences failed: {err}"));
++            self.device
++                .reset_fences(&[self.acquired])
++                .unwrap_or_else(|err| panic!("vkResetFences failed: {err}"));
++            let image = self.images[usize::try_from(image_index).unwrap_or(usize::MAX)];
++
++            let range = vk::ImageSubresourceRange::default()
++                .aspect_mask(vk::ImageAspectFlags::COLOR)
++                .level_count(1)
++                .layer_count(1);
++            self.device
++                .begin_command_buffer(
++                    self.command_buffer,
++                    &vk::CommandBufferBeginInfo::default()
++                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
++                )
++                .unwrap_or_else(|err| panic!("vkBeginCommandBuffer failed: {err}"));
++            self.device.cmd_pipeline_barrier(
++                self.command_buffer,
++                vk::PipelineStageFlags::TOP_OF_PIPE,
++                vk::PipelineStageFlags::TRANSFER,
++                vk::DependencyFlags::empty(),
++                &[],
++                &[],
++                &[vk::ImageMemoryBarrier::default()
++                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++                    .old_layout(vk::ImageLayout::UNDEFINED)
++                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
++                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .image(image)
++                    .subresource_range(range)],
++            );
++            self.device.cmd_copy_buffer_to_image(
++                self.command_buffer,
++                self.buffer,
++                image,
++                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
++                &[vk::BufferImageCopy::default()
++                    .image_subresource(
++                        vk::ImageSubresourceLayers::default()
++                            .aspect_mask(vk::ImageAspectFlags::COLOR)
++                            .layer_count(1),
++                    )
++                    .image_extent(vk::Extent3D {
++                        width: self.extent.width,
++                        height: self.extent.height,
++                        depth: 1,
++                    })],
++            );
++            self.device.cmd_pipeline_barrier(
++                self.command_buffer,
++                vk::PipelineStageFlags::TRANSFER,
++                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
++                vk::DependencyFlags::empty(),
++                &[],
++                &[],
++                &[vk::ImageMemoryBarrier::default()
++                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
++                    .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
++                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .image(image)
++                    .subresource_range(range)],
++            );
++            self.device
++                .end_command_buffer(self.command_buffer)
++                .unwrap_or_else(|err| panic!("vkEndCommandBuffer failed: {err}"));
++            self.device
++                .queue_submit(
++                    self.queue,
++                    &[vk::SubmitInfo::default()
++                        .command_buffers(&[self.command_buffer])
++                        .signal_semaphores(&[self.rendered])],
++                    self.copied,
++                )
++                .unwrap_or_else(|err| panic!("vkQueueSubmit failed: {err}"));
++            self.swapchain_device
++                .queue_present(
++                    self.queue,
++                    &vk::PresentInfoKHR::default()
++                        .wait_semaphores(&[self.rendered])
++                        .swapchains(&[self.swapchain])
++                        .image_indices(&[image_index]),
++                )
++                .unwrap_or_else(|err| panic!("vkQueuePresentKHR failed: {err}"));
++        }
++    }
++}
++
++impl Drop for Screen {
++    fn drop(&mut self) {
++        // SAFETY: the objects aren't used anymore once the device is idle.
++        unsafe {
++            let _ = self.device.device_wait_idle();
++            self.device.destroy_semaphore(self.rendered, None);
++            self.device.destroy_fence(self.copied, None);
++            self.device.destroy_fence(self.acquired, None);
++            self.device.destroy_command_pool(self.command_pool, None);
++            self.device.destroy_buffer(self.buffer, None);
++            self.device.free_memory(self.memory, None);
++            self.swapchain_device.destroy_swapchain(self.swapchain, None);
++            self.device.destroy_device(None);
++            self.surface_instance.destroy_surface(self.surface, None);
++            self.instance.destroy_instance(None);
++        }
++    }
 +}
 diff --git a/third_party/redshirt/include/setjmp.h b/third_party/redshirt/include/setjmp.h
 new file mode 100644
