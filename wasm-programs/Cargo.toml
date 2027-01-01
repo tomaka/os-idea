@@ -8,6 +8,7 @@ members = [
     "filesystem-coordinator",
     "http3-test",
     "legacy-files-to-persistent-storage",
+    "machine-id",
     "p2p-bin",
     "p2p-lib",
     "p2p-lib-mdns",

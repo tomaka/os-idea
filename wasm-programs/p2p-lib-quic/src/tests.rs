@@ -36,7 +36,9 @@ fn fuzz_two_programs() {
     struct Program {
         endpoint: Endpoint,
         config: Config,
-        public_key: [u8; 32],
+        private_key: ed25519_dalek::SigningKey,
+        /// Messages that the endpoint has asked to sign, by time when the signature is ready.
+        signatures: BTreeMap<(Duration, ConnectionId), Vec<u8>>,
         /// Address that the datagrams of the program are sent from and received on.
         address: SocketAddr,
         /// Connections that the program knows about and that aren't closed.
@@ -212,6 +214,7 @@ fn fuzz_two_programs() {
         .map(|index| {
             let mut private_key = [0; 32];
             rng.fill_bytes(&mut private_key);
+            let private_key = ed25519_dalek::SigningKey::from_bytes(&private_key);
             let mut randomness_seed = [0; 32];
             rng.fill_bytes(&mut randomness_seed);
             // Random non-empty list of protocols in a random order.
@@ -227,7 +230,7 @@ fn fuzz_two_programs() {
                 protocols.reverse();
             }
             let config = Config {
-                private_key,
+                public_key: private_key.verifying_key().to_bytes(),
                 randomness_seed,
                 protocols,
                 accept_incoming: rng.next_u32() % 8 != 0,
@@ -256,7 +259,8 @@ fn fuzz_two_programs() {
             };
             println!("program {index}: {config:?}");
             Program {
-                public_key: endpoint.public_key(),
+                private_key,
+                signatures: BTreeMap::new(),
                 endpoint,
                 config,
                 address: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, index, 1)), 1000),
@@ -320,6 +324,25 @@ fn fuzz_two_programs() {
                 program
                     .endpoint
                     .inject_datagram(now, flight.source, flight.ecn, &flight.payload);
+            }
+        }
+
+        // Answer the requests to sign messages.
+        for program in &mut programs {
+            while let Some(entry) = program
+                .signatures
+                .first_entry()
+                .filter(|entry| entry.key().0 <= now)
+            {
+                let ((_, connection), message) = entry.remove_entry();
+                let signature =
+                    ed25519_dalek::Signer::sign(&program.private_key, &message).to_bytes();
+                // The second time has no effect.
+                for _ in 0..1 + rng.next_u32() % 2 {
+                    program
+                        .endpoint
+                        .inject_signature(now, connection, &signature);
+                }
             }
         }
 
@@ -658,7 +681,7 @@ fn fuzz_two_programs() {
                                 if wrong_key {
                                     Some(expected_public_key)
                                 } else if rng.next_u32() % 2 == 0 {
-                                    Some(peer.public_key)
+                                    Some(peer.config.public_key)
                                 } else {
                                     None
                                 },
@@ -1225,12 +1248,23 @@ fn fuzz_two_programs() {
 
                 while let Some(event) = program.endpoint.next_event() {
                     match event {
+                        Event::SignatureNeeded {
+                            connection: id,
+                            message,
+                        } => {
+                            let delay = [0, 1_000, 50_000]
+                                [usize::try_from(rng.next_u32() % 3).unwrap_or(0)];
+                            program
+                                .signatures
+                                .insert((now + Duration::from_micros(delay), id), message);
+                        }
+
                         Event::Connected {
                             connection: id,
                             incoming,
                             remote_public_key,
                         } => {
-                            assert_eq!(remote_public_key, peer.public_key);
+                            assert_eq!(remote_public_key, peer.config.public_key);
                             if incoming {
                                 assert!(program.config.accept_incoming);
                                 assert!(program.seen_connections.insert(id));
@@ -1259,7 +1293,10 @@ fn fuzz_two_programs() {
                             // The connection might already be closed.
                             match program.endpoint.connection_mut(id) {
                                 Some(ConnectionMut::Established(established)) => {
-                                    assert_eq!(*established.remote_public_key(), peer.public_key);
+                                    assert_eq!(
+                                        *established.remote_public_key(),
+                                        peer.config.public_key
+                                    );
                                     // The protocol is the favorite one of the program that
                                     // has received the connection.
                                     let (acceptor, initiator) = if incoming {
@@ -1509,6 +1546,8 @@ fn fuzz_two_programs() {
             network.first_key_value().map(|((time, _), _)| *time),
             programs[0].wake_up,
             programs[1].wake_up,
+            programs[0].signatures.keys().next().map(|(time, _)| *time),
+            programs[1].signatures.keys().next().map(|(time, _)| *time),
             match &phase {
                 Phase::Random { .. } => Some(next_action),
                 Phase::Close { time } => Some(*time),
@@ -2101,7 +2140,7 @@ fn fuzz_encodings() {
         let parameters = [bytes.clone(), token.to_vec()];
         let mut handshakes = [
             tls::Handshake::new_client(
-                &secrets[0],
+                public_keys[0],
                 expected_public_key,
                 protocols[0].clone(),
                 parameters[0].clone(),
@@ -2109,7 +2148,7 @@ fn fuzz_encodings() {
                 secrets[4],
             ),
             tls::Handshake::new_server(
-                &secrets[1],
+                public_keys[1],
                 protocols[1].clone(),
                 parameters[1].clone(),
                 secrets[5],
@@ -2143,6 +2182,25 @@ fn fuzz_encodings() {
                         .inject(level, &data[..middle])
                         .and_then(|()| handshakes[1 - sender].inject(level, &data[middle..]))
                         .err();
+                }
+            }
+            for side in 0..2 {
+                let Some(message) = handshakes[side].take_message_to_sign() else {
+                    continue;
+                };
+                progress = true;
+                let mut signature = ed25519_dalek::Signer::sign(
+                    &ed25519_dalek::SigningKey::from_bytes(&secrets[side]),
+                    &message,
+                )
+                .to_bytes();
+                if alter && rng.next_u32() % 8 == 0 {
+                    signature[usize::try_from(rng.next_u32() % 64)
+                        .unwrap_or_else(|_| unreachable!())] ^= 1 << (rng.next_u32() % 8);
+                    altered[1 - side] = true;
+                }
+                if alerts[side].is_none() {
+                    alerts[side] = handshakes[side].inject_signature(&signature).err();
                 }
             }
             if !progress {

@@ -16,6 +16,7 @@
 //! - Call [`Node::poll`] and process what it returns, until it returns [`Output::Idle`]. This
 //!   must be done after any other function that takes `&mut self` has been called, and when the
 //!   time indicated by [`Output::Idle`] is reached.
+//! - Call [`Node::inject_signature`] in response to each [`Output::Sign`].
 //!
 //! All the functions can be called at any time. In particular, it isn't necessary to wait for the
 //! node to be connected to other nodes before calling [`Node::provide_blob`] or
@@ -27,7 +28,8 @@
 //! # How it works
 //!
 //! Every node is identified by an Ed25519 public key. The nodes communicate using QUIC, and
-//! authenticate each other when connecting.
+//! authenticate each other when connecting. This library never has access to the private key of the
+//! local node, and instead asks the user to sign messages.
 //!
 //! The nodes form a Kademlia distributed hash table. The nodes and the blobs have a position,
 //! which is the BLAKE3 hash of respectively their public key and their hash. A node that provides
@@ -94,8 +96,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Configuration of a [`Node`].
 #[derive(Clone)]
 pub struct Config {
-    /// Ed25519 private key that identifies the local node towards the other nodes.
-    pub private_key: [u8; 32],
+    /// Ed25519 public key that identifies the local node towards the other nodes. The user must be
+    /// able to sign messages with the corresponding private key.
+    pub public_key: [u8; 32],
     /// Seed of the random number generator of the node. Must be unpredictable, and must be
     /// different every time a node is created.
     pub randomness_seed: [u8; 32],
@@ -125,8 +128,9 @@ pub struct Config {
 
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The private key and the seed are left out, as they must remain secret.
+        // The seed is left out, as it must remain secret.
         f.debug_struct("Config")
+            .field("public_key", &NodeId(self.public_key))
             .field("network_id", &self.network_id)
             .field("bootstrap_nodes", &self.bootstrap_nodes)
             .field(
@@ -175,6 +179,12 @@ pub struct NodeAddress {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DownloadId(u64);
 
+/// Identifier of a message to sign. See [`Output::Sign`].
+///
+/// Identifiers are never reused by the same node.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SignatureId(u64);
+
 /// Connection between the local node and another node. See [`Node::connections_unordered`].
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct ConnectionInfo {
@@ -203,6 +213,17 @@ pub enum Output {
     SendDatagram(Datagram),
     /// Something has happened. [`Node::poll`] must then be called again.
     Event(Event),
+    /// The message must be signed with the private key that corresponds to [`Config::public_key`],
+    /// and the signature passed to [`Node::inject_signature`]. [`Node::poll`] must be called again,
+    /// without waiting for the signature.
+    ///
+    /// Connections fail to be established if signing takes more than a few seconds.
+    Sign {
+        /// Value to pass to [`Node::inject_signature`].
+        id: SignatureId,
+        /// Message to sign.
+        message: Vec<u8>,
+    },
     /// There is nothing to do for now.
     Idle {
         /// Time when [`Node::poll`] must be called again even if nothing else happens in the
@@ -256,7 +277,6 @@ impl fmt::Debug for Event {
 /// See [the crate-level documentation](crate) for an overview.
 pub struct Node {
     id: NodeId,
-    signing_key: ed25519_dalek::SigningKey,
     network_id: [u8; 32],
     target_outgoing_connections: usize,
     max_incoming_connections: usize,
@@ -273,6 +293,10 @@ pub struct Node {
     timers: BTreeSet<(Duration, Timer)>,
     /// Events that haven't been returned by [`Node::poll`] yet.
     events: VecDeque<Event>,
+    /// Messages to sign that haven't been returned by [`Node::poll`] yet.
+    messages_to_sign: VecDeque<(SignatureId, Vec<u8>)>,
+    /// What the signatures that the user hasn't provided yet are for.
+    signatures: BTreeMap<SignatureId, SignaturePurpose>,
 
     /// All the connections that are being established or are established.
     connections: BTreeMap<p2p_lib_quic::ConnectionId, Connection>,
@@ -321,6 +345,20 @@ enum Timer {
     Announce(BlobHash),
     ProviderExpiration,
     Download(DownloadId),
+}
+
+/// See [`Node::signatures`].
+#[derive(Copy, Clone)]
+enum SignaturePurpose {
+    /// Handshake of a connection, which might have been closed in the meantime.
+    Handshake(p2p_lib_quic::ConnectionId),
+    /// Proof that the local node provides a blob. Only useful if [`Provided::pending_signature`] is
+    /// this signature.
+    ProviderRecord {
+        hash: BlobHash,
+        /// See [`message::Provider::date_millis`].
+        date_millis: u64,
+    },
 }
 
 /// See [`Node::connections`].
@@ -449,9 +487,12 @@ enum LookupPurpose {
 struct Provided {
     blob: Arc<[u8]>,
     tree: Arc<blob_hash::Tree>,
-    /// Date and signature of the latest entry. See [`message::Provider`].
-    date_millis: u64,
-    signature: [u8; 64],
+    /// Date and signature of the latest entry, if any has been signed yet. See
+    /// [`message::Provider`].
+    record: Option<(u64, [u8; 64])>,
+    /// Signature of the next entry, if it has been asked to the user. The announcement starts once
+    /// it is provided.
+    pending_signature: Option<SignatureId>,
     /// Nodes that have stored the entry during the latest announcement.
     holders: BTreeMap<NodeId, SocketAddr>,
     /// Number of nodes that have been informed and haven't answered yet.
@@ -536,7 +577,7 @@ impl Node {
                 .as_bytes(),
         );
         let Ok(quic) = p2p_lib_quic::Endpoint::new(p2p_lib_quic::Config {
-            private_key: config.private_key,
+            public_key: config.public_key,
             randomness_seed: quic_seed,
             protocols: Vec::from([protocol]),
             accept_incoming: true,
@@ -553,10 +594,9 @@ impl Node {
             unreachable!()
         };
 
-        let id = NodeId(quic.public_key());
+        let id = NodeId(config.public_key);
         let mut node = Node {
             id,
-            signing_key: ed25519_dalek::SigningKey::from_bytes(&config.private_key),
             network_id: config.network_id,
             target_outgoing_connections: config.target_outgoing_connections,
             max_incoming_connections: config.max_incoming_connections,
@@ -567,6 +607,8 @@ impl Node {
             next_id: 0,
             timers: BTreeSet::new(),
             events: VecDeque::new(),
+            messages_to_sign: VecDeque::new(),
+            signatures: BTreeMap::new(),
             connections: BTreeMap::new(),
             links: BTreeMap::new(),
             requests: BTreeMap::new(),
@@ -608,7 +650,7 @@ impl Node {
         node
     }
 
-    /// Returns the public key of the local node, which corresponds to [`Config::private_key`].
+    /// Returns the public key of the local node, which is [`Config::public_key`].
     #[inline]
     pub fn id(&self) -> &NodeId {
         &self.id
@@ -646,12 +688,11 @@ impl Node {
         let tree = Arc::new(blob_hash::Tree::new(&blob));
         let hash = BlobHash(*tree.hash());
         if !self.provided.contains_key(&hash) {
-            let (date_millis, signature) = self.sign_provider_record(&hash);
             let mut provided = Provided {
                 blob,
                 tree,
-                date_millis,
-                signature,
+                record: None,
+                pending_signature: None,
                 holders: BTreeMap::new(),
                 num_pending: 0,
                 delay: MAX_RETRY_DELAY,
@@ -696,16 +737,19 @@ impl Node {
                 provided.holders.insert(node, address);
             }
         }
-        for (node, address) in provided.holders {
-            self.send_request(
-                node,
-                Some(address),
-                message::Request::RemoveProvider {
-                    hash: *hash,
-                    date_millis: provided.date_millis,
-                },
-                Purpose::Nothing,
-            );
+        // Nothing has been announced if nothing has been signed.
+        if let Some((date_millis, _)) = provided.record {
+            for (node, address) in provided.holders {
+                self.send_request(
+                    node,
+                    Some(address),
+                    message::Request::RemoveProvider {
+                        hash: *hash,
+                        date_millis,
+                    },
+                    Purpose::Nothing,
+                );
+            }
         }
         true
     }
@@ -827,6 +871,39 @@ impl Node {
             .inject_datagram(self.now, remote_address, ecn, payload);
     }
 
+    /// Must be called after [`Node::poll`] has returned an [`Output::Sign`]. `signature` is the Ed25519
+    /// signature, as defined in RFC 8032, of the message.
+    ///
+    /// If the signature is invalid, the other nodes refuse the connection or the information that
+    /// it is for.
+    ///
+    /// # Panic
+    ///
+    /// Panics if no signature with this identifier is needed, or if it has already been provided.
+    pub fn inject_signature(&mut self, now: Duration, id: SignatureId, signature: &[u8; 64]) {
+        self.now = self.now.max(now);
+        match self.signatures.remove(&id) {
+            None => panic!("the signature isn't needed or has already been provided"),
+            Some(SignaturePurpose::Handshake(connection)) => {
+                self.quic.inject_signature(self.now, connection, signature);
+            }
+            Some(SignaturePurpose::ProviderRecord { hash, date_millis }) => {
+                // The user might have stopped providing the blob, and might even have started
+                // providing it again.
+                if let Some(provided) = self.provided.get_mut(&hash)
+                    && provided.pending_signature == Some(id)
+                {
+                    provided.pending_signature = None;
+                    provided.record = Some((date_millis, *signature));
+                    self.start_lookup(
+                        *blake3::hash(&hash.0).as_bytes(),
+                        LookupPurpose::Announce(hash),
+                    );
+                }
+            }
+        }
+    }
+
     /// Returns what the user must do next. See [the crate-level documentation](crate).
     pub fn poll(&mut self, now: Duration) -> Output {
         self.now = self.now.max(now);
@@ -918,17 +995,27 @@ impl Node {
                     }
 
                     Timer::Announce(hash) => {
-                        let (date_millis, signature) = self.sign_provider_record(&hash);
+                        // Generate a new entry. The announcement continues once it is signed.
+                        let date_millis = self.now_millis();
+                        let signature_id = SignatureId(self.next_id);
+                        self.next_id += 1;
                         let Some(provided) = self.provided.get_mut(&hash) else {
                             unreachable!()
                         };
                         provided.timer = None;
-                        provided.date_millis = date_millis;
-                        provided.signature = signature;
-                        self.start_lookup(
-                            *blake3::hash(&hash.0).as_bytes(),
-                            LookupPurpose::Announce(hash),
+                        provided.pending_signature = Some(signature_id);
+                        self.signatures.insert(
+                            signature_id,
+                            SignaturePurpose::ProviderRecord { hash, date_millis },
                         );
+                        self.messages_to_sign.push_back((
+                            signature_id,
+                            message::provider_signature_payload(
+                                &self.network_id,
+                                &hash,
+                                date_millis,
+                            ),
+                        ));
                     }
 
                     Timer::ProviderExpiration => {
@@ -1034,6 +1121,9 @@ impl Node {
                 }
             }
 
+            if let Some((id, message)) = self.messages_to_sign.pop_front() {
+                return Output::Sign { id, message };
+            }
             if let Some(event) = self.events.pop_front() {
                 return Output::Event(event);
             }
@@ -1059,6 +1149,17 @@ impl Node {
     /// Processes an event of [`Node::quic`].
     fn on_quic_event(&mut self, event: p2p_lib_quic::Event) {
         match event {
+            p2p_lib_quic::Event::SignatureNeeded {
+                connection,
+                message,
+            } => {
+                let id = SignatureId(self.next_id);
+                self.next_id += 1;
+                self.signatures
+                    .insert(id, SignaturePurpose::Handshake(connection));
+                self.messages_to_sign.push_back((id, message));
+            }
+
             p2p_lib_quic::Event::Connected {
                 connection: connection_id,
                 incoming,
@@ -1377,16 +1478,6 @@ impl Node {
                 .as_millis(),
         )
         .unwrap_or(u64::MAX)
-    }
-
-    /// Generates the date and the signature that prove that the local node provides a blob.
-    fn sign_provider_record(&self, hash: &BlobHash) -> (u64, [u8; 64]) {
-        let date_millis = self.now_millis();
-        let signature = ed25519_dalek::Signer::sign(
-            &self.signing_key,
-            &message::provider_signature_payload(&self.network_id, hash, date_millis),
-        );
-        (date_millis, signature.to_bytes())
     }
 
     /// Makes sure that the entries of [`Node::provider_store`] are eventually removed.
@@ -1889,13 +1980,17 @@ impl Node {
                 let mut providers = Vec::new();
                 let position = match request {
                     message::Request::FindProviders { hash } => {
-                        if let Some(provided) = self.provided.get(&hash) {
+                        if let Some((date_millis, signature)) = self
+                            .provided
+                            .get(&hash)
+                            .and_then(|provided| provided.record)
+                        {
                             // The remote is connected to the local node, and thus already knows
                             // its address.
                             providers.push(message::Provider {
                                 id: self.id,
-                                date_millis: provided.date_millis,
-                                signature: provided.signature,
+                                date_millis,
+                                signature,
                                 address: None,
                             });
                         }
@@ -2115,7 +2210,10 @@ impl Node {
                 };
                 provided.holders.clear();
                 provided.num_pending = nodes.len();
-                let (date_millis, signature) = (provided.date_millis, provided.signature);
+                let Some((date_millis, signature)) = provided.record else {
+                    // The announcement only starts once the entry is signed.
+                    unreachable!()
+                };
                 if nodes.is_empty() {
                     self.finish_announcement(hash);
                 }

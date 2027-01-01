@@ -1,0 +1,11 @@
+[package]
+name = "machine-id"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false }
+interface-bindings = { path = "../../interface-bindings" }
+kernel-bindings = { path = "../../kernel-bindings" }
+x25519-dalek = { version = "3.0.0", default-features = false }

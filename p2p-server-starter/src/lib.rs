@@ -12,15 +12,13 @@ extern crate alloc;
 mod tests;
 
 use alloc::{format, vec::Vec};
-use core::{fmt, net::IpAddr, num::NonZero};
+use core::{net::IpAddr, num::NonZero};
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server.cddl");
 
 /// Configuration passed to [`build_p2p_server_starter`].
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Config {
-    /// Ed25519 private key of the node.
-    pub private_key: [u8; 32],
     /// UDP port that the node must listen on.
     pub udp_listening_port: NonZero<u16>,
     /// Nodes to contact in order to discover the rest of the network. Can contain the node itself,
@@ -39,20 +37,8 @@ pub struct BootstrapNode {
     pub udp_port: NonZero<u16>,
 }
 
-impl fmt::Debug for Config {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The private key is left out, so that it doesn't end up in logs.
-        f.debug_struct("Config")
-            .field("udp_listening_port", &self.udp_listening_port)
-            .field("bootstrap_nodes", &self.bootstrap_nodes)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Generates a Wasm program that starts a node with the given configuration, by sending a request on
 /// the `p2p-server` interface.
-///
-/// The generated program contains the private key, and must thus be kept secret.
 ///
 /// The generated program never returns, as the node is shut down when the program that has started
 /// it terminates. It traps if the node can't be started.
@@ -69,7 +55,6 @@ pub fn build_p2p_server_starter(config: &Config) -> Vec<u8> {
     let mut memory = Vec::new();
     p2p_server::StartNodeRequest {
         tag: (),
-        private_key: config.private_key,
         udp_listening_port: u64::from(config.udp_listening_port.get()),
         bootstrap_nodes: config
             .bootstrap_nodes
