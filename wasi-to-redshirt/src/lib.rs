@@ -118,8 +118,9 @@
 //! - The standard input, output, and error aren't open, and using them returns `EBADF`.
 //!
 //! The virtual filesystem isn't available if the memory of the program is shared, which is the case of
-//! programs that have threads. These functions then trap, as if [`FilesystemAccess::None`] had been
-//! passed.
+//! programs that have threads. These functions then return `EBADF`, as if no file was open, and
+//! `fd_prestat_get` thus indicates that there isn't any preopened directory. This way, the C and Rust
+//! standard libraries report errors instead of ending the program when it tries to use files.
 //!
 //! The rewritten module imports the `request` function of `persistent-storage` and
 //! `personal-data-access`, and the `notification` function of `persistent-storage`, even if the
@@ -1449,6 +1450,16 @@ pub fn rewrite(
                         instructions.local_get(parameter);
                     }
                     instructions.call(filesystem_first_function + function);
+                } else if has_shared_memory32
+                    && module == "wasi_snapshot_preview1"
+                    && (import.name.starts_with("fd_") || import.name.starts_with("path_"))
+                    && func_type.results() == [wasmparser::ValType::I32]
+                {
+                    // TODO: give programs with threads access to files. Until then, they behave as
+                    // if no file was open. In particular, `fd_prestat_get` indicates that there
+                    // isn't any preopened directory.
+                    // `EBADF`.
+                    instructions.i32_const(8);
                 } else {
                     // TODO: implement using the appropriate Redshirt interfaces
                     instructions.unreachable();
