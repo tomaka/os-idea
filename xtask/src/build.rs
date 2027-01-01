@@ -35,6 +35,9 @@ pub struct BuildOutput {
 }
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/cache.cddl");
+interface_bindings::interface_bindings_definitions_only!(
+    "../interfaces/content-address-fetch.cddl"
+);
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/files-disks.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cddl");
@@ -119,6 +122,7 @@ pub fn build(
             path.file_stem() != Some(OsStr::new("blitz-browser"))
                 && path.file_stem() != Some(OsStr::new("compositor"))
                 && path.file_stem() != Some(OsStr::new("doom"))
+                && path.file_stem() != Some(OsStr::new("fonts-provider"))
         });
     }
     overall.inc(1);
@@ -151,8 +155,8 @@ pub fn build(
     // are only known after they have been built.
     // `http3-test`, `p2p-bin`, and `threads-test` also use the interfaces that WASI functions are converted to.
     // `init` starts the programs in alphabetical order, after the ones that they depend on.
-    // `blitz-browser` and `doom` aren't in the list, as `compositor` starts them when the user asks for
-    // it.
+    // `blitz-browser`, `doom`, and `servo` aren't in the list, as `compositor` starts them when the
+    // user asks for it. `fonts-provider` provides the fonts of `servo`.
     // `p2p-bin` obtains the programs that aren't on the boot disk from the peer-to-peer network, which
     // it only connects to once `p2p-server-starter` has asked it to.
     // `init` starts `machine-id` before all the other ones, in order to know the public key of the
@@ -180,14 +184,18 @@ pub fn build(
                 timer::HASH,
                 vulkan::HASH,
             ][..],
-            // The programs that it starts use the same handler.
-            &[(machine_id_public::HASH, "machine-id")][..],
+            // The programs that it starts use the same handlers.
+            &[
+                (content_address_fetch::HASH, "fonts-provider"),
+                (machine_id_public::HASH, "machine-id"),
+            ][..],
         ),
         (
             "filesystem-coordinator",
             &[files_disks::HASH, random::HASH, timer::HASH][..],
             &[(machine_id_public::HASH, "machine-id")][..],
         ),
+        ("fonts-provider", &[][..], &[][..]),
         (
             "http3-test",
             &[
@@ -224,7 +232,7 @@ pub fn build(
             &[(machine_id_public::HASH, "machine-id")][..],
         ),
     ] {
-        if name == "compositor" && !include_graphical {
+        if (name == "compositor" || name == "fonts-provider") && !include_graphical {
             continue;
         }
         let Some((hash, _)) = wasm_programs

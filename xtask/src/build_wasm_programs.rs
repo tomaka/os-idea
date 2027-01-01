@@ -83,6 +83,7 @@ pub fn build_wasm_programs_unordered(
         "cache-prefix-wrapper",
         "doom",
         "filesystem-coordinator",
+        "fonts-provider",
         "http3-test",
         "machine-id",
         "p2p-bin",
@@ -104,7 +105,7 @@ pub fn build_wasm_programs_unordered(
     for program_name in programs {
         let wasi_path = if program_name == "servo" {
             let Some(servo) = servo else { continue };
-            // Servo uses the fonts of `blitz-browser`.
+            // Servo uses the fonts of `blitz-browser`, which `fonts-provider` provides.
             let fonts_dir = workspace_dir.join("blitz-browser").join("fonts");
             for (file, weight, family) in [
                 ("LiberationSans-Regular.ttf", 400, "Liberation Sans"),
@@ -115,12 +116,13 @@ pub fn build_wasm_programs_unordered(
                 let path = fonts_dir.join(file);
                 let font = fs::read(&path)
                     .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
-                let hash = *blob_hash::Tree::new(&font).hash();
                 servo_fonts.push(format!(
                     "--font={}:{weight}:0:{family}",
-                    hash.map(|byte| format!("{byte:02x}")).concat()
+                    blob_hash::Tree::new(&font)
+                        .hash()
+                        .map(|byte| format!("{byte:02x}"))
+                        .concat()
                 ));
-                built.push((hash, path));
             }
             servo.to_path_buf()
         } else {

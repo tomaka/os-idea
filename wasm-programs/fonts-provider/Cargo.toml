@@ -1,0 +1,10 @@
+[package]
+name = "fonts-provider"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+blob-hash = { path = "../../blob-hash" }
+interface-bindings = { path = "../../interface-bindings" }
+kernel-bindings = { path = "../../kernel-bindings" }

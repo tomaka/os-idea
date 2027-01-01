@@ -6,6 +6,7 @@ members = [
     "compositor",
     "doom",
     "filesystem-coordinator",
+    "fonts-provider",
     "http3-test",
     "legacy-files-to-persistent-storage",
     "libvulkan",

@@ -28,6 +28,7 @@ mod renderer;
 mod text;
 mod windows;
 
+interface_bindings::interface_bindings!("../../interfaces/content-address-fetch.cddl");
 interface_bindings::interface_bindings!("../../interfaces/executor.cddl");
 interface_bindings::interface_bindings!("../../interfaces/input.cddl");
 interface_bindings::interface_bindings!("../../interfaces/machine-id-public.cddl");
@@ -67,6 +68,9 @@ enum PendingRequest {
     SystemPublicKey,
     /// Request of the [`launcher`] module whose response is sent by the handler of `machine-id-public`.
     MachineIdHandlerPublicKey,
+    /// Request of the [`launcher`] module whose response is sent by the handler of
+    /// `content-address-fetch`.
+    ContentFetchHandlerPublicKey,
     /// Starts the program that has this index in the menu.
     StartProgram(usize),
 }
@@ -245,6 +249,12 @@ fn main() {
                 Some(PendingRequest::MachineIdHandlerPublicKey) => {
                     launcher.on_machine_id_handler_public_key(message.sender_public_key);
                 }
+                Some(PendingRequest::ContentFetchHandlerPublicKey) => {
+                    launcher.on_content_fetch_handler_response(
+                        message.sender_public_key,
+                        &message.content,
+                    );
+                }
                 Some(PendingRequest::StartProgram(program)) => {
                     match launcher.on_program_started(program, &message.content) {
                         Ok(client) => {
@@ -259,7 +269,10 @@ fn main() {
             },
             DeliveryKind::HandlerTerminated { id } => match requests.requests.remove(&id) {
                 // The programs that are started don't have access to the interface.
-                Some(PendingRequest::MachineIdHandlerPublicKey) => {}
+                Some(
+                    PendingRequest::MachineIdHandlerPublicKey
+                    | PendingRequest::ContentFetchHandlerPublicKey,
+                ) => {}
                 // The system never terminates.
                 _ => unreachable!(),
             },
