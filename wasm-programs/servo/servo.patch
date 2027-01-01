@@ -14,10 +14,18 @@ index 4d67bab38..30cc2e1c8 100644
  MACOSX_DEPLOYMENT_TARGET = "13.0"
  RUSTC_BOOTSTRAP = "crown,script,script_webcrypto,script_webgpu,script_bindings,style_tests,mozjs,mozjs_sys"
 diff --git a/Cargo.toml b/Cargo.toml
-index 86e07b198..bd571ef56 100644
+index 86e07b198..33c722cad 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -283,7 +283,7 @@ vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "m
+@@ -7,6 +7,7 @@ members = [
+     "components/vedro/sql",
+     "components/xpath",
+     "ffi/capi",
++    "ports/redshirt",
+     "ports/servoshell",
+     "tests/capi",
+     "tests/unit/*",
+@@ -283,7 +284,7 @@ vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "m
  walkdir = "2.5"
  warp = "0.4.2"
  web_atoms = "0.3.0"
@@ -26,7 +34,7 @@ index 86e07b198..bd571ef56 100644
  webpki-roots = "1.0"
  webrender = { version = "0.70.1", features = ["serde"] }
  webrender_api = "0.70"
-@@ -469,6 +469,15 @@ lto = "thin"
+@@ -469,6 +470,15 @@ lto = "thin"
  codegen-units = 1
  
  [patch.crates-io]
@@ -105,6 +113,45 @@ index 7a3047566..ed1d09f49 100644
  [target.'cfg(target_os = "windows")'.dependencies]
  dwrote = { workspace = true }
  winapi = { workspace = true }
+diff --git a/components/fonts/platform/freetype/font.rs b/components/fonts/platform/freetype/font.rs
+index 5530df15e..a3f66d327 100644
+--- a/components/fonts/platform/freetype/font.rs
++++ b/components/fonts/platform/freetype/font.rs
+@@ -95,6 +95,34 @@ impl PlatformFontMethods for PlatformFont {
+     ) -> Result<PlatformFont, &'static str> {
+         let library = FreeTypeLibraryHandle::get().lock();
+ 
++        // Redshirt: the fonts aren't files, and their content is fetched from their hash.
++        #[cfg(target_os = "wasi")]
++        {
++            let Some(font_data) = fonts_traits::redshirt::font_data(&font_identifier.path) else {
++                return Err("Could not fetch font");
++            };
++            let face = FreeTypeFace::new_from_memory(
++                &library,
++                FontBackingStore::Web(font_data.clone()),
++                font_identifier.face_index_for_freetype(),
++            )?;
++            let (requested_face_size, actual_face_size) = match requested_size {
++                Some(requested_size) => (requested_size, face.set_size(requested_size)?),
++                None => (Au::zero(), Au::zero()),
++            };
++            return Ok(PlatformFont {
++                face: ReentrantMutex::new(face),
++                requested_face_size,
++                actual_face_size,
++                synthetic_bold: false,
++                data_and_index: FontDataAndIndex {
++                    data: font_data,
++                    index: font_identifier.index(),
++                },
++            });
++        }
++
++        #[cfg_attr(target_os = "wasi", expect(unreachable_code))]
+         let Ok(memory_mapped_font_data) = File::open(&*font_identifier.path)
+             .and_then(|file| unsafe { Mmap::map(&file) })
+             .map(Arc::new)
 diff --git a/components/fonts/platform/freetype/mod.rs b/components/fonts/platform/freetype/mod.rs
 index c1f3c4e18..d0d70cab1 100644
 --- a/components/fonts/platform/freetype/mod.rs
@@ -123,10 +170,10 @@ index c1f3c4e18..d0d70cab1 100644
  mod library_handle;
 diff --git a/components/fonts/platform/freetype/redshirt/font_list.rs b/components/fonts/platform/freetype/redshirt/font_list.rs
 new file mode 100644
-index 000000000..f2bc9f95b
+index 000000000..4282670dc
 --- /dev/null
 +++ b/components/fonts/platform/freetype/redshirt/font_list.rs
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,91 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -136,25 +183,54 @@ index 000000000..f2bc9f95b
 +//! Redshirt has no system font configuration. The font files are obtained by the embedder
 +//! through the `content-address-fetch` interface, and Servo shapes and rasterizes them itself.
 +
-+use fonts_traits::FontTemplate;
-+use style::values::computed::font::GenericFontFamily;
++use fonts_traits::{
++    FontIdentifier, FontTemplate, FontTemplateDescriptor, LocalFontIdentifier, redshirt,
++};
++use style::Atom;
++use style::values::computed::font::{FontStyle, FontWeight, FontWidth, GenericFontFamily};
 +
 +use crate::platform::add_noto_fallback_families;
 +use crate::{FallbackFontSelectionOptions, LowercaseFontFamilyName};
 +
-+// TODO: list the fonts that the embedder has fetched through `content-address-fetch`. Until then,
-+// no local font is available, and only web fonts can be used.
-+pub(crate) fn for_each_available_family<F>(_callback: F)
++pub(crate) fn for_each_available_family<F>(mut callback: F)
 +where
 +    F: FnMut(&str),
 +{
++    let mut families = Vec::new();
++    for font in redshirt::fonts() {
++        if !families.contains(&font.family) {
++            callback(&font.family);
++            families.push(font.family);
++        }
++    }
 +}
 +
-+// TODO: see `for_each_available_family`.
-+pub(crate) fn for_each_variation<F>(_family_name: &str, _callback: F)
++pub(crate) fn for_each_variation<F>(family_name: &str, mut callback: F)
 +where
 +    F: FnMut(FontTemplate),
 +{
++    for font in redshirt::fonts() {
++        if !font.family.eq_ignore_ascii_case(family_name) {
++            continue;
++        }
++        let identifier = LocalFontIdentifier {
++            path: Atom::from(redshirt::font_path(&font.hash)),
++            face_index: 0,
++            named_instance_index: 0,
++        };
++        let style = if font.italic {
++            FontStyle::ITALIC
++        } else {
++            FontStyle::NORMAL
++        };
++        let descriptor =
++            FontTemplateDescriptor::new(FontWeight::from_float(font.weight), FontWidth::NORMAL, style);
++        callback(FontTemplate::new(
++            FontIdentifier::Local(identifier),
++            descriptor,
++            None,
++        ));
++    }
 +}
 +
 +pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'static str> {
@@ -163,17 +239,31 @@ index 000000000..f2bc9f95b
 +    families
 +}
 +
++/// Returns the family of the fonts passed to `redshirt::set_fonts` whose name contains one of the
++/// given words, or else the first family.
++// TODO: let the embedder choose the family of each generic family instead.
 +pub(crate) fn default_system_generic_font_family(
 +    generic: GenericFontFamily,
 +) -> LowercaseFontFamilyName {
-+    match generic {
-+        GenericFontFamily::None | GenericFontFamily::Serif => "Noto Serif",
-+        GenericFontFamily::SansSerif | GenericFontFamily::SystemUi => "Noto Sans",
-+        GenericFontFamily::Monospace => "Noto Sans Mono",
-+        GenericFontFamily::Cursive => "Comic Sans MS",
-+        GenericFontFamily::Fantasy => "Impact",
-+    }
-+    .into()
++    let words: &[&str] = match generic {
++        GenericFontFamily::None | GenericFontFamily::Serif => &["serif"],
++        GenericFontFamily::SansSerif | GenericFontFamily::SystemUi => &["sans"],
++        GenericFontFamily::Monospace => &["mono"],
++        GenericFontFamily::Cursive | GenericFontFamily::Fantasy => &["sans"],
++    };
++    let fonts = redshirt::fonts();
++    let family = fonts
++        .iter()
++        .find(|font| {
++            let family = font.family.to_ascii_lowercase();
++            // "Sans Serif" contains "serif".
++            words.iter().any(|word| family.contains(word)) &&
++                (*words != ["serif"] || !family.contains("sans"))
++        })
++        .or(fonts.first())
++        .map(|font| font.family.clone())
++        .unwrap_or_default();
++    family.into()
 +}
 diff --git a/components/fonts/platform/mod.rs b/components/fonts/platform/mod.rs
 index 86567f6bb..cc4cdd16a 100644
@@ -256,6 +346,24 @@ index 86567f6bb..cc4cdd16a 100644
      not(target_os = "android"),
      not(target_env = "ohos")
  ))]
+diff --git a/components/fonts/system_font_service.rs b/components/fonts/system_font_service.rs
+index 6f11cd744..cbb3d8a19 100644
+--- a/components/fonts/system_font_service.rs
++++ b/components/fonts/system_font_service.rs
+@@ -291,6 +291,13 @@ impl SystemFontService {
+                 let FontIdentifier::Local(local_font_identifier) = identifier else {
+                     unreachable!("Should never have a web font in the system font service");
+                 };
++                // Redshirt: WebRender can't open the fonts, as they aren't files. It receives their
++                // content instead.
++                #[cfg(target_os = "wasi")]
++                if let Some(data) = local_font_identifier.font_data_and_index() {
++                    paint_api.add_font(font_key, data.data.as_ipc_shared_memory(), data.index);
++                }
++                #[cfg(not(target_os = "wasi"))]
+                 paint_api.add_system_font(font_key, local_font_identifier.native_font_handle());
+                 font_key
+             });
 diff --git a/components/net/Cargo.toml b/components/net/Cargo.toml
 index 682e20187..4c9d237e0 100644
 --- a/components/net/Cargo.toml
@@ -916,8 +1024,42 @@ index a8a2fd2ce..a2c089272 100644
  mod platform {
      use libc::timespec;
  
+diff --git a/components/shared/base/lib.rs b/components/shared/base/lib.rs
+index 5ac1cfa7a..e53322067 100644
+--- a/components/shared/base/lib.rs
++++ b/components/shared/base/lib.rs
+@@ -65,6 +65,13 @@ where
+     let display = path.display();
+ 
+     let mut file = match File::create(&path) {
++        // TODO: Redshirt programs with threads can't open files yet, so nothing is saved.
++        #[cfg(target_os = "wasi")]
++        Err(why) => {
++            warn!("couldn't create {}: {}", display, why);
++            return;
++        },
++        #[cfg(not(target_os = "wasi"))]
+         Err(why) => panic!("couldn't create {}: {}", display, why),
+         Ok(file) => file,
+     };
+diff --git a/components/shared/fonts/Cargo.toml b/components/shared/fonts/Cargo.toml
+index ba81b526c..35ca860eb 100644
+--- a/components/shared/fonts/Cargo.toml
++++ b/components/shared/fonts/Cargo.toml
+@@ -36,6 +36,11 @@ stylo = { workspace = true }
+ uuid = { workspace = true }
+ webrender_api = { workspace = true }
+ 
++# Redshirt: see `redshirt.rs`.
++[target.'cfg(target_os = "wasi")'.dependencies]
++interface-bindings = { path = "../../../third_party/redshirt/root/interface-bindings" }
++kernel-bindings = { path = "../../../third_party/redshirt/root/kernel-bindings" }
++
+ [target.'cfg(target_os = "windows")'.dependencies]
+ dwrote = { workspace = true }
+ 
 diff --git a/components/shared/fonts/font_identifier.rs b/components/shared/fonts/font_identifier.rs
-index b9dab8c66..2fe21909c 100644
+index b9dab8c66..f9aa93b3e 100644
 --- a/components/shared/fonts/font_identifier.rs
 +++ b/components/shared/fonts/font_identifier.rs
 @@ -24,7 +24,12 @@ impl FontIdentifier {
@@ -934,16 +1076,15 @@ index b9dab8c66..2fe21909c 100644
  mod platform {
      use std::fs::File;
      use std::path::{Path, PathBuf};
-@@ -66,6 +71,17 @@ mod platform {
+@@ -66,6 +71,16 @@ mod platform {
              }
          }
  
-+        // Redshirt: `memmap2` doesn't support WASI, so the font is read into memory.
++        // Redshirt: the fonts aren't files. See `crate::redshirt`.
 +        #[cfg(target_os = "wasi")]
 +        pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
-+            let bytes = std::fs::read(Path::new(&*self.path)).ok()?;
 +            Some(FontDataAndIndex {
-+                data: FontData::from_bytes(&bytes),
++                data: crate::redshirt::font_data(&self.path)?,
 +                index: self.face_index as u32,
 +            })
 +        }
@@ -952,6 +1093,175 @@ index b9dab8c66..2fe21909c 100644
          #[expect(unsafe_code)]
          pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
              let file = File::open(Path::new(&*self.path)).ok()?;
+diff --git a/components/shared/fonts/lib.rs b/components/shared/fonts/lib.rs
+index 9f501bae9..b58c15a2f 100644
+--- a/components/shared/fonts/lib.rs
++++ b/components/shared/fonts/lib.rs
+@@ -7,6 +7,8 @@
+ mod font_descriptor;
+ mod font_identifier;
+ mod font_template;
++#[cfg(target_os = "wasi")]
++pub mod redshirt;
+ mod system_font_service_proxy;
+ pub mod tag;
+ 
+diff --git a/components/shared/fonts/redshirt.rs b/components/shared/fonts/redshirt.rs
+new file mode 100644
+index 000000000..556d2b8a7
+--- /dev/null
++++ b/components/shared/fonts/redshirt.rs
+@@ -0,0 +1,114 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Fonts on Redshirt.
++//!
++//! Redshirt has no system font configuration and the program has no access to files. Instead, the
++//! embedder passes the list of fonts to [`set_fonts`], and the content of each font is obtained from
++//! its hash through the `content-address-fetch` interface.
++
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex, RwLock};
++
++use crate::FontData;
++
++mod bindings {
++    interface_bindings::interface_bindings!(
++        "../../../third_party/redshirt/root/interfaces/content-address-fetch.cddl"
++    );
++}
++
++use bindings::content_address_fetch as fetch;
++
++/// A font file that Servo can use.
++#[derive(Clone, Debug)]
++pub struct Font {
++    /// Name of the family, for example `Liberation Sans`.
++    pub family: String,
++    /// Weight, between 1 and 1000, where 400 is normal and 700 is bold.
++    pub weight: f32,
++    /// `true` if the font is italic.
++    pub italic: bool,
++    /// Hash of the font file, as defined by the `blob-hash` library of Redshirt.
++    pub hash: [u8; 32],
++}
++
++/// Fonts passed to [`set_fonts`].
++static FONTS: RwLock<Vec<Font>> = RwLock::new(Vec::new());
++
++/// Content of the fonts that have been fetched, by hash.
++// TODO: never freed, even when the font isn't used anymore.
++static FETCHED: Mutex<Option<HashMap<[u8; 32], FontData>>> = Mutex::new(None);
++
++/// Sets the fonts that Servo can use. Must be called before starting Servo.
++pub fn set_fonts(fonts: Vec<Font>) {
++    *FONTS.write().unwrap_or_else(|err| err.into_inner()) = fonts;
++}
++
++/// Returns the fonts passed to [`set_fonts`].
++pub fn fonts() -> Vec<Font> {
++    FONTS.read().unwrap_or_else(|err| err.into_inner()).clone()
++}
++
++/// Returns the path that identifies a font in a `LocalFontIdentifier`.
++pub fn font_path(hash: &[u8; 32]) -> String {
++    let mut path = String::from("redshirt:");
++    for byte in hash {
++        path.push_str(&format!("{byte:02x}"));
++    }
++    path
++}
++
++/// Returns the content of the font whose path is returned by [`font_path`], obtaining it through
++/// the `content-address-fetch` interface if necessary.
++///
++/// Returns `None` if the path is invalid, or if the handler of the interface has terminated.
++/// Waits forever if nobody provides the font.
++pub fn font_data(path: &str) -> Option<FontData> {
++    let hex = path.strip_prefix("redshirt:")?;
++    if hex.len() != 64 {
++        return None;
++    }
++    let mut hash = [0; 32];
++    for (byte, digits) in hash.iter_mut().zip(hex.as_bytes().chunks(2)) {
++        *byte = u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
++    }
++
++    if let Some(data) = FETCHED
++        .lock()
++        .unwrap_or_else(|err| err.into_inner())
++        .get_or_insert_with(HashMap::new)
++        .get(&hash)
++    {
++        return Some(data.clone());
++    }
++
++    let id = kernel_bindings::RequestId::allocate();
++    fetch::emit_fetch_start_request_with_id(id.get(), &fetch::FetchStartRequest { tag: (), hash });
++    let response = kernel_bindings::next_response(id.get()).ok()?;
++    let started = fetch::FetchStarted::decode(&response).ok()?;
++    let mut content = Vec::with_capacity(usize::try_from(started.payload_length).ok()?);
++    loop {
++        fetch::emit_fetch_next_request_with_id(
++            id.get(),
++            &fetch::FetchNextRequest {
++                tag: (),
++                fetch_id: started.fetch_id,
++            },
++        );
++        let response = kernel_bindings::next_response(id.get()).ok()?;
++        match fetch::FetchNextResponse::decode(&response).ok()? {
++            fetch::FetchNextResponse::FetchData(data) => content.extend_from_slice(data.data),
++            fetch::FetchNextResponse::FetchFinished(_) => break,
++        }
++    }
++
++    let data = FontData::from_vec(content);
++    FETCHED
++        .lock()
++        .unwrap_or_else(|err| err.into_inner())
++        .get_or_insert_with(HashMap::new)
++        .insert(hash, data.clone());
++    Some(data)
++}
+diff --git a/components/storage/client_storage/mod.rs b/components/storage/client_storage/mod.rs
+index 90fb6b484..4bc70cb25 100644
+--- a/components/storage/client_storage/mod.rs
++++ b/components/storage/client_storage/mod.rs
+@@ -59,6 +59,11 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
+     fn new(storage_directory: &DataDirectory) -> ClientStorageThreadHandle {
+         let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
+         let storage_directory = storage_directory.subdirectory("client-storage-v1");
++        // Redshirt: programs with threads can't use files yet. The engine then stores the data
++        // in memory instead.
++        #[cfg(target_os = "wasi")]
++        let _ = std::fs::create_dir_all(&storage_directory);
++        #[cfg(not(target_os = "wasi"))]
+         std::fs::create_dir_all(&storage_directory)
+             .expect("Failed to create ClientStorage storage directory");
+         let sender_clone = generic_sender.clone();
+diff --git a/components/storage/data_directory.rs b/components/storage/data_directory.rs
+index 1f2c45c7c..bbcaf6400 100644
+--- a/components/storage/data_directory.rs
++++ b/components/storage/data_directory.rs
+@@ -20,6 +20,15 @@ impl DataDirectory {
+     /// temporary directory is unwritable, this writes to the given fallback location (typically the
+     /// supplied cache directory).
+     pub fn temporary_with_fallback(fallback: Option<&Path>) -> Self {
++        // Redshirt: WASI has no temporary directory, and `TempDir::new` panics.
++        // TODO: programs with threads can't use files on Redshirt yet, so everything that is
++        // stored in this directory fails.
++        #[cfg(target_os = "wasi")]
++        {
++            let _ = fallback;
++            return Self::Persistent(PathBuf::from("/tmp/servo"));
++        }
++        #[cfg(not(target_os = "wasi"))]
+         if let Ok(temp_dir) = TempDir::new() {
+             return Self::Temporary(temp_dir);
+         };
 diff --git a/components/webdriver_server/Cargo.toml b/components/webdriver_server/Cargo.toml
 index d4a0cd591..5c42e4579 100644
 --- a/components/webdriver_server/Cargo.toml
@@ -965,6 +1275,256 @@ index d4a0cd591..5c42e4579 100644
  
  [lints]
  workspace = true
+diff --git a/ports/redshirt/Cargo.toml b/ports/redshirt/Cargo.toml
+new file mode 100644
+index 000000000..163480333
+--- /dev/null
++++ b/ports/redshirt/Cargo.toml
+@@ -0,0 +1,28 @@
++[package]
++name = "servo-redshirt"
++version = "0.1.0"
++edition.workspace = true
++license.workspace = true
++publish = false
++
++# Program that shows a web page with Servo on Redshirt. See `wasm-programs/servo` in the Redshirt
++# repository.
++
++[[bin]]
++name = "servo-redshirt"
++path = "src/main.rs"
++
++[dependencies]
++base64 = { workspace = true }
++dpi = { workspace = true }
++euclid = { workspace = true }
++fonts_traits = { workspace = true }
++interface-bindings = { path = "../../third_party/redshirt/root/interface-bindings" }
++kernel-bindings = { path = "../../third_party/redshirt/root/kernel-bindings" }
++libvulkan = { path = "../../third_party/redshirt/root/wasm-programs/libvulkan" }
++log = { workspace = true }
++rustls = { workspace = true }
++rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["std", "tls12", "zeroize"] }
++servo = { workspace = true, features = ["bundled"], default-features = false }
++servo-default-resources = { workspace = true }
++url = { workspace = true }
+diff --git a/ports/redshirt/src/main.rs b/ports/redshirt/src/main.rs
+new file mode 100644
+index 000000000..ea679245e
+--- /dev/null
++++ b/ports/redshirt/src/main.rs
+@@ -0,0 +1,210 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Loads a web page with Servo, draws it with ANGLE on top of the `vulkan` interface, and reports
++//! the image.
++//!
++//! The arguments of the program are a URL, and the fonts that Servo can use, each in the format
++//! `--font=<hash>:<weight>:<italic>:<family>`, where `<hash>` is the hash of the font file in
++//! hexadecimal, `<weight>` is between 1 and 1000, and `<italic>` is `0` or `1`. The files are
++//! obtained through the `content-address-fetch` interface.
++//!
++//! TODO: show the page in a window of the compositor instead of reporting the image on the `test`
++//! interface.
++
++// Provides the `vk*` functions that ANGLE uses.
++extern crate vulkan;
++
++use std::rc::Rc;
++use std::time::Duration;
++
++use base64::Engine as _;
++use dpi::PhysicalSize;
++use servo::{
++    EventLoopWaker, LoadStatus, RenderingContext, ServoBuilder, SoftwareRenderingContext,
++    WebViewBuilder, WebViewDelegate,
++};
++
++mod bindings {
++    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/test.cddl");
++}
++
++/// Sends a text on the `test` interface. The request is never answered.
++fn report(text: &str) {
++    let id = kernel_bindings::RequestId::allocate();
++    bindings::test::emit_hello_request_with_id(id.get(), &bindings::test::HelloRequest(text));
++    // The identifier must never be used again, as the request is never answered.
++    std::mem::forget(id);
++}
++
++/// Reports the warnings and errors logged by Servo, as the standard error isn't visible on Redshirt.
++struct Logger;
++
++impl log::Log for Logger {
++    fn enabled(&self, metadata: &log::Metadata) -> bool {
++        metadata.level() <= log::Level::Warn
++    }
++
++    fn log(&self, record: &log::Record) {
++        if self.enabled(record.metadata()) {
++            report(&format!("{} {}: {}\n", record.level(), record.target(), record.args()));
++        }
++    }
++
++    fn flush(&self) {}
++}
++
++#[derive(Clone)]
++struct Waker;
++
++impl EventLoopWaker for Waker {
++    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
++        Box::new(Waker)
++    }
++
++    fn wake(&self) {}
++}
++
++struct Delegate;
++
++impl WebViewDelegate for Delegate {
++    fn notify_new_frame_ready(&self, webview: servo::WebView) {
++        webview.paint();
++    }
++}
++
++// `servo-default-resources` registers its reader from a constructor, but the linker only takes
++// the objects of a library that the program refers to, and nothing refers to that one. Register the
++// same reader from here instead.
++servo::submit_resource_reader!(&servo_default_resources::DefaultResourceReader);
++
++fn main() {
++    // The standard error isn't visible on Redshirt.
++    std::panic::set_hook(Box::new(|info| {
++        report(&format!("panic: {info}\n{}\n", std::backtrace::Backtrace::force_capture()));
++    }));
++    let mut url = String::from("data:text/html,<h1>Hello from Servo</h1>");
++    let mut fonts = Vec::new();
++    for argument in std::env::args().skip(1) {
++        let Some(font) = argument.strip_prefix("--font=") else {
++            url = argument;
++            continue;
++        };
++        let mut parts = font.splitn(4, ':');
++        let (Some(hash), Some(weight), Some(italic), Some(family)) =
++            (parts.next(), parts.next(), parts.next(), parts.next())
++        else {
++            report(&format!("invalid font: {font}\n"));
++            return;
++        };
++        let mut hash_bytes = [0; 32];
++        let valid_hash = hash.len() == 64 &&
++            hash_bytes
++                .iter_mut()
++                .zip(hash.as_bytes().chunks(2))
++                .all(|(byte, digits)| {
++                    std::str::from_utf8(digits)
++                        .ok()
++                        .and_then(|digits| u8::from_str_radix(digits, 16).ok())
++                        .map(|value| *byte = value)
++                        .is_some()
++                });
++        let (true, Ok(weight)) = (valid_hash, weight.parse::<f32>()) else {
++            report(&format!("invalid font: {font}\n"));
++            return;
++        };
++        fonts.push(fonts_traits::redshirt::Font {
++            family: family.to_owned(),
++            weight,
++            italic: italic == "1",
++            hash: hash_bytes,
++        });
++    }
++    if log::set_logger(&Logger).is_ok() {
++        log::set_max_level(log::LevelFilter::Warn);
++    }
++    fonts_traits::redshirt::set_fonts(fonts);
++    let Ok(url) = url::Url::parse(&url) else {
++        report(&format!("invalid URL: {url}\n"));
++        return;
++    };
++
++    // The cryptography provider of Servo, `aws-lc-rs`, is written in C and assembly, and isn't
++    // compiled for Redshirt.
++    let _ = rustls_rustcrypto::provider().install_default();
++
++    let size = PhysicalSize::new(800, 600);
++    let rendering_context: Rc<dyn RenderingContext> = match SoftwareRenderingContext::new(size) {
++        Ok(context) => Rc::new(context),
++        Err(error) => {
++            report(&format!("failed to create the rendering context: {error:?}\n"));
++            return;
++        },
++    };
++    if let Err(error) = rendering_context.make_current() {
++        report(&format!("failed to make the rendering context current: {error:?}\n"));
++        return;
++    }
++    report("rendering context ready\n");
++
++    report("starting servo\n");
++    let servo = ServoBuilder::default()
++        .event_loop_waker(Box::new(Waker))
++        .build();
++    report("servo started\n");
++    let webview = WebViewBuilder::new(&servo, rendering_context.clone())
++        .delegate(Rc::new(Delegate))
++        .url(url)
++        .build();
++
++    while !matches!(
++        webview.load_status(),
++        LoadStatus::Complete | LoadStatus::Stopped
++    ) {
++        servo.spin_event_loop();
++        std::thread::sleep(Duration::from_millis(5));
++    }
++    report("page loaded\n");
++
++    let screenshot = Rc::new(std::cell::RefCell::new(None));
++    let callback_screenshot = screenshot.clone();
++    webview.take_screenshot(None, move |result| {
++        *callback_screenshot.borrow_mut() = Some(result);
++    });
++    while screenshot.borrow().is_none() {
++        servo.spin_event_loop();
++        std::thread::sleep(Duration::from_millis(5));
++    }
++    match screenshot.take() {
++        Some(Ok(image)) => {
++            let encoded = base64::engine::general_purpose::STANDARD.encode(image.as_raw());
++            report(&format!("IMAGE {} {}\n", image.width(), image.height()));
++            for chunk in encoded.as_bytes().chunks(60_000) {
++                report(std::str::from_utf8(chunk).unwrap_or_default());
++            }
++            report("\nEND IMAGE\n");
++        },
++        Some(Err(error)) => report(&format!("failed to take a screenshot: {error:?}\n")),
++        None => unreachable!(),
++    }
++}
++
++// TODO: C++ exceptions need Wasm exception handling, which Redshirt doesn't support yet. The C++
++// libraries are compiled without support for them, except for OTS (used by `fontsan` to check web
++// fonts), which throws exceptions when a font is invalid. Until then, throwing aborts the program.
++#[unsafe(no_mangle)]
++extern "C" fn __cxa_allocate_exception(_size: usize) -> *mut std::ffi::c_void {
++    report("a C++ exception has been thrown\n");
++    std::process::abort()
++}
++
++#[unsafe(no_mangle)]
++extern "C" fn __cxa_throw(
++    _exception: *mut std::ffi::c_void,
++    _type_info: *mut std::ffi::c_void,
++    _destructor: *mut std::ffi::c_void,
++) -> ! {
++    report("a C++ exception has been thrown\n");
++    std::process::abort()
++}
 diff --git a/third_party/redshirt/include/setjmp.h b/third_party/redshirt/include/setjmp.h
 new file mode 100644
 index 000000000..1264abf99

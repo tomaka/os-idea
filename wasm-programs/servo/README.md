@@ -13,21 +13,33 @@ instead of being sent upstream:
 
 ## Status
 
-`cargo check` succeeds, including SpiderMonkey. Servo can't be linked or run yet. What's missing:
+`ports/redshirt` is a program that loads a page, takes a screenshot of it, and sends the screenshot
+through the `test` interface. It draws pages with text, boxes and colors correctly, and was checked
+in Redshirt's executor with lavapipe as GPU. What's missing:
 
-- **Drawing.** Servo draws with OpenGL ES through `surfman`. The patched `surfman` has a backend
-  that expects ANGLE, configured to translate OpenGL ES into Vulkan, to be linked statically. ANGLE
-  isn't built yet, and neither is the Vulkan library on top of the `vulkan` interface that ANGLE
-  needs.
-- **Network.** WASI can't open connections. `components/net/redshirt_tcp.rs` is where connections
-  will be opened through the `tcp` interface. Until then, every connection fails.
-- **Fonts.** The font list (`components/fonts/platform/freetype/redshirt/font_list.rs`) is empty.
-  Fonts are meant to be obtained through the `content-address-fetch` interface.
-- **`setjmp` and `longjmp`.** They need the Wasm exception handling proposal, which the VM doesn't
-  support. `third_party/redshirt/include/setjmp.h` replaces them with a version that aborts instead
-  of jumping. FreeType jumps when a glyph doesn't fit in its working buffer.
+- **Showing the page.** The program draws into an image in memory, not into a window of the
+  compositor, and doesn't handle input.
+- **Files.** Programs with threads can't open files yet, so nothing that Servo stores (cookies, local
+  storage, cache) is kept. Servo logs a warning each time it fails to open one.
+- **`setjmp` and `longjmp`.** `third_party/redshirt/include/setjmp.h` replaces them with a version
+  that aborts instead of jumping. FreeType jumps when a glyph doesn't fit in its working buffer.
+  FreeType should instead be compiled for Wasm exception handling, which Redshirt now supports.
+- **C++ exceptions.** OTS, which checks web fonts, throws an exception when a font is invalid. This
+  aborts the program, as libc++ isn't compiled with exceptions.
 - **JavaScript** runs in SpiderMonkey's interpreter, as there is no JIT for Wasm.
 - WebGL, WebGPU, media, the sandbox, and multiprocess mode are turned off.
+
+How Servo reaches the rest of the system:
+
+- **Drawing.** Servo draws with OpenGL ES through `surfman`. The patched `surfman` has a backend
+  for ANGLE (see `wasm-programs/angle`), which translates OpenGL ES into Vulkan, on top of
+  `wasm-programs/libvulkan`.
+- **Network.** `components/net/redshirt_tcp.rs` resolves names through the `udp` interface and
+  opens connections through the `tcp` interface.
+- **Fonts.** The program receives the list of fonts in its arguments, as
+  `--font=<hash>:<weight>:<italic>:<family>`. The files are obtained from their hash through the
+  `content-address-fetch` interface (`components/shared/fonts/redshirt.rs`), and Servo shapes and
+  rasterizes them itself.
 
 ## Compiling
 
@@ -39,15 +51,24 @@ Requirements:
   point to it. ANGLE is built with the same version, as libc++ can't be mixed.
 - A clang for the host machine, version 19 or more recent, in `PATH`. SpiderMonkey's build system
   uses it to compile its tools.
+- ANGLE, built as explained in `wasm-programs/angle`.
+- About 16 GiB of memory, counting swap, for the linker.
 
 From the `wasm-programs` directory:
 
 ```sh
 servo/prepare.sh                   # Clones and patches Servo into `target/servo`.
 source servo/env.sh                # Sets the C and C++ compilers and their flags.
+export CARGO_TARGET_WASM32_WASIP1_THREADS_RUSTFLAGS="-L $PWD/target/angle/build -l static=angle \
+    -L $WASI_SDK_PATH/share/wasi-sysroot/lib/wasm32-wasip1-threads -l c++ -l c++abi \
+    -C link-arg=--max-memory=2147483648"
 cd target/servo
-cargo check -p servo --target wasm32-wasip1-threads --no-default-features --features bundled
+cargo rustc --release -p servo-redshirt --bin servo-redshirt --target wasm32-wasip1-threads \
+    -- -C link-arg=--strip-debug -C link-arg=--threads=1
 ```
+
+`--strip-debug` and `--threads=1` reduce how much memory the linker uses. This creates
+`target/servo/target/wasm32-wasip1-threads/release/servo-redshirt.wasm`, of about 110 MB.
 
 ## Updating the patches
 
@@ -55,7 +76,7 @@ Make the changes in the prepared copy of Servo, then regenerate the patch files 
 `wasm-programs` directory. For Servo:
 
 ```sh
-git -C target/servo add --intent-to-add components third_party/redshirt/include
+git -C target/servo add --intent-to-add components ports/redshirt third_party/redshirt/include
 git -C target/servo diff $(cat servo/COMMIT) -- . ':(exclude)Cargo.lock' \
     ':(exclude)third_party/redshirt/root' \
     $(for p in servo/crates/*.patch; do echo ":(exclude)third_party/redshirt/$(basename $p .patch | sed -E 's/-[0-9][0-9.]*(-[0-9]+)?$//')"; done) \
