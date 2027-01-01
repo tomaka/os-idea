@@ -77,6 +77,23 @@ struct Timex {
 /// Panics if `startup-programs.toml` can't be read or is invalid, or if the threads that run the
 /// programs can't be created.
 pub fn run() -> ! {
+    // By default, a process can only open 1024 file descriptors, or 4096 if it asks for it. This isn't
+    // enough, as each TCP connection of each program uses one.
+    // The soft and the hard limits. This is the maximum that the kernel allows by default.
+    let max_file_descriptors = [1_048_576u64; 2];
+    // SAFETY: `max_file_descriptors` is a valid `rlimit64` structure.
+    if let Err(err) = unsafe {
+        syscalls::syscall!(
+            syscalls::Sysno::prlimit64,
+            0usize, // The current process.
+            7usize, // RLIMIT_NOFILE
+            max_file_descriptors.as_ptr(),
+            0usize
+        )
+    } {
+        println!("Failed to increase the maximum number of file descriptors: {err}");
+    }
+
     // The programs are stored on the boot partition, which is mounted read-only at `/boot`.
     // In order to find it, mount `sysfs` and `devtmpfs`, then look for the block device whose
     // GPT partition name is `boot`. `/proc` is needed in order to configure the kernel.
@@ -378,7 +395,8 @@ pub fn run() -> ! {
         alloc::collections::BTreeMap::<(std::time::Instant, u64), ([u8; 32], u32)>::new();
     let mut next_timer_key = 0u64;
 
-    let mut tcp = tcp::Tcp::new();
+    // Arbitrary limit. The programs all share the file descriptors of this process.
+    let mut tcp = tcp::Tcp::new(1024);
     let mut udp = udp::Udp::new();
     let mut files_disks = files_disks::FilesDisks::new(
         // It is built from a `String`.

@@ -1,0 +1,523 @@
+diff --git a/include/EGL/eglplatform.h b/include/EGL/eglplatform.h
+index 101fd74..5e00e44 100644
+--- a/include/EGL/eglplatform.h
++++ b/include/EGL/eglplatform.h
+@@ -119,7 +119,7 @@ typedef Display *EGLNativeDisplayType;
+ typedef Pixmap   EGLNativePixmapType;
+ typedef Window   EGLNativeWindowType;
+ 
+-#elif defined(__unix__)
++#elif defined(__unix__) || defined(__wasi__)
+ 
+ typedef void             *EGLNativeDisplayType;
+ typedef khronos_uintptr_t EGLNativePixmapType;
+diff --git a/src/common/platform.h b/src/common/platform.h
+index cae59a1..a503548 100644
+--- a/src/common/platform.h
++++ b/src/common/platform.h
+@@ -23,6 +23,9 @@
+ #elif defined(__linux__) || defined(EMSCRIPTEN)
+ #    define ANGLE_PLATFORM_LINUX 1
+ #    define ANGLE_PLATFORM_POSIX 1
++#elif defined(__wasi__)
++#    define ANGLE_PLATFORM_WASI 1
++#    define ANGLE_PLATFORM_POSIX 1
+ #elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) ||              \
+     defined(__DragonFly__) || defined(__sun) || defined(__GLIBC__) || defined(__GNU__) || \
+     defined(__QNX__) || defined(__Fuchsia__) || defined(__HAIKU__)
+diff --git a/src/common/system_utils_wasi.cpp b/src/common/system_utils_wasi.cpp
+new file mode 100644
+index 0000000..6062034
+--- /dev/null
++++ b/src/common/system_utils_wasi.cpp
+@@ -0,0 +1,253 @@
++//
++// Copyright 2027 The ANGLE Project Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++
++// system_utils_wasi.cpp: Implementation of OS-specific functions for WASI.
++//
++// WASI has no dynamic libraries, no processes, no signals, and no memory protection. The functions
++// that need one of these report a failure.
++
++#include "common/debug.h"
++#include "system_utils.h"
++
++#include <stdlib.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <array>
++
++namespace angle
++{
++namespace
++{
++class WasiPageFaultHandler : public PageFaultHandler
++{
++  public:
++    WasiPageFaultHandler(PageFaultCallback callback) : PageFaultHandler(callback) {}
++    ~WasiPageFaultHandler() override {}
++
++    bool enable() override { return false; }
++    bool disable() override { return false; }
++};
++}  // namespace
++
++std::string GetExecutablePath()
++{
++    return "";
++}
++
++std::string GetExecutableDirectory()
++{
++    return "";
++}
++
++std::string GetModuleDirectory()
++{
++    return "";
++}
++
++const char *GetSharedLibraryExtension()
++{
++    return "so";
++}
++
++const char *GetExecutableExtension()
++{
++    return "";
++}
++
++char GetPathSeparator()
++{
++    return '/';
++}
++
++std::string GetRootDirectory()
++{
++    return "/";
++}
++
++Optional<std::string> GetCWD()
++{
++    std::array<char, 4096> pathBuf;
++    char *result = getcwd(pathBuf.data(), pathBuf.size());
++    if (result == nullptr)
++    {
++        return Optional<std::string>::Invalid();
++    }
++    return std::string(pathBuf.data());
++}
++
++bool SetCWD(const char *dirName)
++{
++    return (chdir(dirName) == 0);
++}
++
++bool UnsetEnvironmentVar(const char *variableName)
++{
++    return (unsetenv(variableName) == 0);
++}
++
++bool SetEnvironmentVar(const char *variableName, const char *value)
++{
++    return (setenv(variableName, value, 1) == 0);
++}
++
++std::string GetEnvironmentVar(const char *variableName)
++{
++    const char *value = getenv(variableName);
++    return (value == nullptr ? std::string() : std::string(value));
++}
++
++const char *GetPathSeparatorForEnvironmentVar()
++{
++    return ":";
++}
++
++bool IsDirectory(const char *filename)
++{
++    struct stat st;
++    return stat(filename, &st) == 0 && S_ISDIR(st.st_mode);
++}
++
++bool CreateDirectories(const std::string &path)
++{
++    size_t pos = 0;
++    do
++    {
++        pos = path.find('/', pos);
++        std::string checkPath(path.substr(0, pos));
++        if (!checkPath.empty() && !IsDirectory(checkPath.c_str()) &&
++            mkdir(checkPath.c_str(), S_IRWXU | S_IRWXG | S_IRWXO) == -1)
++        {
++            return false;
++        }
++        if (pos == std::string::npos)
++        {
++            break;
++        }
++        ++pos;
++    } while (true);
++    return true;
++}
++
++void MakeForwardSlashThePathSeparator(std::string &path) {}
++
++bool IsSameFileDescriptor(int fd1, int fd2)
++{
++    struct stat stat1, stat2;
++    if (fstat(fd1, &stat1) < 0 || fstat(fd2, &stat2) < 0)
++    {
++        return false;
++    }
++    return (stat1.st_dev == stat2.st_dev) && (stat1.st_ino == stat2.st_ino);
++}
++
++Optional<std::string> GetTempDirectory()
++{
++    return Optional<std::string>::Invalid();
++}
++
++Optional<std::string> CreateTemporaryFileInDirectory(const std::string &directory)
++{
++    return Optional<std::string>::Invalid();
++}
++
++Optional<std::string> CreateTemporaryFileInDirectoryWithExtension(const std::string &directory,
++                                                                  const std::string &extension)
++{
++    return Optional<std::string>::Invalid();
++}
++
++double GetCurrentSystemTime()
++{
++    struct timespec currentTime;
++    clock_gettime(CLOCK_MONOTONIC, &currentTime);
++    return static_cast<double>(currentTime.tv_sec) +
++           static_cast<double>(currentTime.tv_nsec) * 1e-9;
++}
++
++uint64_t GetCurrentSystemTimeNs()
++{
++    struct timespec currentTime;
++    clock_gettime(CLOCK_MONOTONIC, &currentTime);
++    return static_cast<uint64_t>(currentTime.tv_sec) * 1000'000'000 +
++           static_cast<uint64_t>(currentTime.tv_nsec);
++}
++
++double GetCurrentProcessCpuTime()
++{
++    // WASI doesn't give access to the CPU time of the process.
++    return 0.0;
++}
++
++void SetCurrentThreadName(const char *name) {}
++
++bool RunApp(const std::vector<const char *> &args,
++            std::string *stdoutOut,
++            std::string *stderrOut,
++            int *exitCodeOut)
++{
++    return false;
++}
++
++void *OpenSystemLibraryWithExtensionAndGetError(const char *libraryName,
++                                                SearchType searchType,
++                                                std::string *errorOut)
++{
++    if (errorOut)
++    {
++        *errorOut = "WASI doesn't support dynamic libraries";
++    }
++    return nullptr;
++}
++
++void *GetLibrarySymbol(void *libraryHandle, const char *symbolName)
++{
++    return nullptr;
++}
++
++std::string GetLibraryPath(void *libraryHandle)
++{
++    return "";
++}
++
++void CloseSystemLibrary(void *libraryHandle) {}
++
++bool IsDebuggerAttached()
++{
++    return false;
++}
++
++void BreakDebugger()
++{
++    abort();
++}
++
++uint64_t GetProcessMemoryUsageKB()
++{
++    return static_cast<uint64_t>(__builtin_wasm_memory_size(0)) * 64;
++}
++
++bool ProtectMemory(uintptr_t start, size_t size)
++{
++    return false;
++}
++
++bool UnprotectMemory(uintptr_t start, size_t size)
++{
++    return false;
++}
++
++size_t GetPageSize()
++{
++    return 65536;
++}
++
++PageFaultHandler *CreatePageFaultHandler(PageFaultCallback callback)
++{
++    return new WasiPageFaultHandler(callback);
++}
++}  // namespace angle
+diff --git a/src/libANGLE/renderer/vulkan/BufferVk.cpp b/src/libANGLE/renderer/vulkan/BufferVk.cpp
+index e40b61f..45bff05 100644
+--- a/src/libANGLE/renderer/vulkan/BufferVk.cpp
++++ b/src/libANGLE/renderer/vulkan/BufferVk.cpp
+@@ -766,8 +766,16 @@ angle::Result BufferVk::ghostMappedBuffer(ContextVk *contextVk,
+     ANGLE_TRY(src.map(contextVk, &srcMapPtr));
+     ANGLE_TRY(mBuffer.map(contextVk, &dstMapPtr));
+ 
++#if defined(ANGLE_PLATFORM_WASI)
++    // There is no host-coherent memory.  |mBuffer| is flushed when it is unmapped.
++    if (!src.isCoherent())
++    {
++        ANGLE_TRY(src.invalidate(contextVk->getRenderer()));
++    }
++#else
+     ASSERT(src.isCoherent());
+     ASSERT(mBuffer.isCoherent());
++#endif
+ 
+     // No need to copy over [offset, offset + length), just around it
+     if ((access & GL_MAP_INVALIDATE_RANGE_BIT) != 0)
+diff --git a/src/libANGLE/renderer/vulkan/MemoryObjectVk.cpp b/src/libANGLE/renderer/vulkan/MemoryObjectVk.cpp
+index a6673ce..2c2bcab 100644
+--- a/src/libANGLE/renderer/vulkan/MemoryObjectVk.cpp
++++ b/src/libANGLE/renderer/vulkan/MemoryObjectVk.cpp
+@@ -21,6 +21,14 @@
+ #    include <io.h>
+ #endif
+ 
++#if defined(ANGLE_PLATFORM_WASI)
++// WASI can't duplicate file descriptors. Callers report an error if the return value is negative.
++static int dup(int)
++{
++    return -1;
++}
++#endif
++
+ #if defined(ANGLE_PLATFORM_FUCHSIA)
+ #    include <zircon/status.h>
+ #    include <zircon/syscalls.h>
+diff --git a/src/libANGLE/renderer/vulkan/Suballocation.cpp b/src/libANGLE/renderer/vulkan/Suballocation.cpp
+index 4fb4598..7192a50 100644
+--- a/src/libANGLE/renderer/vulkan/Suballocation.cpp
++++ b/src/libANGLE/renderer/vulkan/Suballocation.cpp
+@@ -138,7 +138,10 @@ void BufferBlock::initWithoutVirtualBlock(ErrorContext *context,
+ VkResult BufferBlock::map(const VkDevice device)
+ {
+     ASSERT(mMappedMemory == nullptr);
+-    return mDeviceMemory.map(device, 0, mAllocatedBufferSize, 0, &mMappedMemory);
++    // The whole memory object is mapped, rather than just |mAllocatedBufferSize|, as otherwise it
++    // wouldn't be possible to flush or invalidate the end of the buffer if the size of the buffer
++    // isn't a multiple of |nonCoherentAtomSize|.
++    return mDeviceMemory.map(device, 0, VK_WHOLE_SIZE, 0, &mMappedMemory);
+ }
+ 
+ void BufferBlock::unmap(const VkDevice device)
+@@ -194,7 +197,11 @@ void BufferSuballocation::flush(Renderer *renderer)
+         mappedRange.size                = roundUp<VkDeviceSize>(mSize, nonCoherentAtomSize);
+ 
+         ASSERT(mappedRange.offset % nonCoherentAtomSize == 0);
+-        ASSERT(mappedRange.offset + mappedRange.size <= mBufferBlock->getAllocatedBufferSize());
++        // The size of a dedicated buffer isn't necessarily a multiple of |nonCoherentAtomSize|.
++        if (mappedRange.offset + mappedRange.size > mBufferBlock->getAllocatedBufferSize())
++        {
++            mappedRange.size = VK_WHOLE_SIZE;
++        }
+         mBufferBlock->getDeviceMemory().flush(renderer->getDevice(), mappedRange);
+     }
+ }
+@@ -213,7 +220,11 @@ void BufferSuballocation::invalidate(Renderer *renderer)
+         mappedRange.size                = roundUp<VkDeviceSize>(mSize, nonCoherentAtomSize);
+ 
+         ASSERT(mappedRange.offset % nonCoherentAtomSize == 0);
+-        ASSERT(mappedRange.offset + mappedRange.size <= mBufferBlock->getAllocatedBufferSize());
++        // The size of a dedicated buffer isn't necessarily a multiple of |nonCoherentAtomSize|.
++        if (mappedRange.offset + mappedRange.size > mBufferBlock->getAllocatedBufferSize())
++        {
++            mappedRange.size = VK_WHOLE_SIZE;
++        }
+         mBufferBlock->getDeviceMemory().invalidate(renderer->getDevice(), mappedRange);
+     }
+ }
+diff --git a/src/libANGLE/renderer/vulkan/SyncVk.cpp b/src/libANGLE/renderer/vulkan/SyncVk.cpp
+index f3a8c4c..b3d6c1c 100644
+--- a/src/libANGLE/renderer/vulkan/SyncVk.cpp
++++ b/src/libANGLE/renderer/vulkan/SyncVk.cpp
+@@ -22,6 +22,14 @@
+ #    include <io.h>
+ #endif
+ 
++#if defined(ANGLE_PLATFORM_WASI)
++// WASI can't duplicate file descriptors. Callers report an error if the return value is negative.
++static int dup(int)
++{
++    return -1;
++}
++#endif
++
+ namespace
+ {
+ // Wait for file descriptor to be signaled
+diff --git a/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp b/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
+index 1356706..e484886 100644
+--- a/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
++++ b/src/libANGLE/renderer/vulkan/vk_caps_utils.cpp
+@@ -295,7 +295,12 @@ void Renderer::ensureCapsInitialized() const
+     mNativeExtensions.setTextureExtensionSupport(mNativeTextureCaps);
+ 
+     // Enable GL_EXT_buffer_storage
++#if defined(ANGLE_PLATFORM_WASI)
++    // Coherent persistent mappings require host-coherent memory, which doesn't exist on WASI.
++    mNativeExtensions.bufferStorageEXT = false;
++#else
+     mNativeExtensions.bufferStorageEXT = true;
++#endif
+ 
+     // If the BC compression formats device feature is not explicitly enabled, ensure that either
+     // all S3TC formats are supported or none to guarantee availability of their sRGB variants.
+diff --git a/src/libANGLE/renderer/vulkan/vk_renderer.cpp b/src/libANGLE/renderer/vulkan/vk_renderer.cpp
+index 5050b39..a74bb09 100644
+--- a/src/libANGLE/renderer/vulkan/vk_renderer.cpp
++++ b/src/libANGLE/renderer/vulkan/vk_renderer.cpp
+@@ -6539,10 +6539,17 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     // http://issuetracker.google.com/376899587
+     // Advanced blend emulation depends on this functionality, lack of which prevents support for
+     // ES 3.2; exposeNonConformantExtensionsAndVersions is used to force this.
++#if defined(ANGLE_PLATFORM_WASI)
++    // Dynamic rendering is always used on WASI (see |preferDynamicRendering|), in which case
++    // reading input attachments requires VK_KHR_dynamic_rendering_local_read.
++    const bool supportsFramebufferFetchInSurface =
++        mDynamicRenderingLocalReadFeatures.dynamicRenderingLocalRead == VK_TRUE;
++#else
+     const bool supportsFramebufferFetchInSurface =
+         IsAndroid() || !isIntel ||
+         (isIntel && IsLinux() && driverVersion >= angle::VersionTriple(22, 0, 0)) ||
+         mFeatures.exposeNonConformantExtensionsAndVersions.enabled;
++#endif
+ 
+     // Emulating framebuffer fetch causes significant perf regressions on samsung
+     const bool framebufferFetchEmulationCausesPerfRegression = isSamsung;
+@@ -7331,10 +7338,17 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+ 
+     // VkEvent has much bigger overhead. Until we know that it helps desktop GPUs, we restrict it to
+     // TBRs. Also enabled for testing drivers to get more test coverage in bots.
++    //
++    // The Vulkan implementation used on WASI doesn't support VkEvent.
++#if defined(ANGLE_PLATFORM_WASI)
++    ANGLE_FEATURE_CONDITION(&mFeatures, useVkEventForImageBarrier, false);
++    ANGLE_FEATURE_CONDITION(&mFeatures, useVkEventForBufferBarrier, false);
++#else
+     ANGLE_FEATURE_CONDITION(&mFeatures, useVkEventForImageBarrier,
+                             isTileBasedRenderer || isSoftwareRenderer);
+     ANGLE_FEATURE_CONDITION(&mFeatures, useVkEventForBufferBarrier,
+                             isTileBasedRenderer || isSoftwareRenderer);
++#endif
+ 
+     // VkEvent is better than pipeline barriers on Mali GPUs with vertex sync deferred mode enabled.
+     // Be unable to query GPU features currently, we restrict it to Mali non-JobManagerBased GPUs.
+@@ -7369,6 +7383,14 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     const bool hasLegacyDitheringV1 =
+         mFeatures.supportsLegacyDithering.enabled &&
+         (mLegacyDitheringVersion < 2 || !mFeatures.supportsMaintenance5.enabled);
++    //
++    // The Vulkan implementation used on WASI doesn't support VkRenderPass, so dynamic rendering is
++    // used even without VK_KHR_dynamic_rendering_local_read.  Framebuffer fetch and advanced blend
++    // emulation are disabled in that case.
++#if defined(ANGLE_PLATFORM_WASI)
++    ANGLE_FEATURE_CONDITION(&mFeatures, preferDynamicRendering,
++                            mFeatures.supportsDynamicRendering.enabled);
++#else
+     ANGLE_FEATURE_CONDITION(
+         &mFeatures, preferDynamicRendering,
+         mFeatures.supportsDynamicRendering.enabled &&
+@@ -7376,6 +7398,7 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+             !(isARMProprietary && driverVersion < angle::VersionTriple(52, 0, 0)) &&
+             !(isQualcommProprietary && driverVersion < angle::VersionTriple(512, 801, 0)) &&
+             !isPowerVR);
++#endif
+ 
+     // On tile-based renderers, breaking the render pass is costly.  Changing into and out of
+     // framebuffer fetch causes the render pass to break so that the layout of the color attachments
+@@ -8829,14 +8852,16 @@ VkResult ImageMemorySuballocator::mapMemoryAndInitWithNonZeroValue(Renderer *ren
+     // SAFETY: vma::MapMemory maps the whole `allocation`, and callers pass the
+     // allocation size (as returned by allocateAndBindMemory) as `size`.
+     ANGLE_UNSAFE_BUFFERS(memset(mappedMemoryData, value, static_cast<size_t>(size)));
+-    vma::UnmapMemory(allocator.getHandle(), allocation->mHandle);
+ 
+-    // If the memory type is not host coherent, we perform an explicit flush.
++    // If the memory type is not host coherent, we perform an explicit flush. This has to be
++    // done while the memory is still mapped.
+     if ((flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0)
+     {
+         vma::FlushAllocation(allocator.getHandle(), allocation->mHandle, 0, VK_WHOLE_SIZE);
+     }
+ 
++    vma::UnmapMemory(allocator.getHandle(), allocation->mHandle);
++
+     return VK_SUCCESS;
+ }
+ 
+diff --git a/src/libANGLE/renderer/vulkan/vk_utils.cpp b/src/libANGLE/renderer/vulkan/vk_utils.cpp
+index 5b4dcb8..8096e58 100644
+--- a/src/libANGLE/renderer/vulkan/vk_utils.cpp
++++ b/src/libANGLE/renderer/vulkan/vk_utils.cpp
+@@ -468,8 +468,16 @@ VkResult MemoryProperties::findCompatibleMemoryIndex(
+         //     There must be at least one memory type with both the
+         //     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT and VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+         //     bits set in its propertyFlags
++        //
++        // This isn't the case of the Vulkan implementation used on WASI, which never has any
++        // host-coherent memory.
++#if defined(ANGLE_PLATFORM_WASI)
++        constexpr VkMemoryPropertyFlags fallbackMemoryPropertyFlags =
++            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++#else
+         constexpr VkMemoryPropertyFlags fallbackMemoryPropertyFlags =
+             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++#endif
+ 
+         if (FindCompatibleMemory(getMemoryTypes(), memoryRequirements, fallbackMemoryPropertyFlags,
+                                  memoryPropertyFlagsOut, typeIndexOut))
+@@ -585,9 +593,15 @@ angle::Result StagingBuffer::init(ErrorContext *context,
+     createInfo.queueFamilyIndexCount = 0;
+     createInfo.pQueueFamilyIndices   = nullptr;
+ 
++#if defined(ANGLE_PLATFORM_WASI)
++    // There is no host-coherent memory.  |InitMappableAllocation| flushes the memory.
++    VkMemoryPropertyFlags preferredFlags = 0;
++    VkMemoryPropertyFlags requiredFlags  = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++#else
+     VkMemoryPropertyFlags preferredFlags = 0;
+     VkMemoryPropertyFlags requiredFlags =
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++#endif
+ 
+     Renderer *renderer         = context->getRenderer();
+     const Allocator &allocator = renderer->getAllocator();
