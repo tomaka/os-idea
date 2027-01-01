@@ -1,5 +1,6 @@
 use crate::{
-    Target, bootstrap_nodes, build_init, build_init_gpu_helper, build_kernel, build_wasm_programs,
+    Target, bootstrap_nodes, build_init, build_init_gpu_helper, build_kernel, build_servo,
+    build_wasm_programs,
 };
 use core::{net::IpAddr, num::NonZero};
 use std::{
@@ -34,6 +35,9 @@ pub struct BuildOutput {
 }
 
 interface_bindings::interface_bindings_definitions_only!("../interfaces/cache.cddl");
+interface_bindings::interface_bindings_definitions_only!(
+    "../interfaces/content-address-fetch.cddl"
+);
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/files-disks.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cddl");
@@ -49,19 +53,31 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cd
 interface_bindings::interface_bindings_definitions_only!("../interfaces/udp.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/vulkan.cddl");
 
+/// Graphical programs to include in the disk image. See [`build`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Graphical {
+    /// None, as they are useless on a server.
+    None,
+    /// `blitz-browser`, `compositor`, and `doom`.
+    Default,
+    /// The default ones, plus Servo in the menu of `compositor`. Building Servo takes a long time
+    /// and needs additional tools. See `wasm-programs/servo/README.md`.
+    WithServo,
+}
+
 /// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs, for the given
 /// target.
 ///
 /// `machine_private_key` is the Ed25519 private key that identifies the machine, notably towards the
 /// peer-to-peer network, and `p2p_udp_port` the UDP port that the peer-to-peer server listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
-/// contacts, and can contain the server itself. `include_graphical` indicates whether to include the
-/// `blitz-browser`, `compositor`, and `doom` programs, which are useless on a server.
+/// contacts, and can contain the server itself. `graphical` indicates which graphical programs to
+/// include.
 /// Building the same code twice with the same parameters gives the same outputs.
 ///
 /// # Panic
 ///
-/// Panics if building the kernel, `init-gpu-helper`, or the Wasm programs fails, or if the list of
-/// programs to start is invalid.
+/// Panics if building the kernel, `init-gpu-helper`, Servo, or the Wasm programs fails, or if the
+/// list of programs to start is invalid.
 pub fn build(
     multi: &indicatif::MultiProgress,
     project_root: &Path,
@@ -69,8 +85,9 @@ pub fn build(
     machine_private_key: [u8; 32],
     p2p_udp_port: NonZero<u16>,
     bootstrap_nodes: &[bootstrap_nodes::BootstrapNode],
-    include_graphical: bool,
+    graphical: Graphical,
 ) -> BuildOutput {
+    let include_graphical = graphical != Graphical::None;
     let overall = multi.add(indicatif::ProgressBar::new(4));
     overall.set_style(
         indicatif::ProgressStyle::with_template("{prefix:>16.bold} [{bar:30}] {pos}/{len}")
@@ -91,16 +108,21 @@ pub fn build(
         firmware,
     } = build_init_gpu_helper::build_init_gpu_helper(multi, project_root, target).unwrap();
     overall.inc(1);
+    let servo = (graphical == Graphical::WithServo).then(|| {
+        build_servo::build_servo(multi, project_root).unwrap_or_else(|err| panic!("{err}"))
+    });
     let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(
         multi,
         project_root,
         &machine_private_key,
+        servo.as_deref(),
     );
     if !include_graphical {
         wasm_programs.retain(|(_, path)| {
             path.file_stem() != Some(OsStr::new("blitz-browser"))
                 && path.file_stem() != Some(OsStr::new("compositor"))
                 && path.file_stem() != Some(OsStr::new("doom"))
+                && path.file_stem() != Some(OsStr::new("fonts-provider"))
         });
     }
     overall.inc(1);
@@ -133,8 +155,8 @@ pub fn build(
     // are only known after they have been built.
     // `http3-test`, `p2p-bin`, and `threads-test` also use the interfaces that WASI functions are converted to.
     // `init` starts the programs in alphabetical order, after the ones that they depend on.
-    // `blitz-browser` and `doom` aren't in the list, as `compositor` starts them when the user asks for
-    // it.
+    // `blitz-browser`, `doom`, and `servo` aren't in the list, as `compositor` starts them when the
+    // user asks for it. `fonts-provider` provides the fonts of `servo`.
     // `p2p-bin` obtains the programs that aren't on the boot disk from the peer-to-peer network, which
     // it only connects to once `p2p-server-starter` has asked it to.
     // `init` starts `machine-id` before all the other ones, in order to know the public key of the
@@ -162,14 +184,18 @@ pub fn build(
                 timer::HASH,
                 vulkan::HASH,
             ][..],
-            // The programs that it starts use the same handler.
-            &[(machine_id_public::HASH, "machine-id")][..],
+            // The programs that it starts use the same handlers.
+            &[
+                (content_address_fetch::HASH, "fonts-provider"),
+                (machine_id_public::HASH, "machine-id"),
+            ][..],
         ),
         (
             "filesystem-coordinator",
             &[files_disks::HASH, random::HASH, timer::HASH][..],
             &[(machine_id_public::HASH, "machine-id")][..],
         ),
+        ("fonts-provider", &[][..], &[][..]),
         (
             "http3-test",
             &[
@@ -206,7 +232,7 @@ pub fn build(
             &[(machine_id_public::HASH, "machine-id")][..],
         ),
     ] {
-        if name == "compositor" && !include_graphical {
+        if (name == "compositor" || name == "fonts-provider") && !include_graphical {
             continue;
         }
         let Some((hash, _)) = wasm_programs

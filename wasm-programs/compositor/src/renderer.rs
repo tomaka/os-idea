@@ -279,6 +279,7 @@ impl Renderer {
                             front_face: vulkan::FrontFace(0),
                             depth_bias: None,
                             line_width: 1.0,
+                            provoking_vertex_last: false,
                         },
                         multisample_state: vulkan::PipelineMultisampleState {
                             rasterization_samples: vulkan::SampleCount(1),

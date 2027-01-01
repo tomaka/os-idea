@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use crate::{DeliveryKind, Message, receive};
+use crate::{DeliveryKind, Message, RequestId, receive};
 
 /// Receives random messages from a fake executor, and checks that they are decoded properly, no
 /// matter whether they fit in the initial buffer.
@@ -60,4 +60,48 @@ fn receive_random() {
 
     // Make sure that the test is meaningful.
     assert!((100..9000).contains(&num_retries), "{num_retries}");
+}
+
+/// Allocates and frees identifiers randomly from several threads, and checks that the identifiers
+/// that are in use are all different.
+#[test]
+fn request_ids_random() {
+    let in_use = std::sync::Mutex::new(vec![false; 65536]);
+    std::thread::scope(|scope| {
+        for thread_index in 0..4u64 {
+            let in_use = &in_use;
+            scope.spawn(move || {
+                let mut rng_state = 0x9e37_79b9_7f4a_7c15u64 ^ thread_index;
+                let mut ids = Vec::new();
+                for _ in 0..200_000 {
+                    rng_state ^= rng_state << 13;
+                    rng_state ^= rng_state >> 7;
+                    rng_state ^= rng_state << 17;
+                    // Identifiers are allocated more often than freed, so that they run out in
+                    // some parts of the test.
+                    if ids.is_empty() || (rng_state % 100 < 55 && ids.len() < 16000) {
+                        let id = RequestId::allocate();
+                        let index = usize::try_from(id.get()).unwrap();
+                        assert_ne!(index, 0);
+                        let mut in_use = in_use.lock().unwrap();
+                        assert!(!in_use[index], "identifier {index} allocated twice");
+                        in_use[index] = true;
+                        drop(in_use);
+                        ids.push(id);
+                    } else {
+                        let position = usize::try_from(rng_state >> 32).unwrap() % ids.len();
+                        let id = ids.swap_remove(position);
+                        let index = usize::try_from(id.get()).unwrap();
+                        in_use.lock().unwrap()[index] = false;
+                        drop(id);
+                    }
+                }
+                // Other threads can allocate the remaining identifiers once they are dropped.
+                let mut in_use = in_use.lock().unwrap();
+                for id in ids {
+                    in_use[usize::try_from(id.get()).unwrap()] = false;
+                }
+            });
+        }
+    });
 }

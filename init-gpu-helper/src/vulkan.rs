@@ -181,6 +181,8 @@ struct Features {
     vulkan11: vk::PhysicalDeviceVulkan11Features<'static>,
     vulkan12: vk::PhysicalDeviceVulkan12Features<'static>,
     vulkan13: vk::PhysicalDeviceVulkan13Features<'static>,
+    /// Only supported if the device has the `VK_EXT_provoking_vertex` extension.
+    provoking_vertex: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
 }
 
 impl Vulkan {
@@ -512,19 +514,24 @@ impl Vulkan {
                 })
                 .collect::<Vec<_>>();
             let mut features2 = vk::PhysicalDeviceFeatures2::default().features(enabled.core);
-            // SAFETY: the structures are valid, and the queues and features exist. The device is
-            // destroyed before the instance.
+            let mut create_info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queue_create_infos)
+                .push_next(&mut features2)
+                .push_next(&mut enabled.vulkan11)
+                .push_next(&mut enabled.vulkan12)
+                .push_next(&mut enabled.vulkan13);
+            // The features of the extension are only enabled if supported, which implies that the
+            // extension is supported.
+            let provoking_vertex_extension = [ash::ext::provoking_vertex::NAME.as_ptr()];
+            if enabled.provoking_vertex.provoking_vertex_last == vk::TRUE {
+                create_info = create_info
+                    .enabled_extension_names(&provoking_vertex_extension)
+                    .push_next(&mut enabled.provoking_vertex);
+            }
+            // SAFETY: the structures are valid, and the queues, features, and extensions exist.
+            // The device is destroyed before the instance.
             let device = unsafe {
-                instance.create_device(
-                    physical_device.physical_device,
-                    &vk::DeviceCreateInfo::default()
-                        .queue_create_infos(&queue_create_infos)
-                        .push_next(&mut features2)
-                        .push_next(&mut enabled.vulkan11)
-                        .push_next(&mut enabled.vulkan12)
-                        .push_next(&mut enabled.vulkan13),
-                    None,
-                )
+                instance.create_device(physical_device.physical_device, &create_info, None)
             }?;
             // SAFETY: the physical device belongs to the instance.
             let limits =
@@ -538,6 +545,7 @@ impl Vulkan {
                 usable_memory_types,
                 // The limit is always a power of two, but be careful to never divide by 0.
                 non_coherent_atom_size: limits.non_coherent_atom_size.max(1),
+                provoking_vertex_last: enabled.provoking_vertex.provoking_vertex_last == vk::TRUE,
                 instance: physical_device.instance.clone(),
             });
 
@@ -1532,6 +1540,15 @@ impl Vulkan {
                     .depth_bias_constant_factor(depth_bias.constant_factor)
                     .depth_bias_clamp(depth_bias.clamp)
                     .depth_bias_slope_factor(depth_bias.slope_factor);
+            }
+            let mut provoking_vertex_state =
+                vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
+                    .provoking_vertex_mode(vk::ProvokingVertexModeEXT::LAST_VERTEX);
+            if request.rasterization_state.provoking_vertex_last {
+                if !device.provoking_vertex_last {
+                    return Err(vk::Result::ERROR_VALIDATION_FAILED_EXT.into());
+                }
+                rasterization_state = rasterization_state.push_next(&mut provoking_vertex_state);
             }
 
             let vulkan::SampleCount(num_samples) = request.multisample_state.rasterization_samples;
@@ -2745,6 +2762,30 @@ impl PhysicalDevice {
         features.vulkan11.p_next = core::ptr::null_mut();
         features.vulkan12.p_next = core::ptr::null_mut();
         features.vulkan13.p_next = core::ptr::null_mut();
+
+        // SAFETY: the physical device belongs to the instance.
+        let extensions = unsafe {
+            self.instance
+                .instance
+                .enumerate_device_extension_properties(self.physical_device)
+        }
+        .unwrap_or_default();
+        // The structure of an extension must only be passed if the extension is supported.
+        if extensions.iter().any(|extension| {
+            extension.extension_name_as_c_str() == Ok(ash::ext::provoking_vertex::NAME)
+        }) {
+            let mut features2 =
+                vk::PhysicalDeviceFeatures2::default().push_next(&mut features.provoking_vertex);
+            // SAFETY: the physical device belongs to the instance and supports the extension, and
+            // the structures are valid.
+            unsafe {
+                self.instance
+                    .instance
+                    .get_physical_device_features2(self.physical_device, &mut features2);
+            }
+            features.provoking_vertex.p_next = core::ptr::null_mut();
+        }
+
         features
     }
 }
@@ -3071,6 +3112,9 @@ fn optional_features() -> &'static [(&'static str, fn(&mut Features) -> &mut vk:
         }),
         ("maintenance4", |features| {
             &mut features.vulkan13.maintenance4
+        }),
+        ("provokingVertexLast", |features| {
+            &mut features.provoking_vertex.provoking_vertex_last
         }),
     ]
 }

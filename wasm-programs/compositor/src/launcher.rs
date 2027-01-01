@@ -5,14 +5,15 @@
 //! The programs that are started only have access to the following interfaces:
 //!
 //! - `input` and `vulkan`, which are handled by the compositor.
-//! - `machine-id-public`, which is handled by the same program as for the compositor.
+//! - `content-address-fetch` and `machine-id-public`, which are handled by the same programs as for
+//!   the compositor.
 //! - `random`, `realtime-clock`, `tcp`, `test`, `timer`, and `udp`, which are handled by the system.
 //!
 //! Starting a program that uses any other interface fails.
 
 use crate::{
-    PendingRequest, PendingRequests, executor, fatal_error, input, machine_id_public, random,
-    realtime_clock, tcp, test, timer, udp, vulkan,
+    PendingRequest, PendingRequests, content_address_fetch, executor, fatal_error, input,
+    machine_id_public, random, realtime_clock, tcp, test, timer, udp, vulkan,
 };
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
@@ -25,6 +26,9 @@ pub struct Launcher {
     /// Public key of the handler of the `machine-id-public` interface. `None` until it is known, or
     /// if it has terminated.
     machine_id_handler: Option<[u8; 32]>,
+    /// Public key of the handler of the `content-address-fetch` interface. `None` until it is known,
+    /// or if it has terminated.
+    content_fetch_handler: Option<[u8; 32]>,
     /// Programs to start, and number of the frame that must be drawn beforehand.
     waiting: Vec<(usize, u64)>,
 }
@@ -77,10 +81,20 @@ impl Launcher {
             &machine_id_public::PublicKeyRequest { tag: () },
         );
 
+        // The handler always provides the empty payload. The fetch is stopped once it has started.
+        content_address_fetch::emit_fetch_start_request_with_id(
+            requests.insert(PendingRequest::ContentFetchHandlerPublicKey),
+            &content_address_fetch::FetchStartRequest {
+                tag: (),
+                hash: *blob_hash::Tree::new(&[]).hash(),
+            },
+        );
+
         Launcher {
             programs,
             system: None,
             machine_id_handler: None,
+            content_fetch_handler: None,
             waiting: Vec::new(),
         }
     }
@@ -107,6 +121,18 @@ impl Launcher {
         self.machine_id_handler = Some(handler);
     }
 
+    /// Must be called with the public key of the sender of the response to
+    /// [`PendingRequest::ContentFetchHandlerPublicKey`], and the content of this response.
+    pub fn on_content_fetch_handler_response(&mut self, handler: [u8; 32], response: &[u8]) {
+        self.content_fetch_handler = Some(handler);
+        if let Ok(response) = content_address_fetch::FetchStarted::decode(response) {
+            content_address_fetch::emit_fetch_stop(&content_address_fetch::FetchStop {
+                tag: (),
+                fetch_id: response.fetch_id,
+            });
+        }
+    }
+
     /// Returns `true` if a program passed to [`Launcher::start_after_frame`] hasn't been started yet.
     #[inline]
     pub fn is_waiting(&self) -> bool {
@@ -127,7 +153,7 @@ impl Launcher {
     ///
     /// Panics if a program passed to [`Launcher::start_after_frame`] doesn't exist.
     pub fn on_frame_finished(&mut self, frame: u64, requests: &mut PendingRequests) {
-        // The system and the handler of `machine-id-public` answer the first requests long before the
+        // The system and the handlers of `content-address-fetch` and `machine-id-public` answer the first requests long before the
         // user can click on anything. If that isn't the case for the system, the programs are started
         // after a later frame.
         let Some(system) = self.system else { return };
@@ -145,6 +171,9 @@ impl Launcher {
             ]);
             if let Some(handler) = self.machine_id_handler {
                 interfaces.insert(machine_id_public::HASH, Some(handler));
+            }
+            if let Some(handler) = self.content_fetch_handler {
+                interfaces.insert(content_address_fetch::HASH, Some(handler));
             }
             executor::emit_start_request_with_id(
                 requests.insert(PendingRequest::StartProgram(program)),
@@ -169,9 +198,10 @@ impl Launcher {
             Ok(executor::StartResponse::InvalidProgram(_)) => "invalid program",
             Ok(executor::StartResponse::OutOfMemory(_)) => "not enough memory",
             Ok(executor::StartResponse::InterfaceNotBound(_)) => "forbidden interface",
-            // The system implements all the interfaces except for `machine-id-public`.
+            // The system implements all the interfaces except for `content-address-fetch` and
+            // `machine-id-public`.
             Ok(executor::StartResponse::InvalidInterfaceHandler(_)) => {
-                "the handler of `machine-id-public` has terminated"
+                "the handler of `content-address-fetch` or `machine-id-public` has terminated"
             }
             // The system always sends valid responses.
             Err(_) => unreachable!(),

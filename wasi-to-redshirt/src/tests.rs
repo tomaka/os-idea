@@ -3804,3 +3804,85 @@ fn execute_filesystem_fuzz() {
         );
     }
 }
+
+/// Calls the file functions of WASI with random parameters in a program that has threads, and
+/// checks that they return `EBADF` instead of trapping.
+#[test]
+fn threads_files_return_ebadf() {
+    use wasm_encoder::reencode::Reencode as _;
+
+    let input = wat_to_wasm::wat_to_wasm!(
+        r#"(module
+          (import "wasi_snapshot_preview1" "fd_prestat_get"
+            (func $fd_prestat_get (param i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write"
+            (func $fd_write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_read"
+            (func $fd_read (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_open"
+            (func $path_open
+              (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "path_create_directory"
+            (func $path_create_directory (param i32 i32 i32) (result i32)))
+          (memory (export "memory") 1 1 shared)
+          (func (export "call") (param $which i32) (param $a i32) (param $b i32) (param $c i64)
+            (result i32)
+            (if (result i32) (i32.eqz (local.get $which))
+              (then (call $fd_prestat_get (local.get $a) (local.get $b)))
+              (else (if (result i32) (i32.eq (local.get $which) (i32.const 1))
+                (then (call $fd_write (local.get $a) (local.get $b) (local.get $a) (local.get $b)))
+                (else (if (result i32) (i32.eq (local.get $which) (i32.const 2))
+                  (then (call $fd_read (local.get $a) (local.get $b) (local.get $b) (local.get $a)))
+                  (else (if (result i32) (i32.eq (local.get $which) (i32.const 3))
+                    (then (call $fd_close (local.get $a)))
+                    (else (if (result i32) (i32.eq (local.get $which) (i32.const 4))
+                      (then (call $path_open (local.get $a) (local.get $b) (local.get $a)
+                        (local.get $b) (local.get $a) (local.get $c) (local.get $c)
+                        (local.get $b) (local.get $a)))
+                      (else (call $path_create_directory
+                        (local.get $a) (local.get $b) (local.get $a)))))))))))))
+          (func (export "_start")))"#
+    );
+    let output = super::rewrite(&input, &[], &[], super::FilesystemAccess::LegacyFiles)
+        .unwrap_or_else(|err| panic!("{err}"));
+    let mut output_without_atomics = wasm_encoder::Module::new();
+    WithoutAtomics::default()
+        .parse_core_module(
+            &mut output_without_atomics,
+            wasmparser::Parser::new(0),
+            &output,
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    let engine = wasmi::Engine::default();
+    let module = wasmi::Module::new(&engine, output_without_atomics.finish())
+        .unwrap_or_else(|err| panic!("{err}"));
+    let mut store = wasmi::Store::new(&engine, ());
+    let instance = wasmi::Linker::<()>::new(&engine)
+        .instantiate_and_start(&mut store, &module)
+        .unwrap_or_else(|err| panic!("{err}"));
+    let call = instance
+        .get_typed_func::<(i32, i32, i32, i64), i32>(&store, "call")
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    let mut rng_state = 0x3c6e_f372_fe94_f82bu64;
+    for _ in 0..1000 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        let [which, a0, a1, a2, b0, b1, b2, b3] = rng_state.to_le_bytes();
+        let result = call
+            .call(
+                &mut store,
+                (
+                    i32::from(which % 6),
+                    i32::from_le_bytes([a0, a1, a2, 0]),
+                    i32::from_le_bytes([b0, b1, b2, b3]),
+                    rng_state.cast_signed(),
+                ),
+            )
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(result, 8);
+    }
+}

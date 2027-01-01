@@ -1,0 +1,35 @@
+diff -ruN '--exclude=target' a/hyper-rustls/src/connector/builder.rs b/hyper-rustls/src/connector/builder.rs
+--- a/hyper-rustls/src/connector/builder.rs	2027-01-01 10:31:53.177193595 +0000
++++ b/hyper-rustls/src/connector/builder.rs	2027-01-01 10:31:53.178801958 +0000
+@@ -1,5 +1,7 @@
+ use std::sync::Arc;
+ 
++// Redshirt: `HttpConnector` isn't available on WASI, as WASI has no way to open connections.
++#[cfg(not(target_os = "wasi"))]
+ use hyper_util::client::legacy::connect::HttpConnector;
+ #[cfg(any(
+     feature = "rustls-native-certs",
+@@ -256,6 +258,7 @@
+         }
+     }
+ 
++    #[cfg(not(target_os = "wasi"))]
+     fn build(self) -> HttpsConnector<HttpConnector> {
+         let mut http = HttpConnector::new();
+         // HttpConnector won't enforce scheme, but HttpsConnector will
+@@ -371,6 +374,7 @@
+     }
+ 
+     /// This builds an [`HttpsConnector`] built on hyper's default [`HttpConnector`]
++    #[cfg(not(target_os = "wasi"))]
+     pub fn build(self) -> HttpsConnector<HttpConnector> {
+         self.0.inner.build()
+     }
+@@ -401,6 +405,7 @@
+ #[cfg(feature = "http2")]
+ impl ConnectorBuilder<WantsProtocols3> {
+     /// This builds an [`HttpsConnector`] built on hyper's default [`HttpConnector`]
++    #[cfg(not(target_os = "wasi"))]
+     pub fn build(self) -> HttpsConnector<HttpConnector> {
+         self.0.inner.build()
+     }

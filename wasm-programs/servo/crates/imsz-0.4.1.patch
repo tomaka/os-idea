@@ -1,0 +1,11 @@
+diff -ruN '--exclude=target' a/imsz/src/lib.rs b/imsz/src/lib.rs
+--- a/imsz/src/lib.rs	2027-01-01 10:31:53.196908095 +0000
++++ b/imsz/src/lib.rs	2027-01-01 10:31:53.198837727 +0000
+@@ -633,6 +633,7 @@
+     }
+ }
+ 
++#[cfg(any(target_family="unix", target_family="windows"))]
+ impl Imsz for std::io::Stdin {
+     #[inline]
+     fn imsz(self) -> ImResult<ImInfo> {

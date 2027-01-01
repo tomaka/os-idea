@@ -14,6 +14,10 @@ use std::{fs, path::Path, path::PathBuf, process};
 /// `machine_private_key` is the Ed25519 private key that identifies the machine. It is embedded in the
 /// `machine-id` program, whose binary must thus be kept secret.
 ///
+/// `servo` is the path to the WASI binary of the Servo program, as returned by
+/// [`crate::build_servo::build_servo`], if it must be included. It is then added to the menu of the
+/// compositor, and the fonts that it uses are added to the returned list.
+///
 /// # Panic
 ///
 /// Panics if the build fails, if reading a resulting binary fails, if rewriting it fails, or
@@ -22,6 +26,7 @@ pub fn build_wasm_programs_unordered(
     multi: &indicatif::MultiProgress,
     project_root: &Path,
     machine_private_key: &[u8; 32],
+    servo: Option<&Path>,
 ) -> Vec<([u8; 32], PathBuf)> {
     let workspace_dir = project_root.join("wasm-programs");
     let bar = multi.add(indicatif::ProgressBar::new_spinner());
@@ -78,6 +83,7 @@ pub fn build_wasm_programs_unordered(
         "cache-prefix-wrapper",
         "doom",
         "filesystem-coordinator",
+        "fonts-provider",
         "http3-test",
         "machine-id",
         "p2p-bin",
@@ -87,22 +93,49 @@ pub fn build_wasm_programs_unordered(
         "threads-test",
         "udp-denied",
         "udp-test",
+        "servo",
         // Must be after all the programs that its menu contains.
         "compositor",
     ];
     let mut built = Vec::with_capacity(programs.len());
     // Arguments of `compositor`: the name of each program of the menu, and its hash.
     let mut menu = Vec::new();
+    // Arguments of `servo` that indicate its fonts. See `wasm-programs/servo/README.md`.
+    let mut servo_fonts = Vec::new();
     for program_name in programs {
-        let wasi_path = workspace_dir
-            .join("target")
-            .join(if program_name == "threads-test" {
-                "wasm32-wasip1-threads"
-            } else {
-                "wasm32-wasip1"
-            })
-            .join("release")
-            .join(format!("{program_name}.wasm"));
+        let wasi_path = if program_name == "servo" {
+            let Some(servo) = servo else { continue };
+            // Servo uses the fonts of `blitz-browser`, which `fonts-provider` provides.
+            let fonts_dir = workspace_dir.join("blitz-browser").join("fonts");
+            for (file, weight, family) in [
+                ("LiberationSans-Regular.ttf", 400, "Liberation Sans"),
+                ("LiberationSans-Bold.ttf", 700, "Liberation Sans"),
+                ("LiberationSerif-Regular.ttf", 400, "Liberation Serif"),
+                ("LiberationMono-Regular.ttf", 400, "Liberation Mono"),
+            ] {
+                let path = fonts_dir.join(file);
+                let font = fs::read(&path)
+                    .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+                servo_fonts.push(format!(
+                    "--font={}:{weight}:0:{family}",
+                    blob_hash::Tree::new(&font)
+                        .hash()
+                        .map(|byte| format!("{byte:02x}"))
+                        .concat()
+                ));
+            }
+            servo.to_path_buf()
+        } else {
+            workspace_dir
+                .join("target")
+                .join(if program_name == "threads-test" {
+                    "wasm32-wasip1-threads"
+                } else {
+                    "wasm32-wasip1"
+                })
+                .join("release")
+                .join(format!("{program_name}.wasm"))
+        };
         let wasi_wasm = fs::read(&wasi_path)
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", wasi_path.display()));
         bar.set_message(format!("converting {program_name} from WASI"));
@@ -114,6 +147,15 @@ pub fn build_wasm_programs_unordered(
             vec![program_name, "compilation-artifact-"]
         } else if program_name == "machine-id" {
             vec![program_name, &*machine_private_key]
+        } else if program_name == "servo" {
+            // TODO: let the user choose the page, once the program has an address bar
+            [
+                program_name,
+                "data:text/html,<h1>Servo on Redshirt</h1><p><a href=\"https://servo.org\">servo.org</a></p>",
+            ]
+                .into_iter()
+                .chain(servo_fonts.iter().map(String::as_str))
+                .collect::<Vec<_>>()
         } else if program_name == "compositor" {
             core::iter::once(program_name)
                 .chain(menu.iter().map(String::as_str))
@@ -136,6 +178,7 @@ pub fn build_wasm_programs_unordered(
         let menu_name = match program_name {
             "blitz-browser" => Some("Browser"),
             "doom" => Some("DOOM"),
+            "servo" => Some("Servo"),
             _ => None,
         };
         if let Some(menu_name) = menu_name {

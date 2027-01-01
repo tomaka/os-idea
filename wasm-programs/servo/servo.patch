@@ -1,0 +1,2310 @@
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 4d67bab38..30cc2e1c8 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -28,6 +28,10 @@ linker = "lld-link.exe"
+ [target.aarch64-uwp-windows-msvc]
+ linker = "lld-link.exe"
+ 
++[target.wasm32-wasip1-threads]
++# Redshirt: Tokio only allows its `fs`, `net` and `rt-multi-thread` features on WASI with this flag.
++rustflags = ["--cfg", "tokio_unstable"]
++
+ [env]
+ MACOSX_DEPLOYMENT_TARGET = "13.0"
+ RUSTC_BOOTSTRAP = "crown,script,script_webcrypto,script_webgpu,script_bindings,style_tests,mozjs,mozjs_sys"
+diff --git a/Cargo.toml b/Cargo.toml
+index 86e07b198..33c722cad 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,6 +7,7 @@ members = [
+     "components/vedro/sql",
+     "components/xpath",
+     "ffi/capi",
++    "ports/redshirt",
+     "ports/servoshell",
+     "tests/capi",
+     "tests/unit/*",
+@@ -283,7 +284,7 @@ vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "m
+ walkdir = "2.5"
+ warp = "0.4.2"
+ web_atoms = "0.3.0"
+-webdriver = "0.54.0"
++webdriver = { version = "0.54.0", default-features = false }
+ webpki-roots = "1.0"
+ webrender = { version = "0.70.1", features = ["serde"] }
+ webrender_api = "0.70"
+@@ -469,6 +470,15 @@ lto = "thin"
+ codegen-units = 1
+ 
+ [patch.crates-io]
++# Redshirt: crates patched to support the `wasm32-wasip1-threads` target.
++async-tungstenite = { path = "third_party/redshirt/async-tungstenite" }
++glow = { path = "third_party/redshirt/glow" }
++hyper-rustls = { path = "third_party/redshirt/hyper-rustls" }
++imsz = { path = "third_party/redshirt/imsz" }
++mozjs_sys = { path = "third_party/redshirt/mozjs_sys" }
++surfman = { path = "third_party/redshirt/surfman" }
++wr_glyph_rasterizer = { path = "third_party/redshirt/wr_glyph_rasterizer" }
++
+ # If you need to temporarily test Servo with a local fork of some upstream
+ # crate, add that here. Use the form:
+ #
+diff --git a/components/constellation/Cargo.toml b/components/constellation/Cargo.toml
+index ac09cba70..694ebdbc6 100644
+--- a/components/constellation/Cargo.toml
++++ b/components/constellation/Cargo.toml
+@@ -68,7 +68,7 @@ webgpu = { workspace = true, optional = true }
+ webgpu_traits = { workspace = true, optional = true }
+ webxr-api = { workspace = true }
+ 
+-[target.'cfg(any(target_os="macos", all(not(target_os = "windows"), not(target_os = "ios"), not(target_os="android"), not(target_env="ohos"), not(target_arch="arm"), not(target_arch="aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64"))))'.dependencies]
++[target.'cfg(any(target_os="macos", all(not(target_os = "windows"), not(target_os = "ios"), not(target_os="android"), not(target_env="ohos"), not(target_arch="arm"), not(target_arch="aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64"), not(target_os = "wasi"))))'.dependencies]
+ gaol = { workspace = true }
+ 
+ [dev-dependencies]
+diff --git a/components/constellation/sandboxing.rs b/components/constellation/sandboxing.rs
+index 0552a7340..8f3971195 100644
+--- a/components/constellation/sandboxing.rs
++++ b/components/constellation/sandboxing.rs
+@@ -15,7 +15,8 @@ use std::{env, process};
+         not(target_arch = "arm"),
+         not(target_arch = "aarch64"),
+         not(target_arch = "riscv32"),
+-        not(target_arch = "riscv64")
++        not(target_arch = "riscv64"),
++        not(target_os = "wasi")
+     )
+ ))]
+ use gaol::profile::{Operation, PathPattern, Profile};
+@@ -105,7 +106,8 @@ pub fn content_process_sandbox_profile() -> Profile {
+     not(target_arch = "arm"),
+     not(target_arch = "aarch64"),
+     not(target_arch = "riscv32"),
+-    not(target_arch = "riscv64")
++    not(target_arch = "riscv64"),
++    not(target_os = "wasi")
+ ))]
+ pub fn content_process_sandbox_profile() -> Profile {
+     use std::path::PathBuf;
+@@ -189,7 +191,8 @@ pub fn spawn_multiprocess(
+     not(target_arch = "arm"),
+     not(target_arch = "aarch64"),
+     not(target_arch = "riscv32"),
+-    not(target_arch = "riscv64")
++    not(target_arch = "riscv64"),
++    not(target_os = "wasi")
+ ))]
+ pub fn spawn_multiprocess(
+     content: UnprivilegedContent,
+diff --git a/components/fonts/Cargo.toml b/components/fonts/Cargo.toml
+index 7a3047566..ed1d09f49 100644
+--- a/components/fonts/Cargo.toml
++++ b/components/fonts/Cargo.toml
+@@ -88,6 +88,11 @@ xml = { workspace = true }
+ # Always bundle freetype on android and openharmony
+ freetype-sys = { workspace = true, features = ["bundled"] }
+ 
++[target.'cfg(target_os = "wasi")'.dependencies]
++# Redshirt: FreeType is always compiled from source.
++freetype-sys = { workspace = true, features = ["bundled"] }
++servo-allocator = { workspace = true }
++
+ [target.'cfg(target_os = "windows")'.dependencies]
+ dwrote = { workspace = true }
+ winapi = { workspace = true }
+diff --git a/components/fonts/platform/freetype/font.rs b/components/fonts/platform/freetype/font.rs
+index 5530df15e..a3f66d327 100644
+--- a/components/fonts/platform/freetype/font.rs
++++ b/components/fonts/platform/freetype/font.rs
+@@ -95,6 +95,34 @@ impl PlatformFontMethods for PlatformFont {
+     ) -> Result<PlatformFont, &'static str> {
+         let library = FreeTypeLibraryHandle::get().lock();
+ 
++        // Redshirt: the fonts aren't files, and their content is fetched from their hash.
++        #[cfg(target_os = "wasi")]
++        {
++            let Some(font_data) = fonts_traits::redshirt::font_data(&font_identifier.path) else {
++                return Err("Could not fetch font");
++            };
++            let face = FreeTypeFace::new_from_memory(
++                &library,
++                FontBackingStore::Web(font_data.clone()),
++                font_identifier.face_index_for_freetype(),
++            )?;
++            let (requested_face_size, actual_face_size) = match requested_size {
++                Some(requested_size) => (requested_size, face.set_size(requested_size)?),
++                None => (Au::zero(), Au::zero()),
++            };
++            return Ok(PlatformFont {
++                face: ReentrantMutex::new(face),
++                requested_face_size,
++                actual_face_size,
++                synthetic_bold: false,
++                data_and_index: FontDataAndIndex {
++                    data: font_data,
++                    index: font_identifier.index(),
++                },
++            });
++        }
++
++        #[cfg_attr(target_os = "wasi", expect(unreachable_code))]
+         let Ok(memory_mapped_font_data) = File::open(&*font_identifier.path)
+             .and_then(|file| unsafe { Mmap::map(&file) })
+             .map(Arc::new)
+diff --git a/components/fonts/platform/freetype/mod.rs b/components/fonts/platform/freetype/mod.rs
+index c1f3c4e18..d0d70cab1 100644
+--- a/components/fonts/platform/freetype/mod.rs
++++ b/components/fonts/platform/freetype/mod.rs
+@@ -27,4 +27,11 @@ mod ohos {
+ #[cfg(any(target_env = "ohos", ohos_mock))]
+ pub use self::ohos::font_list;
+ 
++#[cfg(target_os = "wasi")]
++mod redshirt {
++    pub mod font_list;
++}
++#[cfg(target_os = "wasi")]
++pub use self::redshirt::font_list;
++
+ mod library_handle;
+diff --git a/components/fonts/platform/freetype/redshirt/font_list.rs b/components/fonts/platform/freetype/redshirt/font_list.rs
+new file mode 100644
+index 000000000..4282670dc
+--- /dev/null
++++ b/components/fonts/platform/freetype/redshirt/font_list.rs
+@@ -0,0 +1,91 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Font list for Redshirt.
++//!
++//! Redshirt has no system font configuration. The font files are obtained by the embedder
++//! through the `content-address-fetch` interface, and Servo shapes and rasterizes them itself.
++
++use fonts_traits::{
++    FontIdentifier, FontTemplate, FontTemplateDescriptor, LocalFontIdentifier, redshirt,
++};
++use style::Atom;
++use style::values::computed::font::{FontStyle, FontWeight, FontWidth, GenericFontFamily};
++
++use crate::platform::add_noto_fallback_families;
++use crate::{FallbackFontSelectionOptions, LowercaseFontFamilyName};
++
++pub(crate) fn for_each_available_family<F>(mut callback: F)
++where
++    F: FnMut(&str),
++{
++    let mut families = Vec::new();
++    for font in redshirt::fonts() {
++        if !families.contains(&font.family) {
++            callback(&font.family);
++            families.push(font.family);
++        }
++    }
++}
++
++pub(crate) fn for_each_variation<F>(family_name: &str, mut callback: F)
++where
++    F: FnMut(FontTemplate),
++{
++    for font in redshirt::fonts() {
++        if !font.family.eq_ignore_ascii_case(family_name) {
++            continue;
++        }
++        let identifier = LocalFontIdentifier {
++            path: Atom::from(redshirt::font_path(&font.hash)),
++            face_index: 0,
++            named_instance_index: 0,
++        };
++        let style = if font.italic {
++            FontStyle::ITALIC
++        } else {
++            FontStyle::NORMAL
++        };
++        let descriptor =
++            FontTemplateDescriptor::new(FontWeight::from_float(font.weight), FontWidth::NORMAL, style);
++        callback(FontTemplate::new(
++            FontIdentifier::Local(identifier),
++            descriptor,
++            None,
++        ));
++    }
++}
++
++pub fn fallback_font_families(options: FallbackFontSelectionOptions) -> Vec<&'static str> {
++    let mut families = Vec::new();
++    add_noto_fallback_families(options, &mut families);
++    families
++}
++
++/// Returns the family of the fonts passed to `redshirt::set_fonts` whose name contains one of the
++/// given words, or else the first family.
++// TODO: let the embedder choose the family of each generic family instead.
++pub(crate) fn default_system_generic_font_family(
++    generic: GenericFontFamily,
++) -> LowercaseFontFamilyName {
++    let words: &[&str] = match generic {
++        GenericFontFamily::None | GenericFontFamily::Serif => &["serif"],
++        GenericFontFamily::SansSerif | GenericFontFamily::SystemUi => &["sans"],
++        GenericFontFamily::Monospace => &["mono"],
++        GenericFontFamily::Cursive | GenericFontFamily::Fantasy => &["sans"],
++    };
++    let fonts = redshirt::fonts();
++    let family = fonts
++        .iter()
++        .find(|font| {
++            let family = font.family.to_ascii_lowercase();
++            // "Sans Serif" contains "serif".
++            words.iter().any(|word| family.contains(word)) &&
++                (*words != ["serif"] || !family.contains("sans"))
++        })
++        .or(fonts.first())
++        .map(|font| font.family.clone())
++        .unwrap_or_default();
++    family.into()
++}
+diff --git a/components/fonts/platform/mod.rs b/components/fonts/platform/mod.rs
+index 86567f6bb..cc4cdd16a 100644
+--- a/components/fonts/platform/mod.rs
++++ b/components/fonts/platform/mod.rs
+@@ -3,32 +3,57 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "wasi"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+ use servo_base::text::{UnicodeBlock, UnicodeBlockMethod};
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "wasi"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+ use unicode_script::Script;
+ 
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "wasi"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+ use crate::FallbackFontSelectionOptions;
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    target_os = "freebsd",
++    target_os = "wasi"
++))]
+ pub use crate::platform::freetype::{font, font_list};
+ #[cfg(target_os = "macos")]
+ pub use crate::platform::macos::{font, font_list};
+ #[cfg(target_os = "windows")]
+ pub use crate::platform::windows::{font, font_list};
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    target_os = "freebsd",
++    target_os = "wasi"
++))]
+ pub mod freetype;
+ 
+ #[cfg(target_os = "macos")]
+@@ -44,7 +69,12 @@ mod windows {
+ }
+ 
+ #[cfg(all(
+-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
++    any(
++        target_os = "linux",
++        target_os = "macos",
++        target_os = "freebsd",
++        target_os = "wasi"
++    ),
+     not(target_os = "android"),
+     not(target_env = "ohos")
+ ))]
+diff --git a/components/fonts/system_font_service.rs b/components/fonts/system_font_service.rs
+index 6f11cd744..cbb3d8a19 100644
+--- a/components/fonts/system_font_service.rs
++++ b/components/fonts/system_font_service.rs
+@@ -291,6 +291,13 @@ impl SystemFontService {
+                 let FontIdentifier::Local(local_font_identifier) = identifier else {
+                     unreachable!("Should never have a web font in the system font service");
+                 };
++                // Redshirt: WebRender can't open the fonts, as they aren't files. It receives their
++                // content instead.
++                #[cfg(target_os = "wasi")]
++                if let Some(data) = local_font_identifier.font_data_and_index() {
++                    paint_api.add_font(font_key, data.data.as_ipc_shared_memory(), data.index);
++                }
++                #[cfg(not(target_os = "wasi"))]
+                 paint_api.add_system_font(font_key, local_font_identifier.native_font_handle());
+                 font_key
+             });
+diff --git a/components/net/Cargo.toml b/components/net/Cargo.toml
+index 682e20187..4c9d237e0 100644
+--- a/components/net/Cargo.toml
++++ b/components/net/Cargo.toml
+@@ -115,3 +115,9 @@ workspace = true
+ [[test]]
+ name = "main"
+ path = "tests/main.rs"
++
++# Redshirt: connections are opened through the `tcp` and `udp` interfaces. See `redshirt_tcp.rs`.
++[target.'cfg(target_os = "wasi")'.dependencies]
++futures = { workspace = true, features = ["executor"] }
++interface-bindings = { path = "../../third_party/redshirt/root/interface-bindings" }
++kernel-bindings = { path = "../../third_party/redshirt/root/kernel-bindings" }
+diff --git a/components/net/connector.rs b/components/net/connector.rs
+index 5de63d30a..340ee7282 100644
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -20,9 +20,9 @@ use hyper::rt::Executor;
+ use hyper_rustls::{HttpsConnector as HyperRustlsHttpsConnector, MaybeHttpsStream};
+ use hyper_util::client::legacy::Client;
+ use hyper_util::client::legacy::connect::proxy::Tunnel;
+-use hyper_util::client::legacy::connect::{
+-    Connected, Connection, HttpConnector as HyperHttpConnector,
+-};
++#[cfg(not(target_os = "wasi"))]
++use hyper_util::client::legacy::connect::HttpConnector as HyperHttpConnector;
++use hyper_util::client::legacy::connect::{Connected, Connection};
+ use hyper_util::rt::{TokioIo, TokioTimer};
+ use log::warn;
+ use net_traits::ConnectionTimingInfo;
+@@ -34,6 +34,7 @@ use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
+ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+ use servo_base::cross_process_instant::CrossProcessInstant;
+ use servo_config::pref;
++#[cfg(not(target_os = "wasi"))]
+ use tokio::net::TcpStream;
+ use tower::Service;
+ 
+@@ -47,12 +48,27 @@ pub const ALPN_H2: &str = "h2";
+ 
+ const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
+ 
++/// A TCP connection, as returned by [`ServoHttpConnector`].
++#[cfg(not(target_os = "wasi"))]
++type TcpConnection = TokioIo<TcpStream>;
++/// A TCP connection, as returned by [`ServoHttpConnector`].
++#[cfg(target_os = "wasi")]
++type TcpConnection = crate::redshirt_tcp::TcpStream;
++
+ #[derive(Clone)]
+ pub struct ServoHttpConnector {
++    #[cfg(not(target_os = "wasi"))]
+     inner: HyperHttpConnector,
+ }
+ 
+ impl ServoHttpConnector {
++    // Redshirt: WASI has no way to open connections. They are opened by `crate::redshirt_tcp`.
++    #[cfg(target_os = "wasi")]
++    fn new() -> ServoHttpConnector {
++        ServoHttpConnector {}
++    }
++
++    #[cfg(not(target_os = "wasi"))]
+     fn new() -> ServoHttpConnector {
+         let mut inner = HyperHttpConnector::new();
+         inner.enforce_http(false);
+@@ -63,10 +79,10 @@ impl ServoHttpConnector {
+ }
+ 
+ impl Service<Destination> for ServoHttpConnector {
+-    type Response = TokioIo<TcpStream>;
++    type Response = TcpConnection;
+     type Error = ConnectionError;
+     type Future =
+-        std::pin::Pin<Box<dyn Future<Output = Result<TokioIo<TcpStream>, ConnectionError>> + Send>>;
++        std::pin::Pin<Box<dyn Future<Output = Result<TcpConnection, ConnectionError>> + Send>>;
+ 
+     fn call(&mut self, dest: Destination) -> Self::Future {
+         // Perform host replacement when making the actual TCP connection.
+@@ -91,6 +107,20 @@ impl Service<Destination> for ServoHttpConnector {
+             }
+         }
+ 
++        #[cfg(target_os = "wasi")]
++        {
++            let host = new_dest.host().unwrap_or_default().to_owned();
++            let port = new_dest
++                .port_u16()
++                .unwrap_or(if new_dest.scheme_str() == Some("https") { 443 } else { 80 });
++            Box::pin(async move {
++                crate::redshirt_tcp::connect(&host, port)
++                    .await
++                    .map_err(|error| ConnectionError::HttpError(BoxError::from(error)))
++            })
++        }
++
++        #[cfg(not(target_os = "wasi"))]
+         Box::pin(
+             self.inner
+                 .call(new_dest)
+@@ -667,10 +697,10 @@ impl ProxyConnector {
+ 
+ // Just forward everything to the inner type except that we modify the errors returned.
+ impl Service<Destination> for ProxyConnector {
+-    type Response = TokioIo<TcpStream>;
++    type Response = TcpConnection;
+     type Error = ConnectionError;
+     type Future =
+-        std::pin::Pin<Box<dyn Future<Output = Result<TokioIo<TcpStream>, ConnectionError>> + Send>>;
++        std::pin::Pin<Box<dyn Future<Output = Result<TcpConnection, ConnectionError>> + Send>>;
+ 
+     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+         self.client
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index c5ca178e8..083872da8 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -14,6 +14,8 @@ mod disk_cache;
+ pub mod embedder;
+ pub mod filemanager_thread;
+ mod hosts;
++#[cfg(target_os = "wasi")]
++mod redshirt_tcp;
+ pub mod hsts;
+ pub mod http_cache;
+ pub mod http_loader;
+diff --git a/components/net/redshirt_tcp.rs b/components/net/redshirt_tcp.rs
+new file mode 100644
+index 000000000..cdfbc0c77
+--- /dev/null
++++ b/components/net/redshirt_tcp.rs
+@@ -0,0 +1,452 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! TCP connections on Redshirt.
++//!
++//! WASI has no way to open a connection, so on Redshirt the connections are opened through the
++//! `tcp` interface instead of `tokio::net::TcpStream`, and domain names are resolved by sending DNS
++//! queries through the `udp` interface.
++//!
++//! Each connection is exposed to the rest of the networking code as one end of an in-memory byte
++//! pipe. Two threads move the data between the other end of the pipe and the `tcp` interface, as
++//! waiting for a response of the interface blocks the thread that waits.
++
++use std::io;
++use std::net::{IpAddr, Ipv4Addr};
++use std::pin::Pin;
++use std::sync::{Arc, Mutex};
++use std::task::{Context, Poll};
++
++use hyper_util::client::legacy::connect::{Connected, Connection};
++use hyper_util::rt::TokioIo;
++use kernel_bindings::RequestId;
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
++
++mod bindings {
++    interface_bindings::interface_bindings!(
++        "../../third_party/redshirt/root/interfaces/machine-id-public.cddl"
++    );
++    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/tcp.cddl");
++    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/udp.cddl");
++}
++
++use bindings::{machine_id_public, tcp, udp};
++
++/// DNS resolvers, which are queried in turn.
++// TODO: obtain the resolvers from the system instead.
++const DNS_RESOLVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
++
++/// Size of the in-memory pipe, in each direction.
++const PIPE_SIZE: usize = 64 * 1024;
++
++/// An open TCP connection.
++pub struct TcpStream {
++    inner: TokioIo<DuplexStream>,
++}
++
++/// Resolves the host and opens a TCP connection to it.
++pub async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
++    let host = host.to_owned();
++    let (sender, receiver) = tokio::sync::oneshot::channel();
++    std::thread::spawn(move || {
++        let _ = sender.send(resolve(&host).and_then(|address| open(address, port)));
++    });
++    let connection = receiver
++        .await
++        .map_err(|_| io::Error::other("the connection thread has panicked"))??;
++
++    let (ours, theirs) = tokio::io::duplex(PIPE_SIZE);
++    let (mut from_servo, mut to_servo) = tokio::io::split(theirs);
++    let closer = Arc::new(Closer(connection));
++
++    // Moves the data that the remote sends to the pipe.
++    // TODO: if the networking code drops the connection while the remote doesn't send anything,
++    // this thread and the connection remain until the remote closes it.
++    let receive_closer = closer.clone();
++    std::thread::spawn(move || {
++        let _closer = receive_closer;
++        loop {
++            let id = RequestId::allocate();
++            tcp::emit_receive_request_with_id(
++                id.get(),
++                &tcp::ReceiveRequest {
++                    tag: (),
++                    connection: tcp::Connection(connection),
++                },
++            );
++            let Ok(response) = kernel_bindings::next_response(id.get()) else {
++                return;
++            };
++            match tcp::ReceiveResponse::decode(&response) {
++                Ok(tcp::ReceiveResponse::Received(received)) => {
++                    if futures::executor::block_on(to_servo.write_all(received.data)).is_err() {
++                        // The networking code has dropped the connection.
++                        return;
++                    }
++                },
++                Ok(tcp::ReceiveResponse::EndOfData(_)) => {
++                    let _ = futures::executor::block_on(to_servo.shutdown());
++                    return;
++                },
++                _ => return,
++            }
++        }
++    });
++
++    // Moves the data of the pipe to the remote.
++    std::thread::spawn(move || {
++        let _closer = closer;
++        let mut buffer = vec![0; PIPE_SIZE];
++        loop {
++            let Ok(length) = futures::executor::block_on(from_servo.read(&mut buffer)) else {
++                return;
++            };
++            if length == 0 {
++                tcp::emit_finish_sending_notification(&tcp::FinishSendingNotification {
++                    tag: (),
++                    connection: tcp::Connection(connection),
++                });
++                return;
++            }
++            let id = RequestId::allocate();
++            tcp::emit_send_request_with_id(
++                id.get(),
++                &tcp::SendRequest {
++                    tag: (),
++                    connection: tcp::Connection(connection),
++                    data: &buffer[..length],
++                },
++            );
++            let Ok(response) = kernel_bindings::next_response(id.get()) else {
++                return;
++            };
++            if !matches!(
++                tcp::SendResponse::decode(&response),
++                Ok(tcp::SendResponse::Sent(_))
++            ) {
++                return;
++            }
++        }
++    });
++
++    Ok(TcpStream {
++        inner: TokioIo::new(ours),
++    })
++}
++
++/// Closes the connection when dropped, which happens once both threads of the connection have
++/// ended.
++struct Closer(u64);
++
++impl Drop for Closer {
++    fn drop(&mut self) {
++        tcp::emit_close_notification(&tcp::CloseNotification {
++            tag: (),
++            connection: tcp::Connection(self.0),
++        });
++    }
++}
++
++/// Opens a TCP connection, and returns its identifier.
++fn open(address: IpAddr, port: u16) -> io::Result<u64> {
++    let remote_address = match address {
++        IpAddr::V4(address) => {
++            tcp::ConnectRequestRemoteAddress::Ipv4Address(tcp::Ipv4Address(address.octets()))
++        },
++        IpAddr::V6(address) => {
++            tcp::ConnectRequestRemoteAddress::Ipv6Address(tcp::Ipv6Address(address.octets()))
++        },
++    };
++    let id = RequestId::allocate();
++    tcp::emit_connect_request_with_id(
++        id.get(),
++        &tcp::ConnectRequest {
++            tag: (),
++            remote_address,
++            remote_port: u64::from(port),
++        },
++    );
++    let response = kernel_bindings::next_response(id.get())
++        .map_err(|_| io::Error::other("the handler of the `tcp` interface has terminated"))?;
++    match tcp::ConnectResponse::decode(&response) {
++        Ok(tcp::ConnectResponse::Connected(connected)) => Ok(connected.connection.0),
++        Ok(tcp::ConnectResponse::ConnectFailure(failure)) => Err(match failure.reason {
++            tcp::ConnectFailureReason::ConnectionRefused(_) => {
++                io::Error::from(io::ErrorKind::ConnectionRefused)
++            },
++            tcp::ConnectFailureReason::Unreachable(_) => {
++                io::Error::from(io::ErrorKind::HostUnreachable)
++            },
++            tcp::ConnectFailureReason::TimedOut(_) => io::Error::from(io::ErrorKind::TimedOut),
++            tcp::ConnectFailureReason::OtherFailure(_) => {
++                io::Error::other("failed to open the connection")
++            },
++        }),
++        Err(_) => Err(io::Error::other("invalid response of the `tcp` interface")),
++    }
++}
++
++/// UDP port bound for a DNS query.
++struct DnsPort {
++    local_port: u64,
++    /// `true` once the port has been unbound. The port must only be unbound once, as the program
++    /// might bind it again afterwards.
++    unbound: Mutex<bool>,
++}
++
++impl DnsPort {
++    /// Unbinds the port, unless it has already been done. This interrupts the wait for a datagram
++    /// on this port.
++    fn unbind(&self) {
++        let mut unbound = self.unbound.lock().unwrap_or_else(|err| err.into_inner());
++        if !*unbound {
++            *unbound = true;
++            udp::emit_unbind_notification(&udp::UnbindNotification {
++                tag: (),
++                local_port: self.local_port,
++            });
++        }
++    }
++}
++
++/// Returns the address of a host, which is either an IP address or a domain name.
++// TODO: remember the addresses for the duration that the resolver indicates.
++fn resolve(host: &str) -> io::Result<IpAddr> {
++    // IPv6 addresses are between brackets in URLs.
++    let literal = host
++        .strip_prefix('[')
++        .and_then(|host| host.strip_suffix(']'))
++        .unwrap_or(host);
++    if let Ok(address) = literal.parse::<IpAddr>() {
++        return Ok(address);
++    }
++    if host.eq_ignore_ascii_case("localhost") {
++        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
++    }
++
++    let not_found = || io::Error::new(io::ErrorKind::NotFound, format!("failed to resolve {host}"));
++    for (attempt, resolver) in DNS_RESOLVERS.iter().cycle().take(6).enumerate() {
++        let query_id = 0x5a3c ^ u16::try_from(attempt).unwrap_or(0);
++        let query = encode_dns_query(query_id, host).ok_or_else(not_found)?;
++
++        let id = RequestId::allocate();
++        // The port belongs to the machine that the program runs on.
++        machine_id_public::emit_public_key_request_with_id(
++            id.get(),
++            &machine_id_public::PublicKeyRequest { tag: () },
++        );
++        let response = kernel_bindings::next_response(id.get()).map_err(|_| {
++            io::Error::other("the handler of the `machine-id-public` interface has terminated")
++        })?;
++        let Ok(machine_id_public::PublicKeyResponse {
++            public_key: machine_public_key,
++            ..
++        }) = machine_id_public::PublicKeyResponse::decode(&response)
++        else {
++            return Err(io::Error::other("invalid response from `machine-id-public`"));
++        };
++        udp::emit_bind_any_request_with_id(
++            id.get(),
++            &udp::BindAnyRequest {
++                tag: (),
++                machine_public_key,
++            },
++        );
++        let response = kernel_bindings::next_response(id.get())
++            .map_err(|_| io::Error::other("the handler of the `udp` interface has terminated"))?;
++        let Ok(udp::BindAnyResponse::BoundAny(bound)) = udp::BindAnyResponse::decode(&response)
++        else {
++            return Err(io::Error::other("no UDP port available"));
++        };
++        let port = Arc::new(DnsPort {
++            local_port: bound.local_port,
++            unbound: Mutex::new(false),
++        });
++
++        udp::emit_udp_ipv4_message(&udp::UdpIpv4Message {
++            tag: (),
++            local_port: port.local_port,
++            remote_address: resolver.octets(),
++            remote_port: 53,
++            payload: &query,
++        });
++
++        let timeout_port = port.clone();
++        std::thread::spawn(move || {
++            std::thread::sleep(std::time::Duration::from_secs(2));
++            timeout_port.unbind();
++        });
++
++        let answer = loop {
++            let id = RequestId::allocate();
++            udp::emit_next_incoming_on_port_request_with_id(
++                id.get(),
++                &udp::NextIncomingOnPortRequest {
++                    tag: (),
++                    local_port: port.local_port,
++                },
++            );
++            let Ok(response) = kernel_bindings::next_response(id.get()) else {
++                break None;
++            };
++            match udp::NextIncomingOnPortResponse::decode(&response) {
++                Ok(udp::NextIncomingOnPortResponse::UdpIpv4Message(message)) => {
++                    match decode_dns_answer(message.payload) {
++                        Some((answer_id, address)) if answer_id == query_id => break Some(address),
++                        _ => continue,
++                    }
++                },
++                Ok(udp::NextIncomingOnPortResponse::UdpIpv6Message(_)) => continue,
++                // The port has been unbound after the timeout.
++                _ => break None,
++            }
++        };
++        port.unbind();
++        match answer {
++            Some(Some(address)) => return Ok(IpAddr::V4(address)),
++            // The resolver has answered that the domain doesn't exist.
++            Some(None) => return Err(not_found()),
++            None => continue,
++        }
++    }
++    Err(not_found())
++}
++
++/// Encodes a recursive query for the `A` records of `domain`.
++///
++/// Returns `None` if `domain` isn't a valid domain name.
++fn encode_dns_query(query_id: u16, domain: &str) -> Option<Vec<u8>> {
++    let mut query = Vec::with_capacity(domain.len() + 18);
++    query.extend_from_slice(&query_id.to_be_bytes());
++    query.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
++    let domain = domain.strip_suffix('.').unwrap_or(domain);
++    if domain.len() > 253 {
++        return None;
++    }
++    for label in domain.split('.') {
++        let len = u8::try_from(label.len())
++            .ok()
++            .filter(|len| (1..=63).contains(len))?;
++        query.push(len);
++        query.extend_from_slice(label.as_bytes());
++    }
++    query.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
++    Some(query)
++}
++
++/// Decodes the answer of a DNS resolver, and returns the identifier of the query and the address
++/// found, if any.
++///
++/// Returns `None` if it isn't an answer.
++fn decode_dns_answer(message: &[u8]) -> Option<(u16, Option<Ipv4Addr>)> {
++    let header = message.first_chunk::<12>()?;
++    if header[2] & 0xf8 != 0x80 {
++        return None;
++    }
++    let query_id = u16::from_be_bytes([header[0], header[1]]);
++    // Error reported by the resolver, for example if the domain doesn't exist.
++    if header[3] & 0x0f != 0 {
++        return Some((query_id, None));
++    }
++
++    // The header is followed with the questions, which consist in a name, a type, and a class.
++    let mut offset = 12;
++    for _ in 0..u16::from_be_bytes([header[4], header[5]]) {
++        offset = skip_dns_name(message, offset)? + 4;
++    }
++    // The questions are followed with the records, which consist in a name, a type, a class, a
++    // time to live, and data preceded with its length.
++    for _ in 0..u16::from_be_bytes([header[6], header[7]]) {
++        offset = skip_dns_name(message, offset)?;
++        let &[type0, type1, class0, class1, _, _, _, _, length0, length1] =
++            message.get(offset..)?.first_chunk::<10>()?;
++        let data = message
++            .get(offset + 10..)?
++            .get(..usize::from(u16::from_be_bytes([length0, length1])))?;
++        if [type0, type1, class0, class1] == [0, 1, 0, 1] {
++            if let Ok(octets) = <[u8; 4]>::try_from(data) {
++                return Some((query_id, Some(Ipv4Addr::from(octets))));
++            }
++        }
++        offset += 10 + data.len();
++    }
++    Some((query_id, None))
++}
++
++/// Returns the offset of what follows the domain name found at `offset`. The returned offset can
++/// be out of bounds.
++///
++/// Returns `None` if the name is truncated.
++fn skip_dns_name(message: &[u8], mut offset: usize) -> Option<usize> {
++    loop {
++        match *message.get(offset)? {
++            0 => return Some(offset + 1),
++            // Pointer to the rest of the name, on two bytes.
++            len if len >= 0xc0 => return Some(offset + 2),
++            len => offset += 1 + usize::from(len),
++        }
++    }
++}
++
++impl hyper::rt::Read for TcpStream {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: hyper::rt::ReadBufCursor<'_>,
++    ) -> Poll<io::Result<()>> {
++        Pin::new(&mut self.inner).poll_read(cx, buf)
++    }
++}
++
++impl hyper::rt::Write for TcpStream {
++    fn poll_write(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        hyper::rt::Write::poll_write(Pin::new(&mut self.inner), cx, buf)
++    }
++
++    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        hyper::rt::Write::poll_flush(Pin::new(&mut self.inner), cx)
++    }
++
++    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        hyper::rt::Write::poll_shutdown(Pin::new(&mut self.inner), cx)
++    }
++}
++
++impl AsyncRead for TcpStream {
++    fn poll_read(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        Pin::new(self.inner.inner_mut()).poll_read(cx, buf)
++    }
++}
++
++impl AsyncWrite for TcpStream {
++    fn poll_write(
++        mut self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        Pin::new(self.inner.inner_mut()).poll_write(cx, buf)
++    }
++
++    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(self.inner.inner_mut()).poll_flush(cx)
++    }
++
++    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        Pin::new(self.inner.inner_mut()).poll_shutdown(cx)
++    }
++}
++
++impl Connection for TcpStream {
++    fn connected(&self) -> Connected {
++        Connected::new()
++    }
++}
+diff --git a/components/net/websocket_loader.rs b/components/net/websocket_loader.rs
+index 909c98f80..87b2c0960 100644
+--- a/components/net/websocket_loader.rs
++++ b/components/net/websocket_loader.rs
+@@ -15,7 +15,9 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use async_tungstenite::WebSocketStream;
+-use async_tungstenite::tokio::{ConnectStream, client_async_tls_with_connector_and_config};
++use async_tungstenite::tokio::client_async_tls_with_connector_and_config;
++#[cfg(not(target_os = "wasi"))]
++use async_tungstenite::tokio::ConnectStream;
+ use futures::stream::StreamExt;
+ use headers::{
+     Authorization, Connection, HeaderMapExt, SecWebsocketKey, SecWebsocketVersion, Upgrade,
+@@ -28,7 +30,12 @@ use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetwork
+ use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
+ use servo_base::generic_channel::CallbackSetter;
+ use servo_url::ServoUrl;
++#[cfg(not(target_os = "wasi"))]
+ use tokio::net::TcpStream;
++
++/// The stream of an open WebSocket connection.
++#[cfg(target_os = "wasi")]
++type ConnectStream = async_tungstenite::tokio::ClientStream<crate::redshirt_tcp::TcpStream>;
+ use tokio::select;
+ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+ use tokio_rustls::TlsConnector;
+@@ -338,7 +345,10 @@ pub(crate) async fn start_websocket(
+     // Race the entire connection attempt (including DNS, TCP and TLS) against
+     // cancellation, so a stalled handshake cannot retain the DOM callback.
+     let connection = async {
++        #[cfg(not(target_os = "wasi"))]
+         let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
++        #[cfg(target_os = "wasi")]
++        let try_socket = crate::redshirt_tcp::connect(&domain.to_string(), port).await;
+         let socket = try_socket.map_err(Error::Io)?;
+         let connector = TlsConnector::from(Arc::new(tls_config));
+ 
+diff --git a/components/script/dom/navigator/navigatorinfo.rs b/components/script/dom/navigator/navigatorinfo.rs
+index df2b4b466..2e1809559 100644
+--- a/components/script/dom/navigator/navigatorinfo.rs
++++ b/components/script/dom/navigator/navigatorinfo.rs
+@@ -63,6 +63,13 @@ pub(crate) fn Platform() -> DOMString {
+     DOMString::from_static("iOS")
+ }
+ 
++// Redshirt: the underlying Linux kernel is an implementation detail, and must not be visible.
++#[expect(non_snake_case)]
++#[cfg(target_os = "wasi")]
++pub(crate) fn Platform() -> DOMString {
++    DOMString::from_static("Redshirt")
++}
++
+ #[expect(non_snake_case)]
+ pub(crate) fn UserAgent(user_agent: &str) -> DOMString {
+     DOMString::from(user_agent)
+diff --git a/components/servo/Cargo.toml b/components/servo/Cargo.toml
+index f83744772..3209520e0 100644
+--- a/components/servo/Cargo.toml
++++ b/components/servo/Cargo.toml
+@@ -218,7 +218,7 @@ gstreamer = { workspace = true, optional = true }
+ servo-media-gstreamer = { workspace = true, optional = true }
+ webxr = { workspace = true, optional = true, features = ["glwindow", "headless"] }
+ 
+-[target.'cfg(all(not(target_os = "windows"), not(target_os = "ios"), not(target_os = "android"), not(target_env = "ohos"), not(target_arch = "arm"), not(target_arch = "aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64")))'.dependencies]
++[target.'cfg(all(not(target_os = "windows"), not(target_os = "ios"), not(target_os = "android"), not(target_env = "ohos"), not(target_arch = "arm"), not(target_arch = "aarch64"), not(target_arch="riscv32"), not(target_arch="riscv64"), not(target_os = "wasi")))'.dependencies]
+ gaol = { workspace = true }
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+diff --git a/components/shared/base/Cargo.toml b/components/shared/base/Cargo.toml
+index 6db62daa6..3e14538c0 100644
+--- a/components/shared/base/Cargo.toml
++++ b/components/shared/base/Cargo.toml
+@@ -40,7 +40,7 @@ webrender_api = { workspace = true }
+ [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+ mach2 = { workspace = true }
+ 
+-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))'.dependencies]
++[target.'cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios"))), target_os = "wasi"))'.dependencies]
+ libc = { workspace = true }
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+diff --git a/components/shared/base/cross_process_instant.rs b/components/shared/base/cross_process_instant.rs
+index a8a2fd2ce..a2c089272 100644
+--- a/components/shared/base/cross_process_instant.rs
++++ b/components/shared/base/cross_process_instant.rs
+@@ -71,7 +71,10 @@ impl Sub<Duration> for CrossProcessInstant {
+     }
+ }
+ 
+-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
++#[cfg(any(
++    all(unix, not(any(target_os = "macos", target_os = "ios"))),
++    target_os = "wasi"
++))]
+ mod platform {
+     use libc::timespec;
+ 
+diff --git a/components/shared/base/lib.rs b/components/shared/base/lib.rs
+index 5ac1cfa7a..e53322067 100644
+--- a/components/shared/base/lib.rs
++++ b/components/shared/base/lib.rs
+@@ -65,6 +65,13 @@ where
+     let display = path.display();
+ 
+     let mut file = match File::create(&path) {
++        // TODO: Redshirt programs with threads can't open files yet, so nothing is saved.
++        #[cfg(target_os = "wasi")]
++        Err(why) => {
++            warn!("couldn't create {}: {}", display, why);
++            return;
++        },
++        #[cfg(not(target_os = "wasi"))]
+         Err(why) => panic!("couldn't create {}: {}", display, why),
+         Ok(file) => file,
+     };
+diff --git a/components/shared/fonts/Cargo.toml b/components/shared/fonts/Cargo.toml
+index ba81b526c..35ca860eb 100644
+--- a/components/shared/fonts/Cargo.toml
++++ b/components/shared/fonts/Cargo.toml
+@@ -36,6 +36,11 @@ stylo = { workspace = true }
+ uuid = { workspace = true }
+ webrender_api = { workspace = true }
+ 
++# Redshirt: see `redshirt.rs`.
++[target.'cfg(target_os = "wasi")'.dependencies]
++interface-bindings = { path = "../../../third_party/redshirt/root/interface-bindings" }
++kernel-bindings = { path = "../../../third_party/redshirt/root/kernel-bindings" }
++
+ [target.'cfg(target_os = "windows")'.dependencies]
+ dwrote = { workspace = true }
+ 
+diff --git a/components/shared/fonts/font_identifier.rs b/components/shared/fonts/font_identifier.rs
+index b9dab8c66..005110a10 100644
+--- a/components/shared/fonts/font_identifier.rs
++++ b/components/shared/fonts/font_identifier.rs
+@@ -24,7 +24,14 @@ impl FontIdentifier {
+     }
+ }
+ 
+-#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
++#[cfg(any(
++    target_os = "linux",
++    target_os = "android",
++    target_os = "freebsd",
++    target_os = "wasi"
++))]
++// Redshirt doesn't use the functions that open files.
++#[cfg_attr(target_os = "wasi", allow(unused_imports))]
+ mod platform {
+     use std::fs::File;
+     use std::path::{Path, PathBuf};
+@@ -66,6 +73,16 @@ mod platform {
+             }
+         }
+ 
++        // Redshirt: the fonts aren't files. See `crate::redshirt`.
++        #[cfg(target_os = "wasi")]
++        pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
++            Some(FontDataAndIndex {
++                data: crate::redshirt::font_data(&self.path)?,
++                index: self.face_index as u32,
++            })
++        }
++
++        #[cfg(not(target_os = "wasi"))]
+         #[expect(unsafe_code)]
+         pub fn font_data_and_index(&self) -> Option<FontDataAndIndex> {
+             let file = File::open(Path::new(&*self.path)).ok()?;
+diff --git a/components/shared/fonts/lib.rs b/components/shared/fonts/lib.rs
+index 9f501bae9..b58c15a2f 100644
+--- a/components/shared/fonts/lib.rs
++++ b/components/shared/fonts/lib.rs
+@@ -7,6 +7,8 @@
+ mod font_descriptor;
+ mod font_identifier;
+ mod font_template;
++#[cfg(target_os = "wasi")]
++pub mod redshirt;
+ mod system_font_service_proxy;
+ pub mod tag;
+ 
+diff --git a/components/shared/fonts/redshirt.rs b/components/shared/fonts/redshirt.rs
+new file mode 100644
+index 000000000..937a6c41d
+--- /dev/null
++++ b/components/shared/fonts/redshirt.rs
+@@ -0,0 +1,114 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Fonts on Redshirt.
++//!
++//! Redshirt has no system font configuration and the program has no access to files. Instead, the
++//! embedder passes the list of fonts to [`set_fonts`], and the content of each font is obtained from
++//! its hash through the `content-address-fetch` interface.
++
++use std::collections::HashMap;
++use std::sync::{Mutex, RwLock};
++
++use crate::FontData;
++
++mod bindings {
++    interface_bindings::interface_bindings!(
++        "../../../third_party/redshirt/root/interfaces/content-address-fetch.cddl"
++    );
++}
++
++use bindings::content_address_fetch as fetch;
++
++/// A font file that Servo can use.
++#[derive(Clone, Debug)]
++pub struct Font {
++    /// Name of the family, for example `Liberation Sans`.
++    pub family: String,
++    /// Weight, between 1 and 1000, where 400 is normal and 700 is bold.
++    pub weight: f32,
++    /// `true` if the font is italic.
++    pub italic: bool,
++    /// Hash of the font file, as defined by the `blob-hash` library of Redshirt.
++    pub hash: [u8; 32],
++}
++
++/// Fonts passed to [`set_fonts`].
++static FONTS: RwLock<Vec<Font>> = RwLock::new(Vec::new());
++
++/// Content of the fonts that have been fetched, by hash.
++// TODO: never freed, even when the font isn't used anymore.
++static FETCHED: Mutex<Option<HashMap<[u8; 32], FontData>>> = Mutex::new(None);
++
++/// Sets the fonts that Servo can use. Must be called before starting Servo.
++pub fn set_fonts(fonts: Vec<Font>) {
++    *FONTS.write().unwrap_or_else(|err| err.into_inner()) = fonts;
++}
++
++/// Returns the fonts passed to [`set_fonts`].
++pub fn fonts() -> Vec<Font> {
++    FONTS.read().unwrap_or_else(|err| err.into_inner()).clone()
++}
++
++/// Returns the path that identifies a font in a `LocalFontIdentifier`.
++pub fn font_path(hash: &[u8; 32]) -> String {
++    let mut path = String::from("redshirt:");
++    for byte in hash {
++        path.push_str(&format!("{byte:02x}"));
++    }
++    path
++}
++
++/// Returns the content of the font whose path is returned by [`font_path`], obtaining it through
++/// the `content-address-fetch` interface if necessary.
++///
++/// Returns `None` if the path is invalid, or if the handler of the interface has terminated.
++/// Waits forever if nobody provides the font.
++pub fn font_data(path: &str) -> Option<FontData> {
++    let hex = path.strip_prefix("redshirt:")?;
++    if hex.len() != 64 {
++        return None;
++    }
++    let mut hash = [0; 32];
++    for (byte, digits) in hash.iter_mut().zip(hex.as_bytes().chunks(2)) {
++        *byte = u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
++    }
++
++    if let Some(data) = FETCHED
++        .lock()
++        .unwrap_or_else(|err| err.into_inner())
++        .get_or_insert_with(HashMap::new)
++        .get(&hash)
++    {
++        return Some(data.clone());
++    }
++
++    let id = kernel_bindings::RequestId::allocate();
++    fetch::emit_fetch_start_request_with_id(id.get(), &fetch::FetchStartRequest { tag: (), hash });
++    let response = kernel_bindings::next_response(id.get()).ok()?;
++    let started = fetch::FetchStarted::decode(&response).ok()?;
++    let mut content = Vec::with_capacity(usize::try_from(started.payload_length).ok()?);
++    loop {
++        fetch::emit_fetch_next_request_with_id(
++            id.get(),
++            &fetch::FetchNextRequest {
++                tag: (),
++                fetch_id: started.fetch_id,
++            },
++        );
++        let response = kernel_bindings::next_response(id.get()).ok()?;
++        match fetch::FetchNextResponse::decode(&response).ok()? {
++            fetch::FetchNextResponse::FetchData(data) => content.extend_from_slice(data.data),
++            fetch::FetchNextResponse::FetchFinished(_) => break,
++        }
++    }
++
++    let data = FontData::from_vec(content);
++    FETCHED
++        .lock()
++        .unwrap_or_else(|err| err.into_inner())
++        .get_or_insert_with(HashMap::new)
++        .insert(hash, data.clone());
++    Some(data)
++}
+diff --git a/components/storage/client_storage/mod.rs b/components/storage/client_storage/mod.rs
+index 90fb6b484..4bc70cb25 100644
+--- a/components/storage/client_storage/mod.rs
++++ b/components/storage/client_storage/mod.rs
+@@ -59,6 +59,11 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
+     fn new(storage_directory: &DataDirectory) -> ClientStorageThreadHandle {
+         let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
+         let storage_directory = storage_directory.subdirectory("client-storage-v1");
++        // Redshirt: programs with threads can't use files yet. The engine then stores the data
++        // in memory instead.
++        #[cfg(target_os = "wasi")]
++        let _ = std::fs::create_dir_all(&storage_directory);
++        #[cfg(not(target_os = "wasi"))]
+         std::fs::create_dir_all(&storage_directory)
+             .expect("Failed to create ClientStorage storage directory");
+         let sender_clone = generic_sender.clone();
+diff --git a/components/storage/data_directory.rs b/components/storage/data_directory.rs
+index 1f2c45c7c..bbcaf6400 100644
+--- a/components/storage/data_directory.rs
++++ b/components/storage/data_directory.rs
+@@ -20,6 +20,15 @@ impl DataDirectory {
+     /// temporary directory is unwritable, this writes to the given fallback location (typically the
+     /// supplied cache directory).
+     pub fn temporary_with_fallback(fallback: Option<&Path>) -> Self {
++        // Redshirt: WASI has no temporary directory, and `TempDir::new` panics.
++        // TODO: programs with threads can't use files on Redshirt yet, so everything that is
++        // stored in this directory fails.
++        #[cfg(target_os = "wasi")]
++        {
++            let _ = fallback;
++            return Self::Persistent(PathBuf::from("/tmp/servo"));
++        }
++        #[cfg(not(target_os = "wasi"))]
+         if let Ok(temp_dir) = TempDir::new() {
+             return Self::Temporary(temp_dir);
+         };
+diff --git a/components/webdriver_server/Cargo.toml b/components/webdriver_server/Cargo.toml
+index d4a0cd591..5c42e4579 100644
+--- a/components/webdriver_server/Cargo.toml
++++ b/components/webdriver_server/Cargo.toml
+@@ -33,7 +33,7 @@ servo-url = { workspace = true }
+ stylo_traits = { workspace = true }
+ time = { workspace = true }
+ uuid = { workspace = true }
+-webdriver = { workspace = true }
++webdriver = { workspace = true, features = ["server"] }
+ 
+ [lints]
+ workspace = true
+diff --git a/ports/redshirt/Cargo.toml b/ports/redshirt/Cargo.toml
+new file mode 100644
+index 000000000..14d89f82b
+--- /dev/null
++++ b/ports/redshirt/Cargo.toml
+@@ -0,0 +1,29 @@
++[package]
++name = "servo-redshirt"
++version = "0.1.0"
++edition.workspace = true
++license.workspace = true
++publish = false
++
++# Program that shows a web page with Servo on Redshirt. See `wasm-programs/servo` in the Redshirt
++# repository.
++
++[[bin]]
++name = "servo-redshirt"
++path = "src/main.rs"
++
++[dependencies]
++ash = { version = "0.38.0", default-features = false }
++base64 = { workspace = true }
++dpi = { workspace = true }
++euclid = { workspace = true }
++fonts_traits = { workspace = true }
++interface-bindings = { path = "../../third_party/redshirt/root/interface-bindings" }
++kernel-bindings = { path = "../../third_party/redshirt/root/kernel-bindings" }
++libvulkan = { path = "../../third_party/redshirt/root/wasm-programs/libvulkan" }
++log = { workspace = true }
++rustls = { workspace = true }
++rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["std", "tls12", "zeroize"] }
++servo = { workspace = true, features = ["bundled"], default-features = false }
++servo-default-resources = { workspace = true }
++url = { workspace = true }
+diff --git a/ports/redshirt/src/input.rs b/ports/redshirt/src/input.rs
+new file mode 100644
+index 000000000..fccaff8c3
+--- /dev/null
++++ b/ports/redshirt/src/input.rs
+@@ -0,0 +1,227 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Receives the events of the keyboard and the pointer through the `input` interface, and converts
++//! them to events of Servo.
++
++use std::collections::BTreeSet;
++use std::sync::mpsc;
++
++use servo::{
++    Code, DevicePoint, InputEvent, Key, KeyState, KeyboardEvent, Location, Modifiers,
++    MouseButton, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent,
++    NamedKey, WheelDelta, WheelEvent, WheelMode,
++};
++
++mod bindings {
++    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/input.cddl");
++}
++
++use bindings::input;
++
++/// Starts a thread that waits for the events of the `input` interface, and sends the equivalent
++/// events of Servo to the returned channel. The thread stops if the handler of the interface
++/// terminates, or if the channel is closed.
++pub fn spawn() -> mpsc::Receiver<InputEvent> {
++    let (sender, receiver) = mpsc::channel();
++    std::thread::spawn(move || {
++        // Keys that are pressed.
++        let mut pressed_keys = BTreeSet::<u32>::new();
++        // Position of the pointer, or `None` if the program doesn't have it.
++        let mut pointer = None::<DevicePoint>;
++        loop {
++            let id = kernel_bindings::RequestId::allocate();
++            input::emit_next_events_request_with_id(id.get(), &input::NextEventsRequest { tag: () });
++            let Ok(response) = kernel_bindings::next_response(id.get()) else {
++                return;
++            };
++            let Ok(response) = input::NextEventsResponse::decode(&response) else {
++                return;
++            };
++            for event in response.events {
++                let modifiers = pressed_keys
++                    .iter()
++                    .map(|key| match key {
++                        0x700e0 | 0x700e4 => Modifiers::CONTROL,
++                        0x700e1 | 0x700e5 => Modifiers::SHIFT,
++                        0x700e2 | 0x700e6 => Modifiers::ALT,
++                        0x700e3 | 0x700e7 => Modifiers::META,
++                        _ => Modifiers::empty(),
++                    })
++                    .fold(Modifiers::empty(), |modifiers, modifier| modifiers | modifier);
++                let events = match event.details {
++                    input::EventDetails::KeyboardGained(event) => {
++                        pressed_keys = event
++                            .pressed_keys
++                            .into_iter()
++                            .map(|key| key.0)
++                            .collect::<BTreeSet<_>>();
++                        Vec::new()
++                    },
++                    input::EventDetails::KeyboardLost(_) => {
++                        pressed_keys.clear();
++                        Vec::new()
++                    },
++                    input::EventDetails::KeyPressed(input::KeyPressed { key, symbol, .. }) |
++                    input::EventDetails::KeyRepeated(input::KeyRepeated { key, symbol, .. }) => {
++                        let repeat = !pressed_keys.insert(key.0);
++                        match named_key(key.0) {
++                            Some(named) => vec![keyboard_event(KeyState::Down, Key::Named(named), modifiers, repeat)],
++                            // Keys that produce some text are reported through `text-entered`,
++                            // except for keyboard shortcuts.
++                            None if !symbol.is_empty() &&
++                                modifiers.intersects(
++                                    Modifiers::CONTROL | Modifiers::ALT | Modifiers::META,
++                                ) =>
++                            {
++                                let key = Key::Character(symbol.to_owned());
++                                vec![
++                                    keyboard_event(KeyState::Down, key.clone(), modifiers, repeat),
++                                    keyboard_event(KeyState::Up, key, modifiers, false),
++                                ]
++                            },
++                            None => Vec::new(),
++                        }
++                    },
++                    input::EventDetails::KeyReleased(event) => {
++                        pressed_keys.remove(&event.key.0);
++                        match named_key(event.key.0) {
++                            Some(named) => vec![keyboard_event(KeyState::Up, Key::Named(named), modifiers, false)],
++                            None => Vec::new(),
++                        }
++                    },
++                    input::EventDetails::TextEntered(event) => {
++                        let key = Key::Character(event.text.to_owned());
++                        vec![
++                            keyboard_event(KeyState::Down, key.clone(), modifiers, false),
++                            keyboard_event(KeyState::Up, key, modifiers, false),
++                        ]
++                    },
++                    input::EventDetails::PointerGained(event) => {
++                        // There is a single display, so `event.display` isn't useful.
++                        let point = DevicePoint::new(event.position.x, event.position.y);
++                        pointer = Some(point);
++                        vec![InputEvent::MouseMove(MouseMoveEvent::new(point.into()))]
++                    },
++                    input::EventDetails::PointerLost(_) => {
++                        pointer = None;
++                        vec![InputEvent::MouseLeftViewport(MouseLeftViewportEvent::default())]
++                    },
++                    input::EventDetails::PointerMoved(event) => {
++                        let point = DevicePoint::new(event.position.x, event.position.y);
++                        pointer = Some(point);
++                        vec![InputEvent::MouseMove(MouseMoveEvent::new(point.into()))]
++                    },
++                    input::EventDetails::PointerButtonPressed(event) => {
++                        mouse_button_event(MouseButtonAction::Down, event.button.0, pointer)
++                    },
++                    input::EventDetails::PointerButtonReleased(event) => {
++                        mouse_button_event(MouseButtonAction::Up, event.button.0, pointer)
++                    },
++                    input::EventDetails::WheelScrolled(event) => pointer
++                        .map(|point| {
++                            // Servo's deltas are towards the left and the top of the content.
++                            InputEvent::Wheel(WheelEvent::new(
++                                WheelDelta {
++                                    x: -f64::from(event.delta_x),
++                                    y: -f64::from(event.delta_y),
++                                    z: 0.0,
++                                    mode: WheelMode::DeltaLine,
++                                },
++                                point.into(),
++                                modifiers,
++                            ))
++                        })
++                        .into_iter()
++                        .collect::<Vec<_>>(),
++                };
++                for event in events {
++                    if sender.send(event).is_err() {
++                        return;
++                    }
++                }
++            }
++        }
++    });
++    receiver
++}
++
++/// Builds the event of a button of the pointer, whose number is a usage of the HID specification.
++/// Returns nothing if the program doesn't have the pointer.
++fn mouse_button_event(
++    action: MouseButtonAction,
++    button: u64,
++    pointer: Option<DevicePoint>,
++) -> Vec<InputEvent> {
++    let button = match button {
++        1 => MouseButton::Primary,
++        2 => MouseButton::Secondary,
++        3 => MouseButton::Auxiliary,
++        4 => MouseButton::Back,
++        5 => MouseButton::Forward,
++        other => MouseButton::Other(u16::try_from(other).unwrap_or(u16::MAX)),
++    };
++    pointer
++        .map(|point| InputEvent::MouseButton(MouseButtonEvent::new(action, button, point.into())))
++        .into_iter()
++        .collect::<Vec<_>>()
++}
++
++/// Builds a keyboard event.
++fn keyboard_event(state: KeyState, key: Key, modifiers: Modifiers, repeat: bool) -> InputEvent {
++    InputEvent::Keyboard(KeyboardEvent::new_without_event(
++        state,
++        key,
++        Code::Unidentified,
++        Location::Standard,
++        modifiers,
++        repeat,
++        false,
++    ))
++}
++
++/// Returns the key that doesn't produce any text that corresponds to a key of the `input` interface,
++/// or `None` if the key produces some text or isn't known.
++fn named_key(key: u32) -> Option<NamedKey> {
++    Some(match key {
++        0x70028 | 0x70058 => NamedKey::Enter,
++        0x70029 => NamedKey::Escape,
++        0x7002a => NamedKey::Backspace,
++        0x7002b => NamedKey::Tab,
++        0x7003a..=0x70045 => {
++            let Ok(index) = usize::try_from(key - 0x7003a) else {
++                unreachable!()
++            };
++            [
++                NamedKey::F1,
++                NamedKey::F2,
++                NamedKey::F3,
++                NamedKey::F4,
++                NamedKey::F5,
++                NamedKey::F6,
++                NamedKey::F7,
++                NamedKey::F8,
++                NamedKey::F9,
++                NamedKey::F10,
++                NamedKey::F11,
++                NamedKey::F12,
++            ][index]
++        },
++        0x70049 => NamedKey::Insert,
++        0x7004a => NamedKey::Home,
++        0x7004b => NamedKey::PageUp,
++        0x7004c => NamedKey::Delete,
++        0x7004d => NamedKey::End,
++        0x7004e => NamedKey::PageDown,
++        0x7004f => NamedKey::ArrowRight,
++        0x70050 => NamedKey::ArrowLeft,
++        0x70051 => NamedKey::ArrowDown,
++        0x70052 => NamedKey::ArrowUp,
++        0x700e0 | 0x700e4 => NamedKey::Control,
++        0x700e1 | 0x700e5 => NamedKey::Shift,
++        0x700e2 | 0x700e6 => NamedKey::Alt,
++        0x700e3 | 0x700e7 => NamedKey::Meta,
++        _ => return None,
++    })
++}
+diff --git a/ports/redshirt/src/main.rs b/ports/redshirt/src/main.rs
+new file mode 100644
+index 000000000..e4f74e83f
+--- /dev/null
++++ b/ports/redshirt/src/main.rs
+@@ -0,0 +1,266 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Loads a web page with Servo, draws it with ANGLE on top of the `vulkan` interface, and reports
++//! the image.
++//!
++//! The arguments of the program are a URL, and the fonts that Servo can use, each in the format
++//! `--font=<hash>:<weight>:<italic>:<family>`, where `<hash>` is the hash of the font file in
++//! hexadecimal, `<weight>` is between 1 and 1000, and `<italic>` is `0` or `1`. The files are
++//! obtained through the `content-address-fetch` interface.
++//!
++//! The page is shown on the preferred display of the `vulkan` interface, which is a window when the
++//! program is started by the compositor. With the `--screenshot` argument, the program instead
++//! sends an image of the page through the `test` interface once the page has loaded, then exits.
++//! The events of the keyboard and the pointer are received through the `input` interface.
++
++// Provides the `vk*` functions that ANGLE uses.
++extern crate vulkan;
++
++use std::cell::Cell;
++use std::rc::Rc;
++use std::time::Duration;
++
++use base64::Engine as _;
++use dpi::PhysicalSize;
++use servo::{
++    EventLoopWaker, LoadStatus, RenderingContext, ServoBuilder, SoftwareRenderingContext,
++    WebViewBuilder, WebViewDelegate,
++};
++
++mod input;
++mod screen;
++
++mod bindings {
++    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/test.cddl");
++}
++
++/// Sends a text on the `test` interface. The request is never answered.
++fn report(text: &str) {
++    let id = kernel_bindings::RequestId::allocate();
++    bindings::test::emit_hello_request_with_id(id.get(), &bindings::test::HelloRequest(text));
++    // The identifier must never be used again, as the request is never answered.
++    std::mem::forget(id);
++}
++
++/// Reports the warnings and errors logged by Servo, as the standard error isn't visible on Redshirt.
++struct Logger;
++
++impl log::Log for Logger {
++    fn enabled(&self, metadata: &log::Metadata) -> bool {
++        metadata.level() <= log::Level::Warn
++    }
++
++    fn log(&self, record: &log::Record) {
++        if self.enabled(record.metadata()) {
++            report(&format!("{} {}: {}\n", record.level(), record.target(), record.args()));
++        }
++    }
++
++    fn flush(&self) {}
++}
++
++#[derive(Clone)]
++struct Waker;
++
++impl EventLoopWaker for Waker {
++    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
++        Box::new(Waker)
++    }
++
++    fn wake(&self) {}
++}
++
++struct Delegate {
++    /// Set to `true` when a new frame has been painted.
++    new_frame: Rc<Cell<bool>>,
++}
++
++impl WebViewDelegate for Delegate {
++    fn notify_new_frame_ready(&self, webview: servo::WebView) {
++        webview.paint();
++        self.new_frame.set(true);
++    }
++}
++
++// `servo-default-resources` registers its reader from a constructor, but the linker only takes
++// the objects of a library that the program refers to, and nothing refers to that one. Register the
++// same reader from here instead.
++servo::submit_resource_reader!(&servo_default_resources::DefaultResourceReader);
++
++fn main() {
++    // The standard error isn't visible on Redshirt.
++    std::panic::set_hook(Box::new(|info| {
++        report(&format!("panic: {info}\n{}\n", std::backtrace::Backtrace::force_capture()));
++    }));
++    let mut url = String::from("data:text/html,<h1>Hello from Servo</h1>");
++    let mut fonts = Vec::new();
++    let mut screenshot = false;
++    for argument in std::env::args().skip(1) {
++        if argument == "--screenshot" {
++            screenshot = true;
++            continue;
++        }
++        let Some(font) = argument.strip_prefix("--font=") else {
++            url = argument;
++            continue;
++        };
++        let mut parts = font.splitn(4, ':');
++        let (Some(hash), Some(weight), Some(italic), Some(family)) =
++            (parts.next(), parts.next(), parts.next(), parts.next())
++        else {
++            report(&format!("invalid font: {font}\n"));
++            return;
++        };
++        let mut hash_bytes = [0; 32];
++        let valid_hash = hash.len() == 64 &&
++            hash_bytes
++                .iter_mut()
++                .zip(hash.as_bytes().chunks(2))
++                .all(|(byte, digits)| {
++                    std::str::from_utf8(digits)
++                        .ok()
++                        .and_then(|digits| u8::from_str_radix(digits, 16).ok())
++                        .map(|value| *byte = value)
++                        .is_some()
++                });
++        let (true, Ok(weight)) = (valid_hash, weight.parse::<f32>()) else {
++            report(&format!("invalid font: {font}\n"));
++            return;
++        };
++        fonts.push(fonts_traits::redshirt::Font {
++            family: family.to_owned(),
++            weight,
++            italic: italic == "1",
++            hash: hash_bytes,
++        });
++    }
++    if log::set_logger(&Logger).is_ok() {
++        log::set_max_level(log::LevelFilter::Warn);
++    }
++    fonts_traits::redshirt::set_fonts(fonts);
++    let Ok(url) = url::Url::parse(&url) else {
++        report(&format!("invalid URL: {url}\n"));
++        return;
++    };
++
++    // The cryptography provider of Servo, `aws-lc-rs`, is written in C and assembly, and isn't
++    // compiled for Redshirt.
++    let _ = rustls_rustcrypto::provider().install_default();
++
++    let mut screen = if screenshot {
++        None
++    } else {
++        match screen::Screen::new() {
++            Some(screen) => Some(screen),
++            None => {
++                report("no display\n");
++                return;
++            },
++        }
++    };
++    let (width, height) = screen.as_ref().map_or((800, 600), |screen| screen.size());
++    let size = PhysicalSize::new(width, height);
++    let rendering_context: Rc<dyn RenderingContext> = match SoftwareRenderingContext::new(size) {
++        Ok(context) => Rc::new(context),
++        Err(error) => {
++            report(&format!("failed to create the rendering context: {error:?}\n"));
++            return;
++        },
++    };
++    if let Err(error) = rendering_context.make_current() {
++        report(&format!("failed to make the rendering context current: {error:?}\n"));
++        return;
++    }
++    report("rendering context ready\n");
++
++    report("starting servo\n");
++    let servo = ServoBuilder::default()
++        .event_loop_waker(Box::new(Waker))
++        .build();
++    report("servo started\n");
++    let new_frame = Rc::new(Cell::new(false));
++    let webview = WebViewBuilder::new(&servo, rendering_context.clone())
++        .delegate(Rc::new(Delegate {
++            new_frame: new_frame.clone(),
++        }))
++        .url(url)
++        .build();
++
++    if let Some(screen) = &mut screen {
++        let Ok(rectangle_width) = i32::try_from(width) else {
++            unreachable!()
++        };
++        let Ok(rectangle_height) = i32::try_from(height) else {
++            unreachable!()
++        };
++        let rectangle =
++            servo::DeviceIntRect::from_size(servo::DeviceIntSize::new(rectangle_width, rectangle_height));
++        let input_events = input::spawn();
++        loop {
++            for event in input_events.try_iter() {
++                webview.notify_input_event(event);
++            }
++            servo.spin_event_loop();
++            if new_frame.replace(false) {
++                match rendering_context.read_to_image(rectangle) {
++                    Some(image) => screen.present(image.as_raw()),
++                    None => report("failed to read the frame\n"),
++                }
++            }
++            // TODO: wait for the event loop waker or for input instead of polling
++            std::thread::sleep(Duration::from_millis(5));
++        }
++    }
++
++    while !matches!(
++        webview.load_status(),
++        LoadStatus::Complete | LoadStatus::Stopped
++    ) {
++        servo.spin_event_loop();
++        std::thread::sleep(Duration::from_millis(5));
++    }
++    report("page loaded\n");
++
++    let screenshot = Rc::new(std::cell::RefCell::new(None));
++    let callback_screenshot = screenshot.clone();
++    webview.take_screenshot(None, move |result| {
++        *callback_screenshot.borrow_mut() = Some(result);
++    });
++    while screenshot.borrow().is_none() {
++        servo.spin_event_loop();
++        std::thread::sleep(Duration::from_millis(5));
++    }
++    match screenshot.take() {
++        Some(Ok(image)) => {
++            let encoded = base64::engine::general_purpose::STANDARD.encode(image.as_raw());
++            report(&format!("IMAGE {} {}\n", image.width(), image.height()));
++            for chunk in encoded.as_bytes().chunks(60_000) {
++                report(std::str::from_utf8(chunk).unwrap_or_default());
++            }
++            report("\nEND IMAGE\n");
++        },
++        Some(Err(error)) => report(&format!("failed to take a screenshot: {error:?}\n")),
++        None => unreachable!(),
++    }
++}
++
++// TODO: C++ exceptions need Wasm exception handling, which Redshirt doesn't support yet. The C++
++// libraries are compiled without support for them, except for OTS (used by `fontsan` to check web
++// fonts), which throws exceptions when a font is invalid. Until then, throwing aborts the program.
++#[unsafe(no_mangle)]
++extern "C" fn __cxa_allocate_exception(_size: usize) -> *mut std::ffi::c_void {
++    report("a C++ exception has been thrown\n");
++    std::process::abort()
++}
++
++#[unsafe(no_mangle)]
++extern "C" fn __cxa_throw(
++    _exception: *mut std::ffi::c_void,
++    _type_info: *mut std::ffi::c_void,
++    _destructor: *mut std::ffi::c_void,
++) -> ! {
++    report("a C++ exception has been thrown\n");
++    std::process::abort()
++}
+diff --git a/ports/redshirt/src/screen.rs b/ports/redshirt/src/screen.rs
+new file mode 100644
+index 000000000..0c08a3c9a
+--- /dev/null
++++ b/ports/redshirt/src/screen.rs
+@@ -0,0 +1,429 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Shows images on the preferred display of the `vulkan` interface, which is a window when the
++//! program is started by the compositor.
++//!
++//! Servo draws into an image in memory. Each frame is copied to a buffer of the GPU, then from this
++//! buffer to an image of the swapchain.
++
++use ash::vk;
++
++/// Display, and everything that is necessary in order to show images on it.
++pub struct Screen {
++    instance: ash::Instance,
++    surface_instance: ash::khr::surface::Instance,
++    surface: vk::SurfaceKHR,
++    device: ash::Device,
++    swapchain_device: ash::khr::swapchain::Device,
++    queue: vk::Queue,
++    swapchain: vk::SwapchainKHR,
++    images: Vec<vk::Image>,
++    /// `true` if the images of the swapchain start with the blue rather than the red.
++    blue_first: bool,
++    /// Size of the images in pixels.
++    extent: vk::Extent2D,
++    /// Host-visible memory of [`Screen::buffer`], and its mapping.
++    memory: vk::DeviceMemory,
++    mapping: *mut u8,
++    /// Buffer that is copied to the images, with four bytes per pixel.
++    buffer: vk::Buffer,
++    command_pool: vk::CommandPool,
++    command_buffer: vk::CommandBuffer,
++    /// Signaled when an image has been acquired.
++    acquired: vk::Fence,
++    /// Signaled when the GPU isn't using the buffer anymore.
++    copied: vk::Fence,
++    /// Signaled when the image can be presented.
++    rendered: vk::Semaphore,
++}
++
++impl Screen {
++    /// Uses the first mode of the preferred display. Returns `None` if there is no display.
++    ///
++    /// # Panic
++    ///
++    /// Panics if the GPU doesn't work.
++    pub fn new() -> Option<Screen> {
++        // SAFETY: the function is the `vkGetInstanceProcAddr` of the Vulkan library.
++        let entry = unsafe {
++            ash::Entry::from_static_fn(ash::StaticFn {
++                get_instance_proc_addr: vulkan::vkGetInstanceProcAddr,
++            })
++        };
++        let instance_extensions = [ash::khr::surface::NAME.as_ptr(), ash::khr::display::NAME.as_ptr()];
++        // SAFETY: the parameters are valid.
++        let instance = unsafe {
++            entry.create_instance(
++                &vk::InstanceCreateInfo::default()
++                    .application_info(&vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1))
++                    .enabled_extension_names(&instance_extensions),
++                None,
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkCreateInstance failed: {err}"));
++        let surface_instance = ash::khr::surface::Instance::new(&entry, &instance);
++        let display_instance = ash::khr::display::Instance::new(&entry, &instance);
++
++        // SAFETY: the instance is valid.
++        let physical_devices = unsafe { instance.enumerate_physical_devices() }
++            .unwrap_or_else(|err| panic!("vkEnumeratePhysicalDevices failed: {err}"));
++        let &physical_device = physical_devices.first()?;
++        // SAFETY: the physical device is valid.
++        let display = *unsafe {
++            display_instance.get_physical_device_display_properties(physical_device)
++        }
++        .unwrap_or_else(|err| panic!("vkGetPhysicalDeviceDisplayPropertiesKHR failed: {err}"))
++        .first()?;
++        // SAFETY: the display is valid.
++        let mode = *unsafe {
++            display_instance.get_display_mode_properties(physical_device, display.display)
++        }
++        .unwrap_or_else(|err| panic!("vkGetDisplayModePropertiesKHR failed: {err}"))
++        .first()?;
++        let extent = mode.parameters.visible_region;
++        // SAFETY: the parameters are valid.
++        let surface = unsafe {
++            display_instance.create_display_plane_surface(
++                &vk::DisplaySurfaceCreateInfoKHR::default()
++                    .display_mode(mode.display_mode)
++                    .image_extent(extent),
++                None,
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkCreateDisplayPlaneSurfaceKHR failed: {err}"));
++
++        // SAFETY: the physical device is valid.
++        let families = unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
++        let Some(family_index) = (0..).zip(&families).map(|(index, _)| index).find(|index| {
++            families[usize::try_from(*index).unwrap_or(usize::MAX)]
++                .queue_flags
++                .intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER) &&
++                // SAFETY: the parameters are valid.
++                unsafe {
++                    surface_instance.get_physical_device_surface_support(
++                        physical_device,
++                        *index,
++                        surface,
++                    )
++                }
++                .unwrap_or(false)
++        }) else {
++            panic!("no queue can present images")
++        };
++        let device_extensions = [ash::khr::swapchain::NAME.as_ptr()];
++        // SAFETY: the parameters are valid.
++        let device = unsafe {
++            instance.create_device(
++                physical_device,
++                &vk::DeviceCreateInfo::default()
++                    .queue_create_infos(&[vk::DeviceQueueCreateInfo::default()
++                        .queue_family_index(family_index)
++                        .queue_priorities(&[1.0])])
++                    .enabled_extension_names(&device_extensions),
++                None,
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkCreateDevice failed: {err}"));
++        // SAFETY: the queue exists.
++        let queue = unsafe { device.get_device_queue(family_index, 0) };
++        let swapchain_device = ash::khr::swapchain::Device::new(&instance, &device);
++
++        // SAFETY: the parameters are valid.
++        let (capabilities, formats) = unsafe {
++            (
++                surface_instance.get_physical_device_surface_capabilities(physical_device, surface),
++                surface_instance.get_physical_device_surface_formats(physical_device, surface),
++            )
++        };
++        let capabilities = capabilities
++            .unwrap_or_else(|err| panic!("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: {err}"));
++        let formats =
++            formats.unwrap_or_else(|err| panic!("vkGetPhysicalDeviceSurfaceFormatsKHR failed: {err}"));
++        // The frames of Servo are in sRGB, so they must be copied as they are.
++        let Some(format) = formats.iter().map(|format| format.format).find(|format| {
++            [
++                vk::Format::B8G8R8A8_UNORM,
++                vk::Format::R8G8B8A8_UNORM,
++                vk::Format::B8G8R8A8_SRGB,
++                vk::Format::R8G8B8A8_SRGB,
++            ]
++            .contains(format)
++        }) else {
++            panic!("the display doesn't support any format with 8 bits per component")
++        };
++        // SAFETY: the parameters are valid.
++        let swapchain = unsafe {
++            swapchain_device.create_swapchain(
++                &vk::SwapchainCreateInfoKHR::default()
++                    .surface(surface)
++                    .min_image_count(capabilities.min_image_count.max(2))
++                    .image_format(format)
++                    .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
++                    .image_extent(extent)
++                    .image_array_layers(1)
++                    .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
++                    .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
++                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
++                    .present_mode(vk::PresentModeKHR::FIFO)
++                    .clipped(true),
++                None,
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkCreateSwapchainKHR failed: {err}"));
++        // SAFETY: the swapchain is valid.
++        let images = unsafe { swapchain_device.get_swapchain_images(swapchain) }
++            .unwrap_or_else(|err| panic!("vkGetSwapchainImagesKHR failed: {err}"));
++
++        let buffer_size = u64::from(extent.width) * u64::from(extent.height) * 4;
++        // SAFETY: the parameters are valid.
++        let buffer = unsafe {
++            device.create_buffer(
++                &vk::BufferCreateInfo::default()
++                    .size(buffer_size)
++                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
++                None,
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkCreateBuffer failed: {err}"));
++        // SAFETY: the buffer is valid.
++        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
++        // SAFETY: the physical device is valid.
++        let memory_properties =
++            unsafe { instance.get_physical_device_memory_properties(physical_device) };
++        let Some(memory_type) = (0..memory_properties.memory_type_count).find(|index| {
++            requirements.memory_type_bits & (1 << index) != 0 &&
++                memory_properties.memory_types[usize::try_from(*index).unwrap_or(usize::MAX)]
++                    .property_flags
++                    .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
++        }) else {
++            panic!("no host-visible memory")
++        };
++        // SAFETY: the parameters are valid.
++        let (memory, mapping) = unsafe {
++            let memory = device
++                .allocate_memory(
++                    &vk::MemoryAllocateInfo::default()
++                        .allocation_size(requirements.size)
++                        .memory_type_index(memory_type),
++                    None,
++                )
++                .unwrap_or_else(|err| panic!("vkAllocateMemory failed: {err}"));
++            device
++                .bind_buffer_memory(buffer, memory, 0)
++                .unwrap_or_else(|err| panic!("vkBindBufferMemory failed: {err}"));
++            let mapping = device
++                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
++                .unwrap_or_else(|err| panic!("vkMapMemory failed: {err}"));
++            (memory, mapping.cast::<u8>())
++        };
++
++        // SAFETY: the parameters are valid.
++        let (command_pool, acquired, copied, rendered) = unsafe {
++            (
++                device.create_command_pool(
++                    &vk::CommandPoolCreateInfo::default()
++                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
++                        .queue_family_index(family_index),
++                    None,
++                ),
++                device.create_fence(&vk::FenceCreateInfo::default(), None),
++                device.create_fence(
++                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
++                    None,
++                ),
++                device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None),
++            )
++        };
++        let command_pool =
++            command_pool.unwrap_or_else(|err| panic!("vkCreateCommandPool failed: {err}"));
++        // SAFETY: the parameters are valid.
++        let command_buffer = unsafe {
++            device.allocate_command_buffers(
++                &vk::CommandBufferAllocateInfo::default()
++                    .command_pool(command_pool)
++                    .level(vk::CommandBufferLevel::PRIMARY)
++                    .command_buffer_count(1),
++            )
++        }
++        .unwrap_or_else(|err| panic!("vkAllocateCommandBuffers failed: {err}"))[0];
++
++        Some(Screen {
++            instance,
++            surface_instance,
++            surface,
++            device,
++            swapchain_device,
++            queue,
++            swapchain,
++            images,
++            blue_first: format == vk::Format::B8G8R8A8_UNORM || format == vk::Format::B8G8R8A8_SRGB,
++            extent,
++            memory,
++            mapping,
++            buffer,
++            command_pool,
++            command_buffer,
++            acquired: acquired.unwrap_or_else(|err| panic!("vkCreateFence failed: {err}")),
++            copied: copied.unwrap_or_else(|err| panic!("vkCreateFence failed: {err}")),
++            rendered: rendered.unwrap_or_else(|err| panic!("vkCreateSemaphore failed: {err}")),
++        })
++    }
++
++    /// Returns the width and height of the display in pixels.
++    #[inline]
++    pub fn size(&self) -> (u32, u32) {
++        (self.extent.width, self.extent.height)
++    }
++
++    /// Shows an image, whose pixels are in the RGBA order, row by row, and which must have the
++    /// size returned by [`Screen::size`].
++    ///
++    /// # Panic
++    ///
++    /// Panics if the image doesn't have the right size, or if the GPU doesn't work.
++    pub fn present(&mut self, pixels: &[u8]) {
++        let length = usize::try_from(u64::from(self.extent.width) * u64::from(self.extent.height) * 4)
++            .unwrap_or(usize::MAX);
++        assert_eq!(pixels.len(), length);
++
++        // SAFETY: the objects are valid, and the buffer isn't used by the GPU once `copied` is
++        // signaled.
++        unsafe {
++            self.device
++                .wait_for_fences(&[self.copied], true, u64::MAX)
++                .unwrap_or_else(|err| panic!("vkWaitForFences failed: {err}"));
++            self.device
++                .reset_fences(&[self.copied])
++                .unwrap_or_else(|err| panic!("vkResetFences failed: {err}"));
++
++            let mapping = std::slice::from_raw_parts_mut(self.mapping, length);
++            if self.blue_first {
++                for (out, pixel) in mapping.chunks_exact_mut(4).zip(pixels.chunks_exact(4)) {
++                    out.copy_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
++                }
++            } else {
++                mapping.copy_from_slice(pixels);
++            }
++            self.device
++                .flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default()
++                    .memory(self.memory)
++                    .size(vk::WHOLE_SIZE)])
++                .unwrap_or_else(|err| panic!("vkFlushMappedMemoryRanges failed: {err}"));
++
++            let (image_index, _) = self
++                .swapchain_device
++                .acquire_next_image(self.swapchain, u64::MAX, vk::Semaphore::null(), self.acquired)
++                .unwrap_or_else(|err| panic!("vkAcquireNextImageKHR failed: {err}"));
++            self.device
++                .wait_for_fences(&[self.acquired], true, u64::MAX)
++                .unwrap_or_else(|err| panic!("vkWaitForFences failed: {err}"));
++            self.device
++                .reset_fences(&[self.acquired])
++                .unwrap_or_else(|err| panic!("vkResetFences failed: {err}"));
++            let image = self.images[usize::try_from(image_index).unwrap_or(usize::MAX)];
++
++            let range = vk::ImageSubresourceRange::default()
++                .aspect_mask(vk::ImageAspectFlags::COLOR)
++                .level_count(1)
++                .layer_count(1);
++            self.device
++                .begin_command_buffer(
++                    self.command_buffer,
++                    &vk::CommandBufferBeginInfo::default()
++                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
++                )
++                .unwrap_or_else(|err| panic!("vkBeginCommandBuffer failed: {err}"));
++            self.device.cmd_pipeline_barrier(
++                self.command_buffer,
++                vk::PipelineStageFlags::TOP_OF_PIPE,
++                vk::PipelineStageFlags::TRANSFER,
++                vk::DependencyFlags::empty(),
++                &[],
++                &[],
++                &[vk::ImageMemoryBarrier::default()
++                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++                    .old_layout(vk::ImageLayout::UNDEFINED)
++                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
++                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .image(image)
++                    .subresource_range(range)],
++            );
++            self.device.cmd_copy_buffer_to_image(
++                self.command_buffer,
++                self.buffer,
++                image,
++                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
++                &[vk::BufferImageCopy::default()
++                    .image_subresource(
++                        vk::ImageSubresourceLayers::default()
++                            .aspect_mask(vk::ImageAspectFlags::COLOR)
++                            .layer_count(1),
++                    )
++                    .image_extent(vk::Extent3D {
++                        width: self.extent.width,
++                        height: self.extent.height,
++                        depth: 1,
++                    })],
++            );
++            self.device.cmd_pipeline_barrier(
++                self.command_buffer,
++                vk::PipelineStageFlags::TRANSFER,
++                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
++                vk::DependencyFlags::empty(),
++                &[],
++                &[],
++                &[vk::ImageMemoryBarrier::default()
++                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
++                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
++                    .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
++                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++                    .image(image)
++                    .subresource_range(range)],
++            );
++            self.device
++                .end_command_buffer(self.command_buffer)
++                .unwrap_or_else(|err| panic!("vkEndCommandBuffer failed: {err}"));
++            self.device
++                .queue_submit(
++                    self.queue,
++                    &[vk::SubmitInfo::default()
++                        .command_buffers(&[self.command_buffer])
++                        .signal_semaphores(&[self.rendered])],
++                    self.copied,
++                )
++                .unwrap_or_else(|err| panic!("vkQueueSubmit failed: {err}"));
++            self.swapchain_device
++                .queue_present(
++                    self.queue,
++                    &vk::PresentInfoKHR::default()
++                        .wait_semaphores(&[self.rendered])
++                        .swapchains(&[self.swapchain])
++                        .image_indices(&[image_index]),
++                )
++                .unwrap_or_else(|err| panic!("vkQueuePresentKHR failed: {err}"));
++        }
++    }
++}
++
++impl Drop for Screen {
++    fn drop(&mut self) {
++        // SAFETY: the objects aren't used anymore once the device is idle.
++        unsafe {
++            let _ = self.device.device_wait_idle();
++            self.device.destroy_semaphore(self.rendered, None);
++            self.device.destroy_fence(self.copied, None);
++            self.device.destroy_fence(self.acquired, None);
++            self.device.destroy_command_pool(self.command_pool, None);
++            self.device.destroy_buffer(self.buffer, None);
++            self.device.free_memory(self.memory, None);
++            self.swapchain_device.destroy_swapchain(self.swapchain, None);
++            self.device.destroy_device(None);
++            self.surface_instance.destroy_surface(self.surface, None);
++            self.instance.destroy_instance(None);
++        }
++    }
++}
+diff --git a/third_party/redshirt/include/setjmp.h b/third_party/redshirt/include/setjmp.h
+new file mode 100644
+index 000000000..1264abf99
+--- /dev/null
++++ b/third_party/redshirt/include/setjmp.h
+@@ -0,0 +1,26 @@
++/* Redshirt: replacement for the `setjmp.h` of wasi-libc.
++ *
++ * Real `setjmp` and `longjmp` need the Wasm exception handling proposal, which Redshirt's VM
++ * doesn't implement yet. This header lets code that uses them compile.
++ *
++ * TODO: `setjmp` always returns 0, and `longjmp` aborts the program instead of jumping. FreeType's
++ * rasterizer calls `longjmp` when a glyph needs more memory than its working buffer, so large
++ * glyphs abort the program. Remove this header once the VM supports exception handling.
++ */
++#ifndef REDSHIRT_SETJMP_H
++#define REDSHIRT_SETJMP_H
++
++#include <stdlib.h>
++
++typedef int jmp_buf[1];
++typedef int sigjmp_buf[1];
++
++#define setjmp(env) 0
++#define _setjmp(env) 0
++#define sigsetjmp(env, savemask) 0
++
++static inline _Noreturn void longjmp(jmp_buf env, int val) { (void)env; (void)val; abort(); }
++static inline _Noreturn void _longjmp(jmp_buf env, int val) { (void)env; (void)val; abort(); }
++static inline _Noreturn void siglongjmp(sigjmp_buf env, int val) { (void)env; (void)val; abort(); }
++
++#endif

@@ -1,0 +1,888 @@
+diff -ruN '--exclude=target' a/surfman/build.rs b/surfman/build.rs
+--- a/surfman/build.rs	2027-01-01 10:31:54.708634545 +0000
++++ b/surfman/build.rs	2027-01-01 10:31:54.718401666 +0000
+@@ -16,6 +16,7 @@
+         macos_platform: { target_os = "macos" },
+         ios_platform: { target_os = "ios" },
+         windows_platform: { target_os = "windows" },
++        redshirt_platform: { target_os = "wasi" },
+         apple: { any(target_os = "ios", target_os = "macos") },
+         free_unix: { all(unix, not(apple), not(android_platform), not(target_os = "emscripten"), not(ohos_platform)) },
+ 
+@@ -43,6 +44,7 @@
+         || (target_os == "windows" && cfg!(feature = "sm-angle"))
+         || target_env == "ohos"
+         || target_family.as_ref().is_some_and(|f| f == "unix")
++        || target_os == "wasi"
+     {
+         let mut file = File::create(dest.join("egl_bindings.rs")).unwrap();
+         let registry = Registry::new(Api::Egl, (1, 5), Profile::Core, Fallbacks::All, []);
+diff -ruN '--exclude=target' a/surfman/src/base/egl/device.rs b/surfman/src/base/egl/device.rs
+--- a/surfman/src/base/egl/device.rs	2027-01-01 10:31:54.710347586 +0000
++++ b/surfman/src/base/egl/device.rs	2027-01-01 10:31:54.718925778 +0000
+@@ -2,7 +2,7 @@
+ 
+ use crate::egl::Egl;
+ 
+-#[cfg(not(target_os = "windows"))]
++#[cfg(not(any(target_os = "windows", target_os = "wasi")))]
+ use libc::{dlopen, dlsym, RTLD_LAZY};
+ use std::ffi::{CStr, CString};
+ use std::mem;
+@@ -26,10 +26,15 @@
+ #[cfg(target_env = "ohos")]
+ static EGL_POTENTIAL_SO_NAMES: [&CStr; 1] = [c"libEGL.so"];
+ 
+-#[cfg(not(any(target_os = "windows", target_os = "macos", target_env = "ohos")))]
++#[cfg(not(any(
++    target_os = "windows",
++    target_os = "macos",
++    target_env = "ohos",
++    target_os = "wasi"
++)))]
+ static EGL_POTENTIAL_SO_NAMES: [&CStr; 2] = [c"libEGL.so.1", c"libEGL.so"];
+ 
+-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
++#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "wasi")))]
+ static EGL_LIBRARY: LazyLock<EGLLibraryWrapper> = LazyLock::new(|| {
+     for soname in EGL_POTENTIAL_SO_NAMES {
+         unsafe {
+@@ -44,10 +49,12 @@
+ 
+ #[cfg(target_os = "windows")]
+ struct EGLLibraryWrapper(HMODULE);
+-#[cfg(not(target_os = "windows"))]
++#[cfg(not(any(target_os = "windows", target_os = "wasi")))]
+ struct EGLLibraryWrapper(*mut c_void);
+ 
++#[cfg(not(target_os = "wasi"))]
+ unsafe impl Send for EGLLibraryWrapper {}
++#[cfg(not(target_os = "wasi"))]
+ unsafe impl Sync for EGLLibraryWrapper {}
+ 
+ #[cfg(target_os = "windows")]
+@@ -59,7 +66,18 @@
+     }
+ }
+ 
+-#[cfg(not(target_os = "windows"))]
++// Redshirt: there is no dynamic loading. ANGLE's EGL implementation is linked statically, and its
++// `eglGetProcAddress` also returns the core EGL functions.
++#[cfg(target_os = "wasi")]
++fn get_proc_address(symbol_name: &str) -> *const c_void {
++    unsafe extern "C" {
++        fn eglGetProcAddress(procname: *const std::os::raw::c_char) -> *const c_void;
++    }
++    let symbol_name: CString = CString::new(symbol_name).unwrap();
++    unsafe { eglGetProcAddress(symbol_name.as_ptr()) }
++}
++
++#[cfg(not(any(target_os = "windows", target_os = "wasi")))]
+ fn get_proc_address(symbol_name: &str) -> *const c_void {
+     unsafe {
+         let symbol_name: CString = CString::new(symbol_name).unwrap();
+diff -ruN '--exclude=target' a/surfman/src/base/mod.rs b/surfman/src/base/mod.rs
+--- a/surfman/src/base/mod.rs	2027-01-01 10:31:54.710951713 +0000
++++ b/surfman/src/base/mod.rs	2027-01-01 10:31:54.718869194 +0000
+@@ -1,6 +1,6 @@
+ //! Shared support code that can be used by multiple Surfman backends.
+ 
+-#[cfg(any(android_platform, angle, free_unix, ohos_platform))]
++#[cfg(any(android_platform, angle, free_unix, ohos_platform, redshirt_platform))]
+ pub(crate) mod egl;
+ 
+ #[cfg(macos_platform)]
+diff -ruN '--exclude=target' a/surfman/src/lib.rs b/surfman/src/lib.rs
+--- a/surfman/src/lib.rs	2027-01-01 10:31:54.712610222 +0000
++++ b/surfman/src/lib.rs	2027-01-01 10:31:54.719581025 +0000
+@@ -31,6 +31,8 @@
+ pub mod macros;
+ #[cfg(free_unix)]
+ pub mod mesa_surfaceless;
++#[cfg(redshirt_platform)]
++pub mod redshirt;
+ pub mod multi;
+ mod renderbuffers;
+ mod surface;
+@@ -53,6 +55,8 @@
+ pub use unix as default;
+ #[cfg(wayland_default)]
+ pub use wayland as default;
++#[cfg(redshirt_platform)]
++pub use redshirt as default;
+ #[cfg(all(windows_platform, not(angle_default)))]
+ pub use wgl as default;
+ 
+@@ -79,7 +83,8 @@
+     target_os = "android",
+     target_env = "ohos",
+     all(target_os = "windows", feature = "sm-angle"),
+-    unix
++    unix,
++    target_os = "wasi"
+ ))]
+ #[allow(non_camel_case_types)]
+ #[allow(clippy::all)]
+diff -ruN '--exclude=target' a/surfman/src/redshirt/connection.rs b/surfman/src/redshirt/connection.rs
+--- a/surfman/src/redshirt/connection.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/surfman/src/redshirt/connection.rs	2027-01-01 10:31:54.720356937 +0000
+@@ -0,0 +1,171 @@
++//! Represents a connection to the GPU on Redshirt.
++//!
++//! OpenGL ES is provided by ANGLE, linked statically into the program, which translates it into
++//! Vulkan. ANGLE's Vulkan backend talks to the GPU through Redshirt's `vulkan` interface. There is
++//! no display server: the rendered images are shown by the program itself, through the swapchain
++//! of the `vulkan` interface.
++
++use super::device::{Adapter, Device, NativeDevice};
++use super::surface::NativeWidget;
++use crate::base::egl::device::EGL_FUNCTIONS;
++use crate::egl;
++use crate::egl::types::{EGLAttrib, EGLDisplay};
++use crate::info::GLApi;
++use crate::Error;
++
++use euclid::default::Size2D;
++
++use std::os::raw::c_void;
++use std::sync::Arc;
++
++/// A no-op connection.
++// Values from ANGLE's `EGL/eglext_angle.h`.
++const EGL_PLATFORM_ANGLE_ANGLE: u32 = 0x3202;
++const EGL_PLATFORM_ANGLE_TYPE_ANGLE: u32 = 0x3203;
++const EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE: u32 = 0x3450;
++
++#[derive(Clone)]
++pub struct Connection {
++    pub(crate) native_connection: Arc<NativeConnectionWrapper>,
++}
++
++/// Native connections.
++#[derive(Clone)]
++pub struct NativeConnection(Arc<NativeConnectionWrapper>);
++
++/// Native connections.
++pub struct NativeConnectionWrapper {
++    pub(crate) egl_display: EGLDisplay,
++}
++
++unsafe impl Send for NativeConnectionWrapper {}
++unsafe impl Sync for NativeConnectionWrapper {}
++
++impl Connection {
++    /// Opens a surfaceless Mesa display.
++    #[inline]
++    pub fn new() -> Result<Connection, Error> {
++        unsafe {
++            EGL_FUNCTIONS.with(|egl| {
++                let egl_display_attributes = [
++                    EGL_PLATFORM_ANGLE_TYPE_ANGLE as EGLAttrib,
++                    EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE as EGLAttrib,
++                    egl::NONE as EGLAttrib,
++                ];
++                let egl_display = egl.GetPlatformDisplay(
++                    EGL_PLATFORM_ANGLE_ANGLE,
++                    egl::DEFAULT_DISPLAY as *mut c_void,
++                    egl_display_attributes.as_ptr(),
++                );
++                if egl_display == egl::NO_DISPLAY {
++                    return Err(Error::ConnectionFailed);
++                }
++
++                let (mut egl_major_version, mut egl_minor_version) = (0, 0);
++                let ok =
++                    egl.Initialize(egl_display, &mut egl_major_version, &mut egl_minor_version);
++                if ok == egl::FALSE {
++                    return Err(Error::ConnectionFailed);
++                }
++
++                let native_connection =
++                    NativeConnection(Arc::new(NativeConnectionWrapper { egl_display }));
++
++                Connection::from_native_connection(native_connection)
++            })
++        }
++    }
++
++    /// An alias for `Connection::new()`, present for consistency with other backends.
++    #[inline]
++    pub unsafe fn from_native_connection(
++        native_connection: NativeConnection,
++    ) -> Result<Connection, Error> {
++        Ok(Connection {
++            native_connection: native_connection.0,
++        })
++    }
++
++    /// Returns the underlying native connection.
++    #[inline]
++    pub fn native_connection(&self) -> NativeConnection {
++        NativeConnection(self.native_connection.clone())
++    }
++
++    /// Returns the OpenGL API flavor that this connection supports (OpenGL or OpenGL ES).
++    #[inline]
++    pub fn gl_api(&self) -> GLApi {
++        GLApi::GLES
++    }
++
++    /// Returns the "best" adapter on this system, preferring high-performance hardware adapters.
++    ///
++    /// This is an alias for `Connection::create_hardware_adapter()`.
++    #[inline]
++    pub fn create_adapter(&self) -> Result<Adapter, Error> {
++        self.create_hardware_adapter()
++    }
++
++    /// Returns the "best" adapter on this system, preferring high-performance hardware adapters.
++    ///
++    /// On the OSMesa backend, this returns a software adapter.
++    #[inline]
++    pub fn create_hardware_adapter(&self) -> Result<Adapter, Error> {
++        Ok(Adapter::hardware())
++    }
++
++    /// Returns the "best" adapter on this system, preferring low-power hardware adapters.
++    ///
++    /// On the OSMesa backend, this returns a software adapter.
++    #[inline]
++    pub fn create_low_power_adapter(&self) -> Result<Adapter, Error> {
++        Ok(Adapter::low_power())
++    }
++
++    /// Returns the "best" adapter on this system, preferring software adapters.
++    #[inline]
++    pub fn create_software_adapter(&self) -> Result<Adapter, Error> {
++        Ok(Adapter::software())
++    }
++
++    /// Opens the hardware device corresponding to the given adapter.
++    ///
++    /// Device handles are local to a single thread.
++    #[inline]
++    pub fn create_device(&self, adapter: &Adapter) -> Result<Device, Error> {
++        Device::new(self, adapter)
++    }
++
++    /// An alias for `connection.create_device()` with the default adapter.
++    #[inline]
++    pub unsafe fn create_device_from_native_device(
++        &self,
++        _: NativeDevice,
++    ) -> Result<Device, Error> {
++        Device::new(self, &self.create_adapter()?)
++    }
++
++    /// Opens the display connection corresponding to the given `DisplayHandle`.
++    pub fn from_display_handle(_: raw_window_handle::DisplayHandle) -> Result<Connection, Error> {
++        Err(Error::IncompatibleNativeWidget)
++    }
++
++    /// Create a native widget from a raw pointer
++    pub unsafe fn create_native_widget_from_ptr(
++        &self,
++        _raw: *mut c_void,
++        _size: Size2D<i32>,
++    ) -> NativeWidget {
++        NativeWidget
++    }
++
++    /// Create a native widget type from the given `WindowHandle`.
++    #[inline]
++    pub fn create_native_widget_from_window_handle(
++        &self,
++        _: raw_window_handle::WindowHandle,
++        _size: Size2D<i32>,
++    ) -> Result<NativeWidget, Error> {
++        Err(Error::IncompatibleNativeWidget)
++    }
++}
+diff -ruN '--exclude=target' a/surfman/src/redshirt/context.rs b/surfman/src/redshirt/context.rs
+--- a/surfman/src/redshirt/context.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/surfman/src/redshirt/context.rs	2027-01-01 10:31:54.720378984 +0000
+@@ -0,0 +1,23 @@
++//! OpenGL rendering contexts on surfaceless Mesa.
++
++use crate::base::egl::context::EGLBackedContext;
++pub use crate::base::egl::context::{ContextDescriptor, NativeContext};
++use crate::Gl;
++
++/// Represents an OpenGL rendering context.
++///
++/// A context allows you to issue rendering commands to a surface. When initially created, a
++/// context has no attached surface, so rendering commands will fail or be ignored. Typically, you
++/// attach a surface to the context before rendering.
++///
++/// Contexts take ownership of the surfaces attached to them. In order to mutate a surface in any
++/// way other than rendering to it (e.g. presenting it to a window, which causes a buffer swap), it
++/// must first be detached from its context. Each surface is associated with a single context upon
++/// creation and may not be rendered to from any other context. However, you can wrap a surface in
++/// a surface texture, which allows the surface to be read from another context.
++///
++/// OpenGL objects may not be shared across contexts directly, but surface textures effectively
++/// allow for sharing of texture data. Contexts are local to a single thread and device.
++///
++/// A context must be explicitly destroyed with `destroy_context()`, or a panic will occur.
++pub struct Context(pub(crate) EGLBackedContext, pub(crate) Gl);
+diff -ruN '--exclude=target' a/surfman/src/redshirt/device.rs b/surfman/src/redshirt/device.rs
+--- a/surfman/src/redshirt/device.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/surfman/src/redshirt/device.rs	2027-01-01 10:31:54.720394733 +0000
+@@ -0,0 +1,487 @@
++//! A wrapper around the `EGLDisplay` of ANGLE on Redshirt.
++
++use super::connection::{Connection, NativeConnectionWrapper};
++use super::surface::SurfaceDataGuard;
++use crate::base::egl::context::{self, CurrentContextGuard, EGLBackedContext};
++use crate::base::egl::surface::EGLBackedSurface;
++use crate::context::ContextID;
++use crate::egl;
++use crate::egl::types::EGLint;
++use crate::gl;
++use crate::redshirt::context::{Context, ContextDescriptor, NativeContext};
++use crate::redshirt::surface::{NativeWidget, Surface, SurfaceTexture};
++use crate::{ContextAttributes, Gl, SurfaceInfo};
++use crate::{Error, GLApi, SurfaceAccess, SurfaceType};
++use euclid::default::Size2D;
++use glow::Texture;
++use std::os::raw::c_void;
++use std::sync::Arc;
++
++// FIXME(pcwalton): Is this right, or should it be `TEXTURE_EXTERNAL_OES`?
++const SURFACE_GL_TEXTURE_TARGET: u32 = gl::TEXTURE_2D;
++
++/// Represents a hardware display adapter that can be used for rendering (including the CPU).
++///
++/// Adapters can be sent between threads. To render with an adapter, open a thread-local `Device`.
++#[derive(Clone, Debug)]
++pub enum Adapter {
++    #[doc(hidden)]
++    Hardware,
++    #[doc(hidden)]
++    HardwarePrime,
++    #[doc(hidden)]
++    Software,
++}
++
++impl Adapter {
++    #[inline]
++    pub(crate) fn hardware() -> Adapter {
++        Adapter::HardwarePrime
++    }
++
++    #[inline]
++    pub(crate) fn low_power() -> Adapter {
++        Adapter::Hardware
++    }
++
++    #[inline]
++    pub(crate) fn software() -> Adapter {
++        Adapter::Software
++    }
++
++}
++
++/// A thread-local handle to a device.
++///
++/// Devices contain most of the relevant surface management methods.
++pub struct Device {
++    pub(crate) native_connection: Arc<NativeConnectionWrapper>,
++    pub(crate) adapter: Adapter,
++}
++
++/// Wraps an adapter.
++///
++/// On Wayland, devices and adapters are essentially identical types.
++#[derive(Clone)]
++pub struct NativeDevice {
++    /// The hardware adapter corresponding to this device.
++    pub adapter: Adapter,
++}
++
++impl Device {
++    #[inline]
++    pub(crate) fn new(connection: &Connection, adapter: &Adapter) -> Result<Device, Error> {
++        Ok(Device {
++            native_connection: connection.native_connection.clone(),
++            adapter: (*adapter).clone(),
++        })
++    }
++
++    /// Returns the native device corresponding to this device.
++    ///
++    /// This method is essentially an alias for the `adapter()` method on Mesa, since there is
++    /// no explicit concept of a device on this backend.
++    #[inline]
++    pub fn native_device(&self) -> NativeDevice {
++        NativeDevice {
++            adapter: self.adapter(),
++        }
++    }
++
++    /// Returns the display server connection that this device was created with.
++    #[inline]
++    pub fn connection(&self) -> Connection {
++        Connection {
++            native_connection: self.native_connection.clone(),
++        }
++    }
++
++    /// Returns the adapter that this device was created with.
++    #[inline]
++    pub fn adapter(&self) -> Adapter {
++        self.adapter.clone()
++    }
++
++    /// Returns the OpenGL API flavor that this device supports (OpenGL or OpenGL ES).
++    #[inline]
++    pub fn gl_api(&self) -> GLApi {
++        GLApi::GLES
++    }
++
++    /// Creates a context descriptor with the given attributes.
++    ///
++    /// Context descriptors are local to this device.
++    #[inline]
++    pub fn create_context_descriptor(
++        &self,
++        attributes: &ContextAttributes,
++    ) -> Result<ContextDescriptor, Error> {
++        // Set environment variables as appropriate.
++
++        unsafe {
++            ContextDescriptor::new(
++                self.native_connection.egl_display,
++                attributes,
++                &[
++                    egl::SURFACE_TYPE as EGLint,
++                    egl::PBUFFER_BIT as EGLint,
++                    egl::RENDERABLE_TYPE as EGLint,
++                    egl::OPENGL_ES3_BIT as EGLint,
++                    egl::COLOR_BUFFER_TYPE as EGLint,
++                    egl::RGB_BUFFER as EGLint,
++                ],
++            )
++        }
++    }
++
++    /// Creates a new OpenGL context.
++    ///
++    /// The context initially has no surface attached. Until a surface is bound to it, rendering
++    /// commands will fail or have no effect.
++    #[inline]
++    pub fn create_context(
++        &self,
++        descriptor: &ContextDescriptor,
++        share_with: Option<&Context>,
++    ) -> Result<Context, Error> {
++        unsafe {
++            let context = EGLBackedContext::new(
++                self.native_connection.egl_display,
++                descriptor,
++                share_with.map(|ctx| &ctx.0),
++                self.gl_api(),
++            )?;
++            context.make_current(self.native_connection.egl_display)?;
++            Ok(Context(
++                context,
++                Gl::from_loader_function(context::get_proc_address),
++            ))
++        }
++    }
++
++    /// Wraps an `EGLContext` in a native context and returns it. The context must be current.
++    ///
++    /// The context is not retained, as there is no way to do this in the EGL API. Therefore,
++    /// it is the caller's responsibility to ensure that the returned `Context` object remains
++    /// alive as long as the `EGLContext` is.
++    #[inline]
++    pub unsafe fn create_context_from_native_context(
++        &self,
++        native_context: NativeContext,
++    ) -> Result<Context, Error> {
++        Ok(Context(
++            EGLBackedContext::from_native_context(native_context),
++            Gl::from_loader_function(context::get_proc_address),
++        ))
++    }
++
++    /// Destroys a context.
++    ///
++    /// The context must have been created on this device.
++    pub fn destroy_context(&self, context: &mut Context) -> Result<(), Error> {
++        if let Ok(Some(mut surface)) = self.unbind_surface_from_context(context) {
++            self.destroy_surface(context, &mut surface)?;
++        }
++
++        unsafe {
++            context.0.destroy(self.native_connection.egl_display);
++            Ok(())
++        }
++    }
++
++    /// Given a context, returns its underlying EGL context and attached surfaces.
++    #[inline]
++    pub fn native_context(&self, context: &Context) -> NativeContext {
++        context.0.native_context()
++    }
++
++    /// Returns the descriptor that this context was created with.
++    #[inline]
++    pub fn context_descriptor(&self, context: &Context) -> ContextDescriptor {
++        unsafe {
++            ContextDescriptor::from_egl_context(
++                &context.1,
++                self.native_connection.egl_display,
++                context.0.egl_context,
++            )
++        }
++    }
++
++    /// Makes the context the current OpenGL context for this thread.
++    ///
++    /// After calling this function, it is valid to use OpenGL rendering commands.
++    #[inline]
++    pub fn make_context_current(&self, context: &Context) -> Result<(), Error> {
++        unsafe { context.0.make_current(self.native_connection.egl_display) }
++    }
++
++    /// Removes the current OpenGL context from this thread.
++    ///
++    /// After calling this function, OpenGL rendering commands will fail until a new context is
++    /// made current.
++    #[inline]
++    pub fn make_no_context_current(&self) -> Result<(), Error> {
++        unsafe { context::make_no_context_current(self.native_connection.egl_display) }
++    }
++
++    #[inline]
++    pub(crate) fn temporarily_make_context_current(
++        &self,
++        context: &Context,
++    ) -> Result<CurrentContextGuard, Error> {
++        let guard = CurrentContextGuard::new();
++        self.make_context_current(context)?;
++        Ok(guard)
++    }
++
++    /// Returns the attributes that the context descriptor was created with.
++    #[inline]
++    pub fn context_descriptor_attributes(
++        &self,
++        context_descriptor: &ContextDescriptor,
++    ) -> ContextAttributes {
++        unsafe { context_descriptor.attributes(self.native_connection.egl_display) }
++    }
++
++    /// Fetches the address of an OpenGL function associated with this context.
++    ///
++    /// OpenGL functions are local to a context. You should not use OpenGL functions on one context
++    /// with any other context.
++    ///
++    /// This method is typically used with a function like `gl::load_with()` from the `gl` crate to
++    /// load OpenGL function pointers.
++    #[inline]
++    pub fn get_proc_address(&self, _: &Context, symbol_name: &str) -> *const c_void {
++        context::get_proc_address(symbol_name)
++    }
++
++    /// Attaches a surface to a context for rendering.
++    ///
++    /// This function takes ownership of the surface. The surface must have been created with this
++    /// context, or an `IncompatibleSurface` error is returned.
++    ///
++    /// If this function is called with a surface already bound, a `SurfaceAlreadyBound` error is
++    /// returned. To avoid this error, first unbind the existing surface with
++    /// `unbind_surface_from_context`.
++    ///
++    /// If an error is returned, the surface is returned alongside it.
++    #[inline]
++    pub fn bind_surface_to_context(
++        &self,
++        context: &mut Context,
++        surface: Surface,
++    ) -> Result<(), (Error, Surface)> {
++        unsafe {
++            context
++                .0
++                .bind_surface(self.native_connection.egl_display, surface.0)
++                .map_err(|(err, surface)| (err, Surface(surface)))
++        }
++    }
++
++    /// Removes and returns any attached surface from this context.
++    ///
++    /// Any pending OpenGL commands targeting this surface will be automatically flushed, so the
++    /// surface is safe to read from immediately when this function returns.
++    pub fn unbind_surface_from_context(
++        &self,
++        context: &mut Context,
++    ) -> Result<Option<Surface>, Error> {
++        unsafe {
++            context
++                .0
++                .unbind_surface(&context.1, self.native_connection.egl_display)
++                .map(|maybe_surface| maybe_surface.map(Surface))
++        }
++    }
++
++    /// Displays the contents of the currently bound surface to the screen, if
++    /// it is a widget surface.
++    ///
++    /// Widget surfaces are internally double-buffered, so changes to them don't
++    /// show up in their associated widgets until this method is called.
++    pub fn present_bound_surface(&self, context: &mut Context) -> Result<(), Error> {
++        context
++            .0
++            .present_bound_surface(self.native_connection.egl_display)
++    }
++
++    /// Resizes a widget surface.
++    pub fn resize_bound_surface(
++        &self,
++        context: &mut Context,
++        size: Size2D<i32>,
++    ) -> Result<(), Error> {
++        context.0.resize_bound_surface(size)
++    }
++
++    /// Returns a unique ID representing a context.
++    ///
++    /// This ID is unique to all currently-allocated contexts. If you destroy a context and create
++    /// a new one, the new context might have the same ID as the destroyed one.
++    #[inline]
++    pub fn context_id(&self, context: &Context) -> ContextID {
++        context.0.id
++    }
++
++    /// Returns various information about the surface attached to a context.
++    ///
++    /// This includes, most notably, the OpenGL framebuffer object needed to render to the surface.
++    #[inline]
++    pub fn context_surface_info(&self, context: &Context) -> Result<Option<SurfaceInfo>, Error> {
++        context.0.surface_info()
++    }
++
++    /// Creates either a generic or a widget surface, depending on the supplied surface type.
++    ///
++    /// Only the given context may ever render to the surface, but generic surfaces can be wrapped
++    /// up in a `SurfaceTexture` for reading by other contexts.
++    pub fn create_surface(
++        &self,
++        context: &Context,
++        _: SurfaceAccess,
++        surface_type: SurfaceType<NativeWidget>,
++    ) -> Result<Surface, Error> {
++        match surface_type {
++            SurfaceType::Generic { size } => self.create_generic_surface(context, &size),
++            SurfaceType::Widget { .. } => Err(Error::UnsupportedOnThisPlatform),
++        }
++    }
++
++    fn create_generic_surface(
++        &self,
++        context: &Context,
++        size: &Size2D<i32>,
++    ) -> Result<Surface, Error> {
++        let _guard = self.temporarily_make_context_current(context)?;
++        let context_descriptor = self.context_descriptor(context);
++        let context_attributes = self.context_descriptor_attributes(&context_descriptor);
++
++        Ok(Surface(EGLBackedSurface::new_generic(
++            &context.1,
++            self.native_connection.egl_display,
++            context.0.egl_context,
++            context.0.id,
++            &context_attributes,
++            size,
++        )))
++    }
++
++    /// Creates a surface texture from an existing generic surface for use with the given context.
++    ///
++    /// The surface texture is local to the supplied context and takes ownership of the surface.
++    /// Destroying the surface texture allows you to retrieve the surface again.
++    ///
++    /// *The supplied context does not have to be the same context that the surface is associated
++    /// with.* This allows you to render to a surface in one context and sample from that surface
++    /// in another context.
++    ///
++    /// Calling this method on a widget surface returns a `WidgetAttached` error.
++    pub fn create_surface_texture(
++        &self,
++        context: &mut Context,
++        surface: Surface,
++    ) -> Result<SurfaceTexture, (Error, Surface)> {
++        let _guard = match self.temporarily_make_context_current(context) {
++            Ok(guard) => guard,
++            Err(err) => return Err((err, surface)),
++        };
++
++        match surface.0.to_surface_texture(&context.1) {
++            Ok(surface_texture) => Ok(SurfaceTexture(surface_texture)),
++            Err((err, surface)) => Err((err, Surface(surface))),
++        }
++    }
++
++    /// Destroys a surface.
++    ///
++    /// The supplied context must be the context the surface is associated with, or this returns
++    /// an `IncompatibleSurface` error.
++    ///
++    /// You must explicitly call this method to dispose of a surface. Otherwise, a panic occurs in
++    /// the `drop` method.
++    pub fn destroy_surface(
++        &self,
++        context: &mut Context,
++        surface: &mut Surface,
++    ) -> Result<(), Error> {
++        let egl_display = self.native_connection.egl_display;
++        let window = surface.0.destroy(&context.1, egl_display, context.0.id)?;
++        debug_assert!(window.is_none());
++        Ok(())
++    }
++
++    /// Destroys a surface texture and returns the underlying surface.
++    ///
++    /// The supplied context must be the same context the surface texture was created with, or an
++    /// `IncompatibleSurfaceTexture` error is returned.
++    ///
++    /// All surface textures must be explicitly destroyed with this function, or a panic will
++    /// occur.
++    pub fn destroy_surface_texture(
++        &self,
++        context: &mut Context,
++        surface_texture: SurfaceTexture,
++    ) -> Result<Surface, (Error, SurfaceTexture)> {
++        match self.temporarily_make_context_current(context) {
++            Ok(_guard) => Ok(Surface(surface_texture.0.destroy(&context.1))),
++            Err(err) => Err((err, surface_texture)),
++        }
++    }
++
++    /// Displays the contents of a widget surface on screen.
++    ///
++    /// Widget surfaces are internally double-buffered, so changes to them don't show up in their
++    /// associated widgets until this method is called.
++    ///
++    /// The supplied context must match the context the surface was created with, or an
++    /// `IncompatibleSurface` error is returned.
++    pub fn present_surface(&self, context: &Context, surface: &mut Surface) -> Result<(), Error> {
++        surface
++            .0
++            .present(self.native_connection.egl_display, context.0.egl_context)
++    }
++
++    /// Resizes a widget surface.
++    pub fn resize_surface(
++        &self,
++        _context: &Context,
++        surface: &mut Surface,
++        size: Size2D<i32>,
++    ) -> Result<(), Error> {
++        surface.0.size = size;
++        Ok(())
++    }
++
++    /// Returns a pointer to the underlying surface data for reading or writing by the CPU.
++    #[inline]
++    pub fn lock_surface_data<'s>(&self, _: &'s mut Surface) -> Result<SurfaceDataGuard<'s>, Error> {
++        Err(Error::Unimplemented)
++    }
++
++    /// Returns the OpenGL texture target needed to read from this surface texture.
++    ///
++    /// This will be `GL_TEXTURE_2D` or `GL_TEXTURE_RECTANGLE`, depending on platform.
++    #[inline]
++    pub fn surface_gl_texture_target(&self) -> u32 {
++        SURFACE_GL_TEXTURE_TARGET
++    }
++
++    /// Returns various information about the surface, including the framebuffer object needed to
++    /// render to this surface.
++    ///
++    /// Before rendering to a surface attached to a context, you must call `glBindFramebuffer()`
++    /// on the framebuffer object returned by this function. This framebuffer object may or not be
++    /// 0, the default framebuffer, depending on platform.
++    pub fn surface_info(&self, surface: &Surface) -> SurfaceInfo {
++        surface.0.info()
++    }
++
++    /// Returns the OpenGL texture object containing the contents of this surface.
++    ///
++    /// It is only legal to read from, not write to, this texture object.
++    #[inline]
++    pub fn surface_texture_object(&self, surface_texture: &SurfaceTexture) -> Option<Texture> {
++        surface_texture.0.texture_object
++    }
++}
+diff -ruN '--exclude=target' a/surfman/src/redshirt/mod.rs b/surfman/src/redshirt/mod.rs
+--- a/surfman/src/redshirt/mod.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/surfman/src/redshirt/mod.rs	2027-01-01 10:31:54.720418224 +0000
+@@ -0,0 +1,13 @@
++//! The Mesa "surfaceless" backend, which only supports off-screen surfaces and cannot directly
++//! display surfaces on a screen.
++
++pub mod connection;
++pub mod context;
++pub mod device;
++pub mod surface;
++
++crate::implement_interfaces!();
++
++#[cfg(test)]
++#[path = "../tests.rs"]
++mod tests;
+diff -ruN '--exclude=target' a/surfman/src/redshirt/surface.rs b/surfman/src/redshirt/surface.rs
+--- a/surfman/src/redshirt/surface.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/surfman/src/redshirt/surface.rs	2027-01-01 10:31:54.720431915 +0000
+@@ -0,0 +1,49 @@
++//! surfman/surfman/src/platform/unix/generic/surface.rs
++//!
++//! Wrapper for EGL surfaces on Mesa.
++
++use crate::base::egl::surface::{EGLBackedSurface, EGLSurfaceTexture};
++
++use std::marker::PhantomData;
++
++/// Represents a hardware buffer of pixels that can be rendered to via the CPU or GPU and either
++/// displayed in a native widget or bound to a texture for reading.
++///
++/// Surfaces come in two varieties: generic and widget surfaces. Generic surfaces can be bound to a
++/// texture but cannot be displayed in a widget (without using other APIs such as Core Animation,
++/// DirectComposition, or XPRESENT). Widget surfaces are the opposite: they can be displayed in a
++/// widget but not bound to a texture.
++///
++/// Surfaces are specific to a given context and cannot be rendered to from any context other than
++/// the one they were created with. However, they can be *read* from any context on any thread (as
++/// long as that context shares the same adapter and connection), by wrapping them in a
++/// `SurfaceTexture`.
++///
++/// Depending on the platform, each surface may be internally double-buffered.
++///
++/// Surfaces must be destroyed with the `destroy_surface()` method, or a panic will occur.
++#[derive(Debug)]
++pub struct Surface(pub(crate) EGLBackedSurface);
++
++/// Represents an OpenGL texture that wraps a surface.
++///
++/// Reading from the associated OpenGL texture reads from the surface. It is undefined behavior to
++/// write to such a texture (e.g. by binding it to a framebuffer and rendering to that
++/// framebuffer).
++///
++/// Surface textures are local to a context, but that context does not have to be the same context
++/// as that associated with the underlying surface. The texture must be destroyed with the
++/// `destroy_surface_texture()` method, or a panic will occur.
++#[derive(Debug)]
++pub struct SurfaceTexture(pub(crate) EGLSurfaceTexture);
++
++/// A placeholder wrapper for a native widget.
++#[derive(Clone)]
++pub struct NativeWidget;
++
++unsafe impl Send for Surface {}
++
++/// Represents the CPU view of the pixel data of this surface.
++pub struct SurfaceDataGuard<'a> {
++    phantom: PhantomData<&'a ()>,
++}

@@ -1,0 +1,68 @@
+diff -ruN '--exclude=target' a/wr_glyph_rasterizer/Cargo.toml b/wr_glyph_rasterizer/Cargo.toml
+--- a/wr_glyph_rasterizer/Cargo.toml	2027-01-01 10:31:54.749773447 +0000
++++ b/wr_glyph_rasterizer/Cargo.toml	2027-01-01 10:31:54.752834171 +0000
+@@ -121,11 +121,11 @@
+ [dev-dependencies.winit]
+ version = "0.30"
+ 
+-[target.'cfg(any(target_os = "android", all(unix, not(any(target_os = "macos", target_os = "ios")))))'.dependencies.freetype]
++[target.'cfg(any(target_os = "android", all(any(unix, target_os = "wasi"), not(any(target_os = "macos", target_os = "ios")))))'.dependencies.freetype]
+ version = "0.8"
+ default-features = false
+ 
+-[target.'cfg(any(target_os = "android", all(unix, not(any(target_os = "macos", target_os = "ios")))))'.dependencies.libc]
++[target.'cfg(any(target_os = "android", all(any(unix, target_os = "wasi"), not(any(target_os = "macos", target_os = "ios")))))'.dependencies.libc]
+ version = "0.2"
+ 
+ [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.core-foundation]
+diff -ruN '--exclude=target' a/wr_glyph_rasterizer/src/lib.rs b/wr_glyph_rasterizer/src/lib.rs
+--- a/wr_glyph_rasterizer/src/lib.rs	2027-01-01 10:31:54.750371074 +0000
++++ b/wr_glyph_rasterizer/src/lib.rs	2027-01-01 10:31:54.753211638 +0000
+@@ -41,7 +41,7 @@
+ pub mod platform {
+     #[cfg(any(target_os = "macos", target_os = "ios"))]
+     pub use crate::platform::macos::font;
+-    #[cfg(any(target_os = "android", all(unix, not(any(target_os = "ios", target_os = "macos")))))]
++    #[cfg(any(target_os = "android", all(any(unix, target_os = "wasi"), not(any(target_os = "ios", target_os = "macos")))))]
+     pub use crate::platform::unix::font;
+     #[cfg(target_os = "windows")]
+     pub use crate::platform::windows::font;
+@@ -50,7 +50,7 @@
+     pub mod macos {
+         pub mod font;
+     }
+-    #[cfg(any(target_os = "android", all(unix, not(any(target_os = "macos", target_os = "ios")))))]
++    #[cfg(any(target_os = "android", all(any(unix, target_os = "wasi"), not(any(target_os = "macos", target_os = "ios")))))]
+     pub mod unix {
+         pub mod font;
+     }
+diff -ruN '--exclude=target' a/wr_glyph_rasterizer/src/platform/unix/font.rs b/wr_glyph_rasterizer/src/platform/unix/font.rs
+--- a/wr_glyph_rasterizer/src/platform/unix/font.rs	2027-01-01 10:31:54.750608872 +0000
++++ b/wr_glyph_rasterizer/src/platform/unix/font.rs	2027-01-01 10:31:54.753060580 +0000
+@@ -26,7 +26,7 @@
+ use crate::rasterizer::{FontInstance, GlyphFormat, GlyphKey};
+ use crate::rasterizer::{GlyphRasterError, GlyphRasterResult, RasterizedGlyph};
+ use crate::types::FastHashMap;
+-#[cfg(any(not(any(target_os = "android", target_env = "ohos")), feature = "dynamic_freetype"))]
++#[cfg(any(not(any(target_os = "android", target_env = "ohos", target_os = "wasi")), feature = "dynamic_freetype"))]
+ use libc::{dlsym, RTLD_DEFAULT};
+ use libc::free;
+ use std::{cmp, mem, ptr, slice};
+@@ -76,7 +76,7 @@
+ }
+ 
+ // Use dlsym to check for symbols. If not available. just return an unimplemented error.
+-#[cfg(any(not(any(target_os = "android", target_env = "ohos")), feature = "dynamic_freetype"))]
++#[cfg(any(not(any(target_os = "android", target_env = "ohos", target_os = "wasi")), feature = "dynamic_freetype"))]
+ macro_rules! ft_dyn_fn {
+     ($func_name:ident($($arg_name:ident:$arg_type:ty),*) -> FT_Error) => {
+         #[allow(non_snake_case)]
+@@ -99,7 +99,7 @@
+ }
+ 
+ // On Android and OHOS, just statically link in the symbols...
+-#[cfg(all(any(target_os = "android", target_env = "ohos"), not(feature = "dynamic_freetype")))]
++#[cfg(all(any(target_os = "android", target_env = "ohos", target_os = "wasi"), not(feature = "dynamic_freetype")))]
+ macro_rules! ft_dyn_fn {
+     ($($proto:tt)+) => { extern "C" { fn $($proto)+; } }
+ }

@@ -1,0 +1,56 @@
+diff -ruN '--exclude=target' a/async-tungstenite/src/tokio.rs b/async-tungstenite/src/tokio.rs
+--- a/async-tungstenite/src/tokio.rs	2027-01-01 10:31:53.120993874 +0000
++++ b/async-tungstenite/src/tokio.rs	2027-01-01 10:31:53.125695304 +0000
+@@ -1,13 +1,17 @@
+ //! `tokio` integration.
+ use tungstenite::client::IntoClientRequest;
+-use tungstenite::handshake::client::{Request, Response};
++#[cfg(not(target_os = "wasi"))]
++use tungstenite::handshake::client::Request;
++use tungstenite::handshake::client::Response;
+ use tungstenite::handshake::server::{Callback, NoCallback};
+ use tungstenite::protocol::WebSocketConfig;
+ use tungstenite::Error;
+ 
+ use tokio::net::TcpStream;
+ 
+-use super::{domain, port, WebSocketStream};
++#[cfg(not(target_os = "wasi"))]
++use super::{domain, port};
++use super::WebSocketStream;
+ 
+ use futures_io::{AsyncRead, AsyncWrite};
+ 
+@@ -367,6 +371,7 @@
+ /// let (stream, response) = connect_async(request).await.unwrap();
+ /// # }
+ /// ```
++#[cfg(not(target_os = "wasi"))]
+ pub async fn connect_async<R>(
+     request: R,
+ ) -> Result<(WebSocketStream<ConnectStream>, Response), Error>
+@@ -377,6 +382,8 @@
+ }
+ 
+ /// Connect to a given URL with a given WebSocket configuration.
++// Redshirt: WASI has no way to open connections.
++#[cfg(not(target_os = "wasi"))]
+ pub async fn connect_async_with_config<R>(
+     request: R,
+     config: Option<WebSocketConfig>,
+@@ -404,6 +411,7 @@
+     feature = "tokio-openssl"
+ ))]
+ /// Connect to a given URL using the provided TLS connector.
++#[cfg(not(target_os = "wasi"))]
+ pub async fn connect_async_with_tls_connector<R>(
+     request: R,
+     connector: Option<Connector>,
+@@ -424,6 +432,7 @@
+     feature = "tokio-openssl"
+ ))]
+ /// Connect to a given URL using the provided TLS connector.
++#[cfg(not(target_os = "wasi"))]
+ pub async fn connect_async_with_tls_connector_and_config<R>(
+     request: R,
+     connector: Option<Connector>,

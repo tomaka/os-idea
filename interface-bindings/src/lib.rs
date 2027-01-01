@@ -388,6 +388,56 @@ fn generate(
         }
     }
 
+    // Functions that send messages that are already encoded, for programs that build messages
+    // piece by piece.
+    if with_emit_functions {
+        for name in ["emit_encoded_request_with_id", "emit_encoded_notification"] {
+            if !emit_function_names.insert(name.to_owned()) {
+                return Err(format!("a message generates a function named `{name}`"));
+            }
+        }
+        emit_functions.push(quote! {
+            /// Sends a request whose CBOR encoding is `encoded`. The response is received the
+            /// same way as for the other `emit_*_with_id` functions.
+            ///
+            /// If `encoded` isn't a valid request of the interface, what happens depends on the
+            /// program that handles the interface.
+            pub fn emit_encoded_request_with_id(id: u32, encoded: &[u8]) {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    // SAFETY: the pointer and length designate a valid buffer, alive for the
+                    // entire duration of the call.
+                    unsafe { __ffi::request(id, encoded.as_ptr(), encoded.len()) };
+                }
+
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = (id, encoded);
+                    panic!("emitting messages is only supported on Wasm")
+                }
+            }
+
+            /// Sends a notification whose CBOR encoding is `encoded`.
+            ///
+            /// If `encoded` isn't a valid notification of the interface, what happens depends on
+            /// the program that handles the interface.
+            pub fn emit_encoded_notification(encoded: &[u8]) {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    // SAFETY: the pointer and length designate a valid buffer, alive for the
+                    // entire duration of the call.
+                    unsafe { __ffi::notification(encoded.as_ptr(), encoded.len()) };
+                }
+
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = encoded;
+                    panic!("emitting messages is only supported on Wasm")
+                }
+            }
+        });
+    }
+
     let items = generator.items;
     let content = quote! {
         /// Error that can happen when decoding a value from CBOR.

@@ -1,0 +1,38 @@
+diff -ruN '--exclude=target' a/mozjs_sys/build.rs b/mozjs_sys/build.rs
+--- a/mozjs_sys/build.rs	2027-01-01 10:31:53.216503088 +0000
++++ b/mozjs_sys/build.rs	2027-01-01 10:31:53.947967840 +0000
+@@ -590,9 +590,13 @@
+             // like looking at other `<VAR>_<target>` variables (if the cargo target
+             // doesn't match `-wasip1`).
+             // Someone familiar with wasi should look into this.
+-            builder
+-                .flag("--target=wasm32-wasip1")
+-                .flag_if_supported("-fvisibility=default");
++            // Redshirt: `wasm32-wasip1-threads` needs the atomics and bulk memory features.
++            if target_triple.contains("threads") {
++                builder.flag("--target=wasm32-wasip1-threads").flag("-pthread");
++            } else {
++                builder.flag("--target=wasm32-wasip1");
++            }
++            builder.flag_if_supported("-fvisibility=default");
+         }
+     }
+ 
+diff -ruN '--exclude=target' a/mozjs_sys/makefile.cargo b/mozjs_sys/makefile.cargo
+--- a/mozjs_sys/makefile.cargo	2027-01-01 10:31:53.216552948 +0000
++++ b/mozjs_sys/makefile.cargo	2027-01-01 10:31:53.947995693 +0000
+@@ -98,6 +98,14 @@
+         ifeq (,$(WASI_SDK_PATH))
+             $(error WASI_SDK_PATH environment variable must be set when building for wasm32)
+         endif
++        # Redshirt: SpiderMonkey's `config.sub` doesn't know `wasm32-wasip1-threads`. It is built
++        # as `wasm32-wasi`, with the atomics and bulk memory features needed to link it into a
++        # program that uses threads.
++        ifneq (,$(findstring -threads,$(TARGET)))
++            TARGET = wasm32-wasi
++            CFLAGS += -pthread
++            CXXFLAGS += -pthread
++        endif
+         WASI_SYSROOT = $(WASI_SDK_PATH)/share/wasi-sysroot
+         CC = $(WASI_SDK_PATH)/bin/clang
+         CPP = $(WASI_SDK_PATH)/bin/clang -E
