@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "blitz-browser",
+    "cache-prefix-wrapper",
     "compositor",
     "doom",
     "filesystem-coordinator",

@@ -68,6 +68,7 @@ pub fn build_wasm_programs_unordered(
     // TODO: list the members of the workspace instead of hardcoding them?
     let programs = [
         "blitz-browser",
+        "cache-prefix-wrapper",
         "doom",
         "filesystem-coordinator",
         "http3-test",
@@ -100,6 +101,9 @@ pub fn build_wasm_programs_unordered(
         let args = if program_name == "filesystem-coordinator" {
             // Uses the `/storage` directory of the `storage` partition. The cache uses at most 128 MiB.
             vec![program_name, &*storage_volume_id, "storage", "134217728"]
+        } else if program_name == "cache-prefix-wrapper" {
+            // `init` is its only user, and stores the programs that it has compiled.
+            vec![program_name, "compilation-artifact-"]
         } else if program_name == "compositor" {
             core::iter::once(program_name)
                 .chain(menu.iter().map(String::as_str))
