@@ -1312,12 +1312,245 @@ index 000000000..14d89f82b
 +servo = { workspace = true, features = ["bundled"], default-features = false }
 +servo-default-resources = { workspace = true }
 +url = { workspace = true }
+diff --git a/ports/redshirt/src/input.rs b/ports/redshirt/src/input.rs
+new file mode 100644
+index 000000000..fccaff8c3
+--- /dev/null
++++ b/ports/redshirt/src/input.rs
+@@ -0,0 +1,227 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Receives the events of the keyboard and the pointer through the `input` interface, and converts
++//! them to events of Servo.
++
++use std::collections::BTreeSet;
++use std::sync::mpsc;
++
++use servo::{
++    Code, DevicePoint, InputEvent, Key, KeyState, KeyboardEvent, Location, Modifiers,
++    MouseButton, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent,
++    NamedKey, WheelDelta, WheelEvent, WheelMode,
++};
++
++mod bindings {
++    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/input.cddl");
++}
++
++use bindings::input;
++
++/// Starts a thread that waits for the events of the `input` interface, and sends the equivalent
++/// events of Servo to the returned channel. The thread stops if the handler of the interface
++/// terminates, or if the channel is closed.
++pub fn spawn() -> mpsc::Receiver<InputEvent> {
++    let (sender, receiver) = mpsc::channel();
++    std::thread::spawn(move || {
++        // Keys that are pressed.
++        let mut pressed_keys = BTreeSet::<u32>::new();
++        // Position of the pointer, or `None` if the program doesn't have it.
++        let mut pointer = None::<DevicePoint>;
++        loop {
++            let id = kernel_bindings::RequestId::allocate();
++            input::emit_next_events_request_with_id(id.get(), &input::NextEventsRequest { tag: () });
++            let Ok(response) = kernel_bindings::next_response(id.get()) else {
++                return;
++            };
++            let Ok(response) = input::NextEventsResponse::decode(&response) else {
++                return;
++            };
++            for event in response.events {
++                let modifiers = pressed_keys
++                    .iter()
++                    .map(|key| match key {
++                        0x700e0 | 0x700e4 => Modifiers::CONTROL,
++                        0x700e1 | 0x700e5 => Modifiers::SHIFT,
++                        0x700e2 | 0x700e6 => Modifiers::ALT,
++                        0x700e3 | 0x700e7 => Modifiers::META,
++                        _ => Modifiers::empty(),
++                    })
++                    .fold(Modifiers::empty(), |modifiers, modifier| modifiers | modifier);
++                let events = match event.details {
++                    input::EventDetails::KeyboardGained(event) => {
++                        pressed_keys = event
++                            .pressed_keys
++                            .into_iter()
++                            .map(|key| key.0)
++                            .collect::<BTreeSet<_>>();
++                        Vec::new()
++                    },
++                    input::EventDetails::KeyboardLost(_) => {
++                        pressed_keys.clear();
++                        Vec::new()
++                    },
++                    input::EventDetails::KeyPressed(input::KeyPressed { key, symbol, .. }) |
++                    input::EventDetails::KeyRepeated(input::KeyRepeated { key, symbol, .. }) => {
++                        let repeat = !pressed_keys.insert(key.0);
++                        match named_key(key.0) {
++                            Some(named) => vec![keyboard_event(KeyState::Down, Key::Named(named), modifiers, repeat)],
++                            // Keys that produce some text are reported through `text-entered`,
++                            // except for keyboard shortcuts.
++                            None if !symbol.is_empty() &&
++                                modifiers.intersects(
++                                    Modifiers::CONTROL | Modifiers::ALT | Modifiers::META,
++                                ) =>
++                            {
++                                let key = Key::Character(symbol.to_owned());
++                                vec![
++                                    keyboard_event(KeyState::Down, key.clone(), modifiers, repeat),
++                                    keyboard_event(KeyState::Up, key, modifiers, false),
++                                ]
++                            },
++                            None => Vec::new(),
++                        }
++                    },
++                    input::EventDetails::KeyReleased(event) => {
++                        pressed_keys.remove(&event.key.0);
++                        match named_key(event.key.0) {
++                            Some(named) => vec![keyboard_event(KeyState::Up, Key::Named(named), modifiers, false)],
++                            None => Vec::new(),
++                        }
++                    },
++                    input::EventDetails::TextEntered(event) => {
++                        let key = Key::Character(event.text.to_owned());
++                        vec![
++                            keyboard_event(KeyState::Down, key.clone(), modifiers, false),
++                            keyboard_event(KeyState::Up, key, modifiers, false),
++                        ]
++                    },
++                    input::EventDetails::PointerGained(event) => {
++                        // There is a single display, so `event.display` isn't useful.
++                        let point = DevicePoint::new(event.position.x, event.position.y);
++                        pointer = Some(point);
++                        vec![InputEvent::MouseMove(MouseMoveEvent::new(point.into()))]
++                    },
++                    input::EventDetails::PointerLost(_) => {
++                        pointer = None;
++                        vec![InputEvent::MouseLeftViewport(MouseLeftViewportEvent::default())]
++                    },
++                    input::EventDetails::PointerMoved(event) => {
++                        let point = DevicePoint::new(event.position.x, event.position.y);
++                        pointer = Some(point);
++                        vec![InputEvent::MouseMove(MouseMoveEvent::new(point.into()))]
++                    },
++                    input::EventDetails::PointerButtonPressed(event) => {
++                        mouse_button_event(MouseButtonAction::Down, event.button.0, pointer)
++                    },
++                    input::EventDetails::PointerButtonReleased(event) => {
++                        mouse_button_event(MouseButtonAction::Up, event.button.0, pointer)
++                    },
++                    input::EventDetails::WheelScrolled(event) => pointer
++                        .map(|point| {
++                            // Servo's deltas are towards the left and the top of the content.
++                            InputEvent::Wheel(WheelEvent::new(
++                                WheelDelta {
++                                    x: -f64::from(event.delta_x),
++                                    y: -f64::from(event.delta_y),
++                                    z: 0.0,
++                                    mode: WheelMode::DeltaLine,
++                                },
++                                point.into(),
++                                modifiers,
++                            ))
++                        })
++                        .into_iter()
++                        .collect::<Vec<_>>(),
++                };
++                for event in events {
++                    if sender.send(event).is_err() {
++                        return;
++                    }
++                }
++            }
++        }
++    });
++    receiver
++}
++
++/// Builds the event of a button of the pointer, whose number is a usage of the HID specification.
++/// Returns nothing if the program doesn't have the pointer.
++fn mouse_button_event(
++    action: MouseButtonAction,
++    button: u64,
++    pointer: Option<DevicePoint>,
++) -> Vec<InputEvent> {
++    let button = match button {
++        1 => MouseButton::Primary,
++        2 => MouseButton::Secondary,
++        3 => MouseButton::Auxiliary,
++        4 => MouseButton::Back,
++        5 => MouseButton::Forward,
++        other => MouseButton::Other(u16::try_from(other).unwrap_or(u16::MAX)),
++    };
++    pointer
++        .map(|point| InputEvent::MouseButton(MouseButtonEvent::new(action, button, point.into())))
++        .into_iter()
++        .collect::<Vec<_>>()
++}
++
++/// Builds a keyboard event.
++fn keyboard_event(state: KeyState, key: Key, modifiers: Modifiers, repeat: bool) -> InputEvent {
++    InputEvent::Keyboard(KeyboardEvent::new_without_event(
++        state,
++        key,
++        Code::Unidentified,
++        Location::Standard,
++        modifiers,
++        repeat,
++        false,
++    ))
++}
++
++/// Returns the key that doesn't produce any text that corresponds to a key of the `input` interface,
++/// or `None` if the key produces some text or isn't known.
++fn named_key(key: u32) -> Option<NamedKey> {
++    Some(match key {
++        0x70028 | 0x70058 => NamedKey::Enter,
++        0x70029 => NamedKey::Escape,
++        0x7002a => NamedKey::Backspace,
++        0x7002b => NamedKey::Tab,
++        0x7003a..=0x70045 => {
++            let Ok(index) = usize::try_from(key - 0x7003a) else {
++                unreachable!()
++            };
++            [
++                NamedKey::F1,
++                NamedKey::F2,
++                NamedKey::F3,
++                NamedKey::F4,
++                NamedKey::F5,
++                NamedKey::F6,
++                NamedKey::F7,
++                NamedKey::F8,
++                NamedKey::F9,
++                NamedKey::F10,
++                NamedKey::F11,
++                NamedKey::F12,
++            ][index]
++        },
++        0x70049 => NamedKey::Insert,
++        0x7004a => NamedKey::Home,
++        0x7004b => NamedKey::PageUp,
++        0x7004c => NamedKey::Delete,
++        0x7004d => NamedKey::End,
++        0x7004e => NamedKey::PageDown,
++        0x7004f => NamedKey::ArrowRight,
++        0x70050 => NamedKey::ArrowLeft,
++        0x70051 => NamedKey::ArrowDown,
++        0x70052 => NamedKey::ArrowUp,
++        0x700e0 | 0x700e4 => NamedKey::Control,
++        0x700e1 | 0x700e5 => NamedKey::Shift,
++        0x700e2 | 0x700e6 => NamedKey::Alt,
++        0x700e3 | 0x700e7 => NamedKey::Meta,
++        _ => return None,
++    })
++}
 diff --git a/ports/redshirt/src/main.rs b/ports/redshirt/src/main.rs
 new file mode 100644
-index 000000000..8cf26a7b0
+index 000000000..e4f74e83f
 --- /dev/null
 +++ b/ports/redshirt/src/main.rs
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,266 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -1333,8 +1566,7 @@ index 000000000..8cf26a7b0
 +//! The page is shown on the preferred display of the `vulkan` interface, which is a window when the
 +//! program is started by the compositor. With the `--screenshot` argument, the program instead
 +//! sends an image of the page through the `test` interface once the page has loaded, then exits.
-+//!
-+//! TODO: handle the mouse and the keyboard.
++//! The events of the keyboard and the pointer are received through the `input` interface.
 +
 +// Provides the `vk*` functions that ANGLE uses.
 +extern crate vulkan;
@@ -1350,6 +1582,7 @@ index 000000000..8cf26a7b0
 +    WebViewBuilder, WebViewDelegate,
 +};
 +
++mod input;
 +mod screen;
 +
 +mod bindings {
@@ -1517,7 +1750,11 @@ index 000000000..8cf26a7b0
 +        };
 +        let rectangle =
 +            servo::DeviceIntRect::from_size(servo::DeviceIntSize::new(rectangle_width, rectangle_height));
++        let input_events = input::spawn();
 +        loop {
++            for event in input_events.try_iter() {
++                webview.notify_input_event(event);
++            }
 +            servo.spin_event_loop();
 +            if new_frame.replace(false) {
 +                match rendering_context.read_to_image(rectangle) {
