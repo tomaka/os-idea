@@ -2,7 +2,7 @@
 ; node by itself, and runs at most one node at a time.
 ;
 ; The node is identified towards the rest of the network by the public key of the machine, as returned
-; by the `machine-id` interface. This is why there can't be multiple ones.
+; by the `machine-id-public` interface. This is why there can't be multiple ones.
 ;
 ; Every message and every response starts with a tag that identifies its type. Tags are unique
 ; across the whole interface.

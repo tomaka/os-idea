@@ -17,6 +17,10 @@
 //! interface through a second external program, as the two handlers aren't ready at the same
 //! time.
 //!
+//! Before starting anything else, `init` asks for the public key of the machine through the
+//! `machine-id-public` interface. The interfaces implemented by `init` only accept to be used for
+//! this machine, and the other programs can thus rely on it being known.
+//!
 //! As the entries of a program disappear from the cache when it terminates, and as `init` only terminates
 //! when the system stops, all the programs are compiled again after a reboot.
 //!
@@ -57,6 +61,14 @@ mod cache_bindings {
 
 use cache_bindings::cache;
 
+mod machine_id_bindings {
+    interface_bindings::interface_bindings_definitions_only!(
+        "../interfaces/machine-id-public.cddl"
+    );
+}
+
+use machine_id_bindings::machine_id_public;
+
 /// Programs started by `init`, and state of the native implementation of the `executor` interface.
 pub struct Programs {
     /// Public key of `init`, that all the native interfaces have been registered with in the
@@ -67,6 +79,8 @@ pub struct Programs {
     /// Programs of the document. Each program is found after all the programs that handle the
     /// interfaces that it uses. The requests that start them have their index as identifier.
     startup_programs: Vec<StartupProgram>,
+    /// Identity of the machine.
+    machine_id: MachineId,
     /// Program to use as the handler of the `content-address-fetch` interface. `None` if the
     /// document doesn't designate any, or once an attempt has been made at setting it.
     pending_fetch_handler: Option<PendingHandler>,
@@ -78,7 +92,8 @@ pub struct Programs {
     /// [`ExecutorInterface::next_program_to_fetch`]. For each of them, exactly one request that has
     /// this identifier has been sent to the handler and hasn't been answered yet.
     fetches: BTreeMap<u32, Fetch>,
-    /// Public key of the external program that uses the `cache` interface.
+    /// Public key of the external program that uses the `machine-id-public` interface as long as
+    /// [`Programs::machine_id`] is [`MachineId::Pending`], then the `cache` interface.
     cache_user_public_key: [u8; 32],
     /// Secret key passed to the `compiler` module.
     artifacts_key: [u8; 32],
@@ -120,7 +135,30 @@ enum StartupProgramState {
     Failed,
 }
 
+/// See [`Programs::machine_id`].
+enum MachineId {
+    /// The public key isn't known yet. Until then, only the programs of the handler, and the ones that
+    /// handle the interfaces that they use, are started.
+    // TODO: if the handler never answers, or if one of these programs isn't on the boot disk, the other
+    // programs never start
+    Pending {
+        /// Program to use as the handler of the `machine-id-public` interface.
+        handler: PendingHandler,
+        /// `true` if the public key has been asked for. In that case, an external program whose public
+        /// key is [`Programs::cache_user_public_key`] is registered in the executor and has sent
+        /// exactly one request, which hasn't been answered yet.
+        requested: bool,
+    },
+    /// Public key of the machine, or `None` if the document doesn't designate any program or if this
+    /// program can't be used.
+    Done(Option<[u8; 32]>),
+}
+
 /// See [`Programs::artifacts_cache`].
+// TODO: the content of the cache must be much better isolated from the other programs. It is sensitive, as
+// a modified artifact that gets used gives control of the whole machine, and as artifacts can contain
+// secrets, such as the private key embedded in `machine-id`. Right now it is only protected by
+// `artifacts_key`, which detects the modifications but doesn't hide anything
 enum ArtifactsCache {
     /// The document doesn't designate any program, or this program can't be used or has terminated.
     Unavailable,
@@ -133,7 +171,7 @@ enum ArtifactsCache {
         artifacts: Vec<NewArtifact>,
     },
     /// An external program whose public key is [`Programs::cache_user_public_key`] is registered
-    /// in the executor and uses the `cache` interface.
+    /// in the executor and uses the `cache` interface. The public key of the machine is known.
     Ready,
 }
 
@@ -146,8 +184,8 @@ enum CacheRequest {
     Set,
 }
 
-/// Program of the document that `init` uses once it is ready. See [`Programs::pending_fetch_handler`]
-/// and [`ArtifactsCache::Pending`].
+/// Program of the document that `init` uses once it is ready. See [`MachineId::Pending`],
+/// [`Programs::pending_fetch_handler`], and [`ArtifactsCache::Pending`].
 struct PendingHandler {
     /// Index of the program in [`Programs::startup_programs`].
     program: usize,
@@ -218,6 +256,13 @@ impl Programs {
                     state: StartupProgramState::WaitingForHandlers,
                 })
                 .collect::<Vec<_>>(),
+            machine_id: match &document.machine_id_handler {
+                Some(program) => MachineId::Pending {
+                    handler: PendingHandler::new(program, &indices),
+                    requested: false,
+                },
+                None => MachineId::Done(None),
+            },
             pending_fetch_handler: document
                 .programs_fetch_handler
                 .as_ref()
@@ -236,6 +281,19 @@ impl Programs {
             cache_requests: BTreeMap::new(),
             next_cache_request_id: 0,
             programs_to_prepare: VecDeque::new(),
+        }
+    }
+
+    /// Returns the public key of the machine, as returned by the handler of the `machine-id-public`
+    /// interface.
+    ///
+    /// Returns `None` if it isn't known, or isn't known yet. In the latter case, the only programs that
+    /// are running are the ones necessary to obtain it.
+    #[inline]
+    pub fn machine_public_key(&self) -> Option<&[u8; 32]> {
+        match &self.machine_id {
+            MachineId::Done(public_key) => public_key.as_ref(),
+            MachineId::Pending { .. } => None,
         }
     }
 
@@ -263,8 +321,71 @@ impl Programs {
     /// ones that use it as a handler.
     pub fn make_progress(&mut self, executor: &executor::Executor<Mmap, Mmap, Mmap>) {
         // A program is always found after its handlers.
-        for index in 0..self.startup_programs.len() {
-            let program = &self.startup_programs[index];
+        // The last iteration only checks whether the public key of the machine can be asked for, as
+        // programs might have failed during the previous ones.
+        for index in 0..=self.startup_programs.len() {
+            if let MachineId::Pending {
+                handler,
+                requested: requested @ false,
+            } = &mut self.machine_id
+            {
+                match handler.state(&self.startup_programs) {
+                    StartupProgramState::Started(public_key) => {
+                        match executor.register_external_program(
+                            self.cache_user_public_key,
+                            [(machine_id_public::HASH, public_key)],
+                        ) {
+                            Ok(()) => {
+                                let mut message = Vec::new();
+                                machine_id_public::PublicKeyRequest { tag: () }
+                                    .encode_into(|bytes| message.extend_from_slice(bytes));
+                                executor
+                                    .send_external_message(
+                                        None,
+                                        program_mailbox::Delivery {
+                                            sender_public_key: &self.cache_user_public_key,
+                                            kind: program_mailbox::DeliveryKind::Request {
+                                                interface: machine_id_public::HASH,
+                                                id: 0,
+                                            },
+                                            message: &message,
+                                        },
+                                    )
+                                    .unwrap_or_else(|_| unreachable!());
+                                *requested = true;
+                            }
+                            // Happens if the program has terminated.
+                            Err(err) => {
+                                println!(
+                                    "The public key of the machine can't be obtained from `{}`: {err}",
+                                    self.startup_programs[handler.program].name
+                                );
+                                self.machine_id = MachineId::Done(None);
+                            }
+                        }
+                    }
+                    StartupProgramState::Failed => {
+                        println!(
+                            "The public key of the machine is unknown, as `{}` or a program that it \
+                             needs has failed to start",
+                            self.startup_programs[handler.program].name
+                        );
+                        self.machine_id = MachineId::Done(None);
+                    }
+                    StartupProgramState::WaitingForHandlers | StartupProgramState::Starting => {}
+                }
+            }
+
+            // The programs necessary to obtain the public key are found before all the other ones.
+            if let MachineId::Pending { handler, .. } = &self.machine_id
+                && index > handler.program
+                && handler.after.iter().all(|after| index > *after)
+            {
+                break;
+            }
+            let Some(program) = self.startup_programs.get(index) else {
+                break;
+            };
             if program.state != StartupProgramState::WaitingForHandlers {
                 continue;
             }
@@ -351,8 +472,16 @@ impl Programs {
             }
         }
 
-        if let ArtifactsCache::Pending { handler, artifacts } = &mut self.artifacts_cache {
+        if let MachineId::Done(machine_public_key) = &self.machine_id
+            && let ArtifactsCache::Pending { handler, artifacts } = &mut self.artifacts_cache
+        {
             match handler.state(&self.startup_programs) {
+                StartupProgramState::Started(_) if machine_public_key.is_none() => {
+                    println!(
+                        "Compiled programs can't be stored, as the public key of the machine is unknown"
+                    );
+                    self.artifacts_cache = ArtifactsCache::Unavailable;
+                }
                 StartupProgramState::Started(public_key) => {
                     match executor.register_external_program(
                         self.cache_user_public_key,
@@ -411,6 +540,9 @@ impl Programs {
                     let mut request = Vec::new();
                     cache::GetRequest {
                         tag: (),
+                        machine_public_key: *self
+                            .machine_public_key()
+                            .unwrap_or_else(|| unreachable!()),
                         key: &program.hash,
                     }
                     .encode_into(|bytes| request.extend_from_slice(bytes));
@@ -504,6 +636,27 @@ impl Programs {
             while let Some(message) = executor.next_external_message(public_key) {
                 // The executor always returns valid messages.
                 let message = program_mailbox::decode(&message).unwrap_or_else(|_| unreachable!());
+                if let MachineId::Pending { handler, .. } = &self.machine_id {
+                    // There is only one request. Its response is the only possible message.
+                    let machine_public_key = match message.kind {
+                        program_mailbox::DeliveryKind::Response { .. } => {
+                            machine_id_public::PublicKeyResponse::decode(message.message)
+                                .ok()
+                                .map(|response| response.public_key)
+                        }
+                        _ => None,
+                    };
+                    if machine_public_key.is_none() {
+                        println!(
+                            "`{}` has failed to return the public key of the machine",
+                            self.startup_programs[handler.program].name
+                        );
+                    }
+                    self.machine_id = MachineId::Done(machine_public_key);
+                    // The same public key is later used for the `cache` interface.
+                    executor.unregister_external_program(public_key);
+                    break;
+                }
                 let (id, artifact) = match message.kind {
                     program_mailbox::DeliveryKind::Response { id } => (
                         id,
@@ -737,6 +890,10 @@ impl Programs {
         let mut request = Vec::with_capacity(artifact.artifact.len() + 64);
         cache::SetRequest {
             tag: (),
+            machine_public_key: *self.machine_public_key().unwrap_or_else(|| {
+                // It is always known once the cache is ready.
+                unreachable!()
+            }),
             key: &artifact.program_hash,
             value: &artifact.artifact,
             expiration: None,
@@ -819,7 +976,7 @@ impl PendingHandler {
 mod tests {
     use super::{
         ArtifactsCache, Mmap, PrepareProgramError, Programs, Response, StartupProgramState, cache,
-        executor_bindings,
+        executor_bindings, machine_id_public,
     };
     use crate::compiler::{ProgramArtifact, prepare_program};
     use alloc::{
@@ -1002,6 +1159,7 @@ mod tests {
             let mut startup = Vec::<Startup>::new();
             let mut document = Document {
                 programs: BTreeMap::new(),
+                machine_id_handler: None,
                 programs_fetch_handler: None,
                 programs_compilation_cache: None,
             };
@@ -1424,6 +1582,7 @@ mod tests {
     fn fuzz_compilation_cache() {
         const PUBLIC_KEY: [u8; 32] = [0xff; 32];
         const CACHE_USER_PUBLIC_KEY: [u8; 32] = [0xfe; 32];
+        const MACHINE_PUBLIC_KEY: [u8; 32] = [0xfd; 32];
 
         // Forwards the messages that it receives as requests on the interface `[1; 32]`, and the
         // responses in the other direction. The identifiers of the requests must be less than 24.
@@ -1496,6 +1655,11 @@ mod tests {
             // The program `n` has `[n; 32]` as hash.
             let is_designated = random[0] % 16 != 0;
             let is_broken = random[1] % 16 == 0;
+            let has_machine_id = random[2] % 16 != 0;
+            // What `machine-id-public` does when it is asked for the public key: terminate, send an
+            // invalid response, or answer.
+            let machine_id_behavior = random[3] % 16;
+            let is_machine_known = has_machine_id && machine_id_behavior >= 2;
             let system_interface = BTreeMap::from([(
                 [1; 32],
                 Binding {
@@ -1506,6 +1670,8 @@ mod tests {
             let document = Document {
                 programs: [
                     ("cache", 0xcc, system_interface.clone()),
+                    // Forwards the messages in the same way as `cache`.
+                    ("machine-id", 0xcd, system_interface.clone()),
                     (
                         "dependency",
                         1,
@@ -1530,6 +1696,11 @@ mod tests {
                     )
                 })
                 .collect::<BTreeMap<_, _>>(),
+                machine_id_handler: has_machine_id.then(|| DesignatedProgram {
+                    name: String::from("machine-id"),
+                    name_span: 0..0,
+                    after: Vec::new(),
+                }),
                 programs_fetch_handler: None,
                 programs_compilation_cache: is_designated.then(|| DesignatedProgram {
                     name: String::from("cache"),
@@ -1626,7 +1797,7 @@ mod tests {
                             answers.pop_front()
                         };
                         let outcome = prepare_program(program, |_| {
-                            if hash == 0xcc {
+                            if hash >= 0xcc {
                                 return Ok(cache_wasm.to_vec());
                             }
                             let mut wasm = notify_wasm.to_vec();
@@ -1671,15 +1842,41 @@ mod tests {
                             message,
                             ..
                         } => {
-                            assert!(is_designated && !is_broken);
                             let Ok(message) = program_mailbox::decode(&message) else {
                                 panic!()
                             };
                             assert_eq!(*message.sender_public_key, CACHE_USER_PUBLIC_KEY);
                             let mut response = Vec::new();
+                            if machine_id_public::PublicKeyRequest::decode(message.message).is_ok()
+                            {
+                                assert!(has_machine_id && round == 0);
+                                // No other program has been started yet.
+                                assert!(programs.startup_programs.iter().all(|program| {
+                                    matches!(program.state, StartupProgramState::Started(_))
+                                        == (program.name == "machine-id")
+                                }));
+                                assert!(bytes.is_empty());
+                                assert!(programs.machine_public_key().is_none());
+                                match machine_id_behavior {
+                                    0 => {
+                                        executor.terminate_instance(&sender);
+                                        continue;
+                                    }
+                                    1 => response.push(0xff),
+                                    _ => machine_id_public::PublicKeyResponse {
+                                        tag: (),
+                                        public_key: MACHINE_PUBLIC_KEY,
+                                    }
+                                    .encode_into(|bytes| response.extend_from_slice(bytes)),
+                                }
+                                executor.respond_native(&[1; 32], &sender, id, response);
+                                continue;
+                            }
+                            assert!(is_designated && !is_broken && is_machine_known);
                             if let Ok(request) = cache::SetRequest::decode(message.message) {
+                                assert_eq!(request.machine_public_key, MACHINE_PUBLIC_KEY);
                                 let byte = match request.key[0] {
-                                    0xcc => 0xcc,
+                                    byte @ 0xcc.. => byte,
                                     program => program + variants[usize::from(program)],
                                 };
                                 entries
@@ -1692,6 +1889,7 @@ mod tests {
                             let Ok(request) = cache::GetRequest::decode(message.message) else {
                                 panic!()
                             };
+                            assert_eq!(request.machine_public_key, MACHINE_PUBLIC_KEY);
                             let expected_byte =
                                 request.key[0] + variants[usize::from(request.key[0])];
 
@@ -1779,10 +1977,17 @@ mod tests {
                 assert!(programs.cache_requests.is_empty());
 
                 let is_ready = matches!(programs.artifacts_cache, ArtifactsCache::Ready);
-                assert_eq!(is_ready, is_designated && !is_broken && !cache_terminated);
+                assert_eq!(
+                    is_ready,
+                    is_designated && !is_broken && is_machine_known && !cache_terminated
+                );
+                assert_eq!(
+                    programs.machine_public_key(),
+                    is_machine_known.then_some(&MACHINE_PUBLIC_KEY)
+                );
                 if round == 0 && is_ready {
                     // Includes what has been compiled before the cache was ready.
-                    assert!(entries.keys().map(|key| key[0]).eq([1, 2, 0xcc]));
+                    assert!(entries.keys().map(|key| key[0]).eq([1, 2, 0xcc, 0xcd]));
                 }
                 if was_terminated {
                     assert!(answers.is_empty());

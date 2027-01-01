@@ -24,6 +24,7 @@ use std::time::Instant;
 
 mod quic_crypto;
 
+interface_bindings::interface_bindings!("../../interfaces/machine-id-public.cddl");
 interface_bindings::interface_bindings!("../../interfaces/random.cddl");
 interface_bindings::interface_bindings!("../../interfaces/test.cddl");
 interface_bindings::interface_bindings!("../../interfaces/timer.cddl");
@@ -38,7 +39,28 @@ fn main() {
     test::emit_hello_request_with_id(u32::MAX, &test::HelloRequest("Starting HTTP3 demo"));
 
     request_id += 1;
-    udp::emit_bind_any_request_with_id(request_id, &udp::BindAnyRequest { tag: () });
+    machine_id_public::emit_public_key_request_with_id(
+        request_id,
+        &machine_id_public::PublicKeyRequest { tag: () },
+    );
+    let Ok(Ok(machine_id_public::PublicKeyResponse {
+        tag: (),
+        public_key: machine_public_key,
+    })) = kernel_bindings::next_response(request_id)
+        .as_deref()
+        .map(machine_id_public::PublicKeyResponse::decode)
+    else {
+        panic!("no valid response from the handler of `machine-id-public`")
+    };
+
+    request_id += 1;
+    udp::emit_bind_any_request_with_id(
+        request_id,
+        &udp::BindAnyRequest {
+            tag: (),
+            machine_public_key,
+        },
+    );
     let Ok(response) = kernel_bindings::next_response(request_id) else {
         panic!()
     };

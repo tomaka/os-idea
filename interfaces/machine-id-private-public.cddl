@@ -8,7 +8,8 @@
 ; The handler signs any message that it is asked to, as it can't know what the messages mean. A program
 ; that has access to this interface can consequently impersonate the machine, including towards the
 ; other machines of the peer-to-peer network, for as long as it has access to this interface. Only
-; programs that are trusted to do so must be given access to it.
+; programs that are trusted to do so must be given access to it. The other ones must use the
+; `machine-id-public` interface instead, which only gives access to the public key.
 ;
 ; All the programs that have access to this interface use the same key pair. In order for a signature
 ; made for one purpose to never be valid for another one, the messages to sign should start with a

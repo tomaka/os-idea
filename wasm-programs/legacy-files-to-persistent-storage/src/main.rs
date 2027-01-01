@@ -12,6 +12,9 @@
 //! - The ed25519 public key of the vault, in hexadecimal.
 //! - The message of the vault. Messages that aren't UTF-8 aren't supported.
 //!
+//! The vault is stored on the machine that this program runs on, whose public key is obtained with the
+//! `machine-id-public` interface.
+//!
 //! The vault is opened as soon as the `personal-data-access` interface lists it, and the signature is
 //! obtained through this same interface. The requests of the users wait in the meantime. If the user
 //! refuses, the requests fail, and the signature is asked for again the next time that a program that
@@ -26,6 +29,7 @@ mod files;
 mod vault;
 
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/legacy-files.cddl");
+interface_bindings::interface_bindings!("../../interfaces/machine-id-public.cddl");
 interface_bindings::interface_bindings!("../../interfaces/persistent-storage.cddl");
 interface_bindings::interface_bindings!("../../interfaces/personal-data-access.cddl");
 interface_bindings::interface_bindings!("../../interfaces/realtime-clock.cddl");
@@ -67,6 +71,21 @@ fn main() {
         .and_then(|public_key| <[u8; 32]>::try_from(public_key).ok())
     else {
         panic!("invalid public key")
+    };
+
+    // Answered immediately.
+    machine_id_public::emit_public_key_request_with_id(
+        0,
+        &machine_id_public::PublicKeyRequest { tag: () },
+    );
+    let Ok(Ok(machine_id_public::PublicKeyResponse {
+        tag: (),
+        public_key: machine_public_key,
+    })) = kernel_bindings::next_response(0)
+        .as_deref()
+        .map(machine_id_public::PublicKeyResponse::decode)
+    else {
+        panic!("no valid response from the handler of `machine-id-public`")
     };
 
     let mut state = State::Waiting(Vec::new());
@@ -141,7 +160,12 @@ fn main() {
         loop {
             if must_open {
                 must_open = false;
-                let new_state = open_vault(public_key, message.as_bytes(), next_file_id);
+                let new_state = open_vault(
+                    machine_public_key,
+                    public_key,
+                    message.as_bytes(),
+                    next_file_id,
+                );
                 if let State::Waiting(pending) = core::mem::replace(&mut state, new_state) {
                     requests.splice(0..0, pending);
                 }
@@ -196,21 +220,29 @@ fn main() {
 /// the disk isn't connected.
 ///
 /// Must only be called if the vault isn't open, or if it has been closed by the handler.
-fn open_vault(public_key: [u8; 32], message: &[u8], next_file_id: u64) -> State {
+fn open_vault(
+    machine_public_key: [u8; 32],
+    public_key: [u8; 32],
+    message: &[u8],
+    next_file_id: u64,
+) -> State {
     loop {
         persistent_storage::emit_open_vault_request_with_id(
             0,
             &persistent_storage::OpenVaultRequest {
                 tag: (),
+                machine_public_key,
                 public_key,
                 message,
             },
         );
-        let Ok(Ok(persistent_storage::OpenVaultResponse {
-            vault: persistent_storage::Vault(vault),
-            challenge,
-            ..
-        })) = kernel_bindings::next_response(0)
+        let Ok(Ok(persistent_storage::OpenVaultResponse::VaultOpened(
+            persistent_storage::VaultOpened {
+                vault: persistent_storage::Vault(vault),
+                challenge,
+                ..
+            },
+        ))) = kernel_bindings::next_response(0)
             .as_deref()
             .map(persistent_storage::OpenVaultResponse::decode)
         else {

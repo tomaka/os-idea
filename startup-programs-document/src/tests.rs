@@ -12,12 +12,12 @@ fn fuzz() {
     // State of the xorshift random number generator.
     let mut rng = 0x2545_f491_4f6c_dd1du64;
     // Number of documents without any error, with an unknown program as the handler of an interface or
-    // in `programs-fetch-handler` or `programs-compilation-cache`, with a cycle, and with each
+    // in `machine-id-handler`, `programs-fetch-handler`, or `programs-compilation-cache`, with a cycle, and with each
     // of the injected errors, to make sure that everything is covered.
     let mut num_valid = 0;
     let mut num_unknown = 0;
     let mut num_unknown_designated = 0;
-    let mut num_injected_designated = [[0; 4]; 2];
+    let mut num_injected_designated = [[0; 4]; 3];
     let mut num_cycles = 0;
     let mut num_injected = [0; 13];
 
@@ -40,16 +40,18 @@ fn fuzz() {
             .collect::<Vec<_>>();
 
         let mut source = String::from("# ünïcode\n");
-        // Programs of `programs-fetch-handler` and of `programs-compilation-cache`, starting with the
+        // Programs of `machine-id-handler`, of `programs-fetch-handler`, and of `programs-compilation-cache`, starting with the
         // designated program itself. Sometimes contains a program that doesn't exist, or the same
         // program multiple times. Empty if the table is missing.
-        let mut designated = [Vec::new(), Vec::new()];
+        let mut designated = [Vec::new(), Vec::new(), Vec::new()];
         // Index of the table that contains an error, and which error. Only the first one is reported.
         let mut designated_error = None;
-        for (table, key) in ["programs-fetch-handler", "programs-compilation-cache"]
-            .into_iter()
-            .enumerate()
-        {
+        let designated_keys = [
+            "machine-id-handler",
+            "programs-fetch-handler",
+            "programs-compilation-cache",
+        ];
+        for (table, key) in designated_keys.into_iter().enumerate() {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
@@ -232,10 +234,7 @@ fn fuzz() {
 
         if let Some((table, error)) = designated_error {
             let (text, kind) = [
-                (
-                    ["programs-fetch-handler", "programs-compilation-cache"][table],
-                    ErrorKind::MissingField("name"),
-                ),
+                (designated_keys[table], ErrorKind::MissingField("name")),
                 (
                     "51",
                     ErrorKind::WrongType {
@@ -325,6 +324,7 @@ fn fuzz() {
         let document = super::parse(&source).unwrap_or_else(|err| panic!("{err}\n{source}"));
         assert_eq!(document.programs.len(), names.len());
         for (parsed, expected) in [
+            &document.machine_id_handler,
             &document.programs_fetch_handler,
             &document.programs_compilation_cache,
         ]
@@ -390,9 +390,10 @@ fn fuzz() {
             Ok(ordered) => {
                 assert_eq!(startable.len(), names.len(), "{source}");
                 assert_eq!(ordered.len(), names.len());
-                // The programs of `programs-fetch-handler` are only preceded with the programs that
-                // they directly or indirectly use. The same is true for both tables together.
-                for first in [designated[0].clone(), designated.concat()] {
+                // The programs of `machine-id-handler` are only preceded with the programs that they
+                // directly or indirectly use. The same is true for this table and the next one
+                // together, and for the three tables together.
+                for first in (1..=3).map(|num_tables| designated[..num_tables].concat()) {
                     let mut necessary = first.iter().map(String::as_str).collect::<Vec<_>>();
                     for (name, _) in ordered
                         .iter()

@@ -39,6 +39,7 @@ fn main() {
                 0,
                 &cache::GetRequest {
                     tag: (),
+                    machine_public_key: request.machine_public_key,
                     key: &[prefix.as_bytes(), request.key].concat(),
                 },
             );
@@ -58,6 +59,7 @@ fn main() {
                 0,
                 &cache::SetRequest {
                     tag: (),
+                    machine_public_key: request.machine_public_key,
                     key: &[prefix.as_bytes(), request.key].concat(),
                     value: request.value,
                     expiration: request.expiration,

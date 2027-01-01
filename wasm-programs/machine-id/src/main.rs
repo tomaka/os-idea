@@ -1,7 +1,7 @@
 // Copyright 2026  Pierre Krieger
 
-//! Handles the `machine-id` interface, using a private key that never leaves this program. Never
-//! terminates.
+//! Handles the `machine-id-private-public` and `machine-id-public` interfaces, using a private key that
+//! never leaves this program. Never terminates.
 //!
 //! The program must be passed one command-line argument, which is embedded in the Wasm binary when it
 //! is built: the Ed25519 private key of the machine, in hexadecimal. The Wasm binary must
@@ -12,7 +12,10 @@
 
 extern crate alloc;
 
-interface_bindings::interface_bindings_definitions_only!("../../interfaces/machine-id.cddl");
+interface_bindings::interface_bindings_definitions_only!(
+    "../../interfaces/machine-id-private-public.cddl"
+);
+interface_bindings::interface_bindings_definitions_only!("../../interfaces/machine-id-public.cddl");
 
 use alloc::vec::Vec;
 use kernel_bindings::DeliveryKind;
@@ -38,35 +41,53 @@ fn main() {
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&private_key);
 
     loop {
-        let message = kernel_bindings::next_interface_message(&machine_id::HASH);
-        let DeliveryKind::Request { id, .. } = message.kind else {
-            // Nothing is stored about the users, and the interface doesn't have any notification.
+        let message = kernel_bindings::next_message();
+        let DeliveryKind::Request { interface, id } = message.kind else {
+            // Nothing is stored about the users, and the interfaces don't have any notification.
             continue;
         };
 
         let mut response = Vec::new();
-        if machine_id::PublicKeyRequest::decode(&message.content).is_ok() {
-            machine_id::PublicKeyResponse {
+        if interface == machine_id_public::HASH {
+            // The users of this interface must never be able to use the private key, even if they send a
+            // message of the other interface.
+            if machine_id_public::PublicKeyRequest::decode(&message.content).is_err() {
+                // Invalid messages are never answered, as the interface doesn't have any error.
+                continue;
+            }
+            machine_id_public::PublicKeyResponse {
                 tag: (),
                 public_key: signing_key.verifying_key().to_bytes(),
             }
             .encode_into(|bytes| response.extend_from_slice(bytes));
-        } else if let Ok(request) = machine_id::SignRequest::decode(&message.content) {
-            machine_id::SignResponse {
+        } else if interface != machine_id_private_public::HASH {
+            // No other interface is handled by this program.
+            continue;
+        } else if machine_id_private_public::PublicKeyRequest::decode(&message.content).is_ok() {
+            machine_id_private_public::PublicKeyResponse {
+                tag: (),
+                public_key: signing_key.verifying_key().to_bytes(),
+            }
+            .encode_into(|bytes| response.extend_from_slice(bytes));
+        } else if let Ok(request) = machine_id_private_public::SignRequest::decode(&message.content)
+        {
+            machine_id_private_public::SignResponse {
                 tag: (),
                 signature: ed25519_dalek::Signer::sign(&signing_key, request.message).to_bytes(),
             }
             .encode_into(|bytes| response.extend_from_slice(bytes));
-        } else if let Ok(request) = machine_id::DiffieHellmanRequest::decode(&message.content) {
+        } else if let Ok(request) =
+            machine_id_private_public::DiffieHellmanRequest::decode(&message.content)
+        {
             let shared_secret =
                 x25519_dalek::x25519(signing_key.to_scalar_bytes(), request.public_key);
             if shared_secret == [0; 32] {
-                machine_id::DiffieHellmanResponse::InvalidPublicKeyResponse(
-                    machine_id::InvalidPublicKeyResponse { tag: () },
+                machine_id_private_public::DiffieHellmanResponse::InvalidPublicKeyResponse(
+                    machine_id_private_public::InvalidPublicKeyResponse { tag: () },
                 )
             } else {
-                machine_id::DiffieHellmanResponse::SharedSecretResponse(
-                    machine_id::SharedSecretResponse {
+                machine_id_private_public::DiffieHellmanResponse::SharedSecretResponse(
+                    machine_id_private_public::SharedSecretResponse {
                         tag: (),
                         shared_secret,
                     },
@@ -74,7 +95,7 @@ fn main() {
             }
             .encode_into(|bytes| response.extend_from_slice(bytes));
         } else {
-            // Invalid messages are never answered, as the interface doesn't have any error.
+            // Same as above.
             continue;
         }
         kernel_bindings::respond(&message.sender_public_key, id, &response);
