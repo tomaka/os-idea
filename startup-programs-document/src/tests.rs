@@ -19,7 +19,7 @@ fn fuzz() {
     let mut num_unknown_designated = 0;
     let mut num_injected_designated = [[0; 4]; 2];
     let mut num_cycles = 0;
-    let mut num_injected = [0; 13];
+    let mut num_injected = [0; 14];
 
     for _ in 0..20000 {
         // `picks` are random numbers used for the choices that affect the whole document.
@@ -92,8 +92,8 @@ fn fuzz() {
             source.push_str("[programs]\n");
         }
         // For each program, for each interface, the name of the program that handles it or `None`
-        // for the system.
-        let mut expected = Vec::<([u8; 32], BTreeMap<[u8; 32], Option<String>>)>::new();
+        // for the system. Also contains the hash and whether the compilation can be cached.
+        let mut expected = Vec::<([u8; 32], BTreeMap<[u8; 32], Option<String>>, bool)>::new();
         // Text that the injected error must point to, and error.
         let mut expected_error = None;
 
@@ -134,7 +134,22 @@ fn fuzz() {
                         ErrorKind::UnknownField(String::from("other")),
                     ));
                 }
+                Some(13) => {
+                    hash_line.push_str("cache-compilation = 51\n");
+                    expected_error = Some((
+                        String::from("51"),
+                        ErrorKind::WrongType {
+                            expected: "boolean",
+                            found: "integer",
+                        },
+                    ));
+                }
                 _ => {}
+            }
+            let cache_compilation =
+                (inject != Some(13) && picks[6] % 3 != 0).then_some(picks[6] % 3 == 1);
+            if let Some(value) = cache_compilation {
+                hash_line.push_str(&format!("cache-compilation = {value}\n"));
             }
 
             let mut interfaces = BTreeMap::new();
@@ -227,7 +242,7 @@ fn fuzz() {
                     source.push_str(&format!("interfaces = {{ {} }}\n", bindings.join(", ")));
                 }
             }
-            expected.push((hash, interfaces));
+            expected.push((hash, interfaces, cache_compilation.unwrap_or(true)));
         }
 
         if let Some((table, error)) = designated_error {
@@ -343,8 +358,9 @@ fn fuzz() {
                 assert_eq!(source[span], format!("\"{name}\""));
             }
         }
-        for (name, (hash, interfaces)) in names.iter().zip(&expected) {
+        for (name, (hash, interfaces, cache_compilation)) in names.iter().zip(&expected) {
             let program = &document.programs[name];
+            assert_eq!(program.cache_compilation, *cache_compilation);
             assert_eq!(source[program.name_span.clone()], format!("\"{name}\""));
             assert_eq!(program.hash, *hash);
             assert_eq!(
@@ -372,13 +388,18 @@ fn fuzz() {
         // Start the programs whose handlers have all been started, until no progress is made.
         // What remains is part of a cycle, uses a program that doesn't exist, or uses one of these.
         let mut startable = Vec::<&str>::new();
-        while let Some((name, _)) = names.iter().zip(&expected).find(|(name, (_, interfaces))| {
-            !startable.contains(&name.as_str())
-                && interfaces
-                    .values()
-                    .flatten()
-                    .all(|handler| startable.contains(&handler.as_str()))
-        }) {
+        while let Some((name, _)) =
+            names
+                .iter()
+                .zip(&expected)
+                .find(|(name, (_, interfaces, _))| {
+                    !startable.contains(&name.as_str())
+                        && interfaces
+                            .values()
+                            .flatten()
+                            .all(|handler| startable.contains(&handler.as_str()))
+                })
+        {
             startable.push(name);
         }
 

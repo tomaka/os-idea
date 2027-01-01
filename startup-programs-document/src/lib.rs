@@ -29,6 +29,9 @@
 //! - `interfaces`: Table containing, for each interface that the program uses, the program that
 //!   handles it. The keys are the hashes of the interfaces. Can be omitted if the program doesn't
 //!   use any interface.
+//! - `cache-compilation`: `false` if the outcome of the compilation of the program must never be given
+//!   to the program designated by `programs-compilation-cache` (see below), for example because the
+//!   Wasm binary contains a secret. Can be omitted, in which case it is `true`.
 //!
 //! The handler of an interface is one of:
 //!
@@ -127,6 +130,9 @@ pub struct Program {
     pub hash_span: Range<usize>,
     /// Interfaces that the program uses, indexed by interface hash.
     pub interfaces: BTreeMap<[u8; 32], Binding>,
+    /// `false` if the outcome of the compilation of the program must never be given to the program
+    /// designated by [`Document::programs_compilation_cache`].
+    pub cache_compilation: bool,
 }
 
 /// See [`Program::interfaces`].
@@ -196,6 +202,7 @@ pub fn parse(source: &str) -> Result<Document, Error> {
 
         let mut hash = None;
         let mut interfaces = BTreeMap::new();
+        let mut cache_compilation = true;
         for (field, item) in program_toml.iter() {
             let field_span = key_span(program_toml, field);
             match field {
@@ -208,6 +215,18 @@ pub fn parse(source: &str) -> Result<Document, Error> {
                         });
                     };
                     hash = Some((value, span));
+                }
+                "cache-compilation" => {
+                    let Some(value) = item.as_bool() else {
+                        return Err(Error {
+                            span: item.span().unwrap_or(field_span),
+                            kind: ErrorKind::WrongType {
+                                expected: "boolean",
+                                found: item.type_name(),
+                            },
+                        });
+                    };
+                    cache_compilation = value;
                 }
                 "interfaces" => {
                     let interfaces_toml = expect_table(item, field_span)?;
@@ -307,6 +326,7 @@ pub fn parse(source: &str) -> Result<Document, Error> {
                 hash,
                 hash_span,
                 interfaces,
+                cache_compilation,
             },
         );
     }

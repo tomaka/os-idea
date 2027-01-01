@@ -37,7 +37,7 @@ use crate::{
     },
 };
 use alloc::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     string::String,
     vec::Vec,
 };
@@ -84,6 +84,8 @@ pub struct Programs {
     artifacts_key: [u8; 32],
     /// Where the artifacts are stored.
     artifacts_cache: ArtifactsCache,
+    /// Hashes of the programs that must be compiled without looking for an artifact nor creating one.
+    uncached_programs: BTreeSet<[u8; 32]>,
     /// Requests that have been sent on the `cache` interface and that haven't been answered yet,
     /// indexed by identifier.
     cache_requests: BTreeMap<u32, CacheRequest>,
@@ -233,6 +235,12 @@ impl Programs {
                 },
                 None => ArtifactsCache::Unavailable,
             },
+            uncached_programs: document
+                .programs
+                .values()
+                .filter(|program| !program.cache_compilation)
+                .map(|program| program.hash)
+                .collect::<BTreeSet<_>>(),
             cache_requests: BTreeMap::new(),
             next_cache_request_id: 0,
             programs_to_prepare: VecDeque::new(),
@@ -405,6 +413,10 @@ impl Programs {
 
         while let Some(mut program) = self.executor_interface.next_program_to_prepare() {
             match self.artifacts_cache {
+                // The program is returned by the `executor_interface` with its artifact disabled.
+                _ if self.uncached_programs.contains(&program.hash) => {
+                    self.programs_to_prepare.push_back(program);
+                }
                 ArtifactsCache::Ready => {
                     // If the program isn't on the disk, its artifact is looked up a second time once
                     // it has been fetched.
@@ -1063,6 +1075,7 @@ mod tests {
                         hash: [missing.unwrap_or(0xdd); 32],
                         hash_span: 0..0,
                         interfaces,
+                        cache_compilation: true,
                     },
                 );
                 startup.push(Startup {
@@ -1486,6 +1499,7 @@ mod tests {
         let mut num_rejected = [0usize; 8];
         let mut num_cancelled = 0;
         let mut num_unavailable = 0;
+        let mut num_uncached = 0;
 
         for iteration in 0..80u8 {
             rng ^= rng << 13;
@@ -1515,7 +1529,9 @@ mod tests {
                             system_interface.clone()
                         },
                     ),
-                    ("other", 2, system_interface),
+                    ("other", 2, system_interface.clone()),
+                    // Must never be sent to the cache.
+                    ("uncached", 5, system_interface),
                 ]
                 .into_iter()
                 .map(|(name, hash, interfaces)| {
@@ -1526,6 +1542,7 @@ mod tests {
                             hash: [hash; 32],
                             hash_span: 0..0,
                             interfaces,
+                            cache_compilation: hash != 5,
                         },
                     )
                 })
@@ -1571,7 +1588,7 @@ mod tests {
                 let mut expected_bytes = Vec::new();
                 let mut expected_responses = Vec::new();
                 if round == 0 {
-                    expected_bytes.push(2);
+                    expected_bytes.extend([2, 5]);
                     if !is_broken {
                         expected_bytes.push(1);
                     }
@@ -1581,7 +1598,7 @@ mod tests {
                     }
                     for (id, pick) in (0..).zip(&random[2..3 + usize::from(random[0] >> 7)]) {
                         // Mostly the same programs, so that they are in the cache.
-                        let program = 2 + pick % 3;
+                        let program = if pick % 8 == 7 { 5 } else { 2 + pick % 3 };
                         let user = [0x10 + u8::try_from(id).unwrap_or_else(|_| panic!()); 32];
                         let mut request = Vec::new();
                         executor_bindings::StartRequest {
@@ -1619,8 +1636,9 @@ mod tests {
                         let start_id = program.id;
                         let hash = program.hash[0];
                         let is_disabled = matches!(program.artifact, ProgramArtifact::Disabled);
+                        assert!(hash != 5 || is_disabled);
                         // There is no lookup until the cache is ready.
-                        let answer = if round == 0 || cache_terminated {
+                        let answer = if round == 0 || cache_terminated || hash == 5 {
                             None
                         } else {
                             answers.pop_front()
@@ -1646,7 +1664,8 @@ mod tests {
                                 }
                                 if is_disabled {
                                     assert!(prepared.new_artifact.is_none());
-                                    num_unavailable += 1;
+                                    num_unavailable += usize::from(hash != 5);
+                                    num_uncached += usize::from(hash == 5);
                                 }
                             }
                             Err(PrepareProgramError::Cancelled) => {}
@@ -1678,6 +1697,7 @@ mod tests {
                             assert_eq!(*message.sender_public_key, CACHE_USER_PUBLIC_KEY);
                             let mut response = Vec::new();
                             if let Ok(request) = cache::SetRequest::decode(message.message) {
+                                assert_ne!(request.key[0], 5);
                                 let byte = match request.key[0] {
                                     0xcc => 0xcc,
                                     program => program + variants[usize::from(program)],
@@ -1692,6 +1712,7 @@ mod tests {
                             let Ok(request) = cache::GetRequest::decode(message.message) else {
                                 panic!()
                             };
+                            assert_ne!(request.key[0], 5);
                             let expected_byte =
                                 request.key[0] + variants[usize::from(request.key[0])];
 
@@ -1799,5 +1820,7 @@ mod tests {
         assert!(num_rejected.iter().all(|n| *n >= 5), "{num_rejected:?}");
         assert!(num_cancelled >= 5, "{num_cancelled}");
         assert!(num_unavailable >= 5, "{num_unavailable}");
+        // The program is also started once per iteration through the document.
+        assert!(num_uncached >= 85, "{num_uncached}");
     }
 }

@@ -206,8 +206,12 @@ pub fn build(
             panic!("no Wasm program named {name}")
         };
         startup_programs.push_str(&format!(
-            "[programs.{name}]\nhash = \"{}\"\n\n[programs.{name}.interfaces]\n",
-            blake3::Hash::from_bytes(*hash)
+            "[programs.{name}]\nhash = \"{}\"\ncache-compilation = {}\n\n\
+             [programs.{name}.interfaces]\n",
+            blake3::Hash::from_bytes(*hash),
+            // The compiled code of `machine-id` contains the private key of the machine, and the cache
+            // is stored on the disk and accessible to other programs.
+            name != "machine-id"
         ));
         for interface in system_interfaces {
             startup_programs.push_str(&format!(
