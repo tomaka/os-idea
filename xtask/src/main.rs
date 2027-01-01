@@ -12,6 +12,7 @@ mod build;
 mod build_init;
 mod build_init_gpu_helper;
 mod build_kernel;
+mod build_servo;
 mod build_wasm_programs;
 mod cargo;
 mod deploy;
@@ -41,6 +42,10 @@ enum Command {
         /// generated, and the disk image is different every time it is built.
         #[arg(long)]
         p2p_private_key_path: Option<PathBuf>,
+        /// Also builds Servo and adds it to the menu. Takes a long time, and needs the tools
+        /// listed in `wasm-programs/servo/README.md`.
+        #[arg(long)]
+        servo: bool,
     },
     /// Builds the disk image, then boots it with QEMU. Only for the targets that boot with UEFI.
     Run {
@@ -64,6 +69,10 @@ enum Command {
         /// generated.
         #[arg(long)]
         p2p_private_key_path: Option<PathBuf>,
+        /// Also builds Servo and adds it to the menu. Takes a long time, and needs the tools
+        /// listed in `wasm-programs/servo/README.md`.
+        #[arg(long)]
+        servo: bool,
     },
     /// Runs the nodes listed in `bootstrap-nodes.toml` on Scaleway. Builds one disk image and creates
     /// one Instance per node. The nodes that already exist are replaced one after the other if their
@@ -441,7 +450,13 @@ fn main() {
             *p2p_private_key,
             *p2p_udp_port,
             &bootstrap_nodes,
-            !matches!(cli.command, Command::BootnodesDeployScaleway { .. }),
+            match cli.command {
+                Command::BootnodesDeployScaleway { .. } => build::Graphical::None,
+                Command::Build { servo: true, .. } | Command::Run { servo: true, .. } => {
+                    build::Graphical::WithServo
+                }
+                _ => build::Graphical::Default,
+            },
         );
 
         disk_image::build_disk_image(

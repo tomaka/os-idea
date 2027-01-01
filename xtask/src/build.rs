@@ -1,5 +1,6 @@
 use crate::{
-    Target, bootstrap_nodes, build_init, build_init_gpu_helper, build_kernel, build_wasm_programs,
+    Target, bootstrap_nodes, build_init, build_init_gpu_helper, build_kernel, build_servo,
+    build_wasm_programs,
 };
 use core::{net::IpAddr, num::NonZero};
 use std::{
@@ -49,19 +50,31 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/timer.cd
 interface_bindings::interface_bindings_definitions_only!("../interfaces/udp.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/vulkan.cddl");
 
+/// Graphical programs to include in the disk image. See [`build`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Graphical {
+    /// None, as they are useless on a server.
+    None,
+    /// `blitz-browser`, `compositor`, and `doom`.
+    Default,
+    /// The default ones, plus Servo in the menu of `compositor`. Building Servo takes a long time
+    /// and needs additional tools. See `wasm-programs/servo/README.md`.
+    WithServo,
+}
+
 /// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs, for the given
 /// target.
 ///
 /// `machine_private_key` is the Ed25519 private key that identifies the machine, notably towards the
 /// peer-to-peer network, and `p2p_udp_port` the UDP port that the peer-to-peer server listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
-/// contacts, and can contain the server itself. `include_graphical` indicates whether to include the
-/// `blitz-browser`, `compositor`, and `doom` programs, which are useless on a server.
+/// contacts, and can contain the server itself. `graphical` indicates which graphical programs to
+/// include.
 /// Building the same code twice with the same parameters gives the same outputs.
 ///
 /// # Panic
 ///
-/// Panics if building the kernel, `init-gpu-helper`, or the Wasm programs fails, or if the list of
-/// programs to start is invalid.
+/// Panics if building the kernel, `init-gpu-helper`, Servo, or the Wasm programs fails, or if the
+/// list of programs to start is invalid.
 pub fn build(
     multi: &indicatif::MultiProgress,
     project_root: &Path,
@@ -69,8 +82,9 @@ pub fn build(
     machine_private_key: [u8; 32],
     p2p_udp_port: NonZero<u16>,
     bootstrap_nodes: &[bootstrap_nodes::BootstrapNode],
-    include_graphical: bool,
+    graphical: Graphical,
 ) -> BuildOutput {
+    let include_graphical = graphical != Graphical::None;
     let overall = multi.add(indicatif::ProgressBar::new(4));
     overall.set_style(
         indicatif::ProgressStyle::with_template("{prefix:>16.bold} [{bar:30}] {pos}/{len}")
@@ -91,10 +105,14 @@ pub fn build(
         firmware,
     } = build_init_gpu_helper::build_init_gpu_helper(multi, project_root, target).unwrap();
     overall.inc(1);
+    let servo = (graphical == Graphical::WithServo).then(|| {
+        build_servo::build_servo(multi, project_root).unwrap_or_else(|err| panic!("{err}"))
+    });
     let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(
         multi,
         project_root,
         &machine_private_key,
+        servo.as_deref(),
     );
     if !include_graphical {
         wasm_programs.retain(|(_, path)| {
