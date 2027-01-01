@@ -8,30 +8,24 @@
 use crate::bindings::vulkan;
 use alloc::vec::Vec;
 use ash::vk;
-use core::sync::atomic::{AtomicU32, Ordering};
-
-/// Used to generate the identifiers of the requests.
-static NEXT_REQUEST_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Sends a request whose CBOR encoding is `message`, waits for its response, and returns it.
 ///
 /// Returns `VK_ERROR_DEVICE_LOST` if the program that handles the interface has terminated.
 pub fn send_request(message: &[u8]) -> Result<Vec<u8>, vk::Result> {
-    // The identifier 0 is used by the standard library, and the identifiers starting from 65536
-    // are reserved for the programs whose memory is shared. An identifier is only reused after
-    // 65535 other requests, at which point the previous request with the same identifier has been
-    // answered, as every request is waited for.
-    let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed) % 65535 + 1;
+    // The identifier is shared with the other parts of the program that send requests, such as
+    // the network code of a browser.
+    let id = kernel_bindings::RequestId::allocate();
 
     #[cfg(not(test))]
     {
-        vulkan::emit_encoded_request_with_id(id, message);
-        kernel_bindings::next_response(id).map_err(|_| vk::Result::ERROR_DEVICE_LOST)
+        vulkan::emit_encoded_request_with_id(id.get(), message);
+        kernel_bindings::next_response(id.get()).map_err(|_| vk::Result::ERROR_DEVICE_LOST)
     }
 
     #[cfg(test)]
     {
-        helper::request(id, message)
+        helper::request(id.get(), message)
     }
 }
 

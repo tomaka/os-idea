@@ -187,6 +187,8 @@ fn find(name: &CStr) -> vk::PFN_vkVoidFunction {
         "vkGetPhysicalDeviceSparseImageFormatProperties2" => instance::vkGetPhysicalDeviceSparseImageFormatProperties2: PFN_vkGetPhysicalDeviceSparseImageFormatProperties2,
         "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => wsi::vkGetPhysicalDeviceSurfaceCapabilitiesKHR: PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
         "vkGetPhysicalDeviceSurfaceFormatsKHR" => wsi::vkGetPhysicalDeviceSurfaceFormatsKHR: PFN_vkGetPhysicalDeviceSurfaceFormatsKHR,
+        "vkGetPhysicalDeviceSurfaceCapabilities2KHR" => wsi::vkGetPhysicalDeviceSurfaceCapabilities2KHR: PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR,
+        "vkGetPhysicalDeviceSurfaceFormats2KHR" => wsi::vkGetPhysicalDeviceSurfaceFormats2KHR: PFN_vkGetPhysicalDeviceSurfaceFormats2KHR,
         "vkGetPhysicalDeviceSurfacePresentModesKHR" => wsi::vkGetPhysicalDeviceSurfacePresentModesKHR: PFN_vkGetPhysicalDeviceSurfacePresentModesKHR,
         "vkGetPhysicalDeviceSurfaceSupportKHR" => wsi::vkGetPhysicalDeviceSurfaceSupportKHR: PFN_vkGetPhysicalDeviceSurfaceSupportKHR,
         "vkGetPipelineCacheData" => pipelines::vkGetPipelineCacheData: PFN_vkGetPipelineCacheData,

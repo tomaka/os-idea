@@ -47,6 +47,25 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceSurfaceFormatsKHR(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetPhysicalDeviceSurfaceCapabilities2KHR(
+    _: vk::PhysicalDevice,
+    _: *const vk::PhysicalDeviceSurfaceInfo2KHR<'_>,
+    _: *mut vk::SurfaceCapabilities2KHR<'_>,
+) -> vk::Result {
+    panic!("surfaces aren't supported")
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn vkGetPhysicalDeviceSurfaceFormats2KHR(
+    _: vk::PhysicalDevice,
+    _: *const vk::PhysicalDeviceSurfaceInfo2KHR<'_>,
+    _: *mut u32,
+    _: *mut vk::SurfaceFormat2KHR<'_>,
+) -> vk::Result {
+    panic!("surfaces aren't supported")
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkGetPhysicalDeviceSurfacePresentModesKHR(
     _: vk::PhysicalDevice,
     _: vk::SurfaceKHR,
