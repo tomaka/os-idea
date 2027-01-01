@@ -11,6 +11,15 @@
 //! The messages that `init` exchanges with the handler of `content-address-fetch` go through an
 //! external program registered in the executor with the public key of `init`.
 //!
+//! If the document designates a program for this purpose, the artifacts of the compilation of the
+//! programs are stored through the `cache` interface, and are looked up before compiling a program. This
+//! program isn't trusted to return the correct artifacts. See the `compiler` module. `init` uses this
+//! interface through a second external program, as the two handlers aren't ready at the same
+//! time.
+//!
+//! As the entries of a program disappear from the cache when it terminates, and as `init` only terminates
+//! when the system stops, all the programs are compiled again after a reboot.
+//!
 //! The user is expected to call [`Programs::make_progress`] after calling any other function, to
 //! load and compile the programs returned by [`Programs::next_program_to_prepare`], to pass
 //! the events of the `executor` interface, to send the responses that are returned, and to call
@@ -19,14 +28,20 @@
 
 use crate::{
     alloc_mmap::Mmap,
-    compiler::{PrepareProgramError, PreparedProgram, ProgramToPrepare},
+    compiler::{
+        NewArtifact, PrepareProgramError, PreparedProgram, ProgramArtifact, ProgramToPrepare,
+    },
     executor_interface::{
         ExecutorInterface, FetchProgramError, InvalidMessage, Response,
         bindings::executor as executor_bindings,
     },
 };
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use startup_programs_document::{Document, Handler};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    string::String,
+    vec::Vec,
+};
+use startup_programs_document::{DesignatedProgram, Document, Handler};
 
 mod content_address_fetch_bindings {
     interface_bindings::interface_bindings_definitions_only!(
@@ -35,6 +50,12 @@ mod content_address_fetch_bindings {
 }
 
 use content_address_fetch_bindings::content_address_fetch;
+
+mod cache_bindings {
+    interface_bindings::interface_bindings_definitions_only!("../interfaces/cache.cddl");
+}
+
+use cache_bindings::cache;
 
 /// Programs started by `init`, and state of the native implementation of the `executor` interface.
 pub struct Programs {
@@ -48,7 +69,7 @@ pub struct Programs {
     startup_programs: Vec<StartupProgram>,
     /// Program to use as the handler of the `content-address-fetch` interface. `None` if the
     /// document doesn't designate any, or once an attempt has been made at setting it.
-    pending_fetch_handler: Option<FetchHandler>,
+    pending_fetch_handler: Option<PendingHandler>,
     /// `true` if the handler of the `content-address-fetch` interface has been set, in which case an
     /// external program whose public key is [`Programs::public_key`] is registered in the
     /// executor and uses this interface. The handler might have terminated.
@@ -57,6 +78,19 @@ pub struct Programs {
     /// [`ExecutorInterface::next_program_to_fetch`]. For each of them, exactly one request that has
     /// this identifier has been sent to the handler and hasn't been answered yet.
     fetches: BTreeMap<u32, Fetch>,
+    /// Public key of the external program that uses the `cache` interface.
+    cache_user_public_key: [u8; 32],
+    /// Secret key passed to the `compiler` module.
+    artifacts_key: [u8; 32],
+    /// Where the artifacts are stored.
+    artifacts_cache: ArtifactsCache,
+    /// Requests that have been sent on the `cache` interface and that haven't been answered yet,
+    /// indexed by identifier.
+    cache_requests: BTreeMap<u32, CacheRequest>,
+    /// Next key to try to use in [`Programs::cache_requests`].
+    next_cache_request_id: u32,
+    /// Programs to return from [`Programs::next_program_to_prepare`].
+    programs_to_prepare: VecDeque<ProgramToPrepare>,
 }
 
 /// See [`Programs::startup_programs`].
@@ -86,8 +120,35 @@ enum StartupProgramState {
     Failed,
 }
 
-/// See [`Programs::pending_fetch_handler`].
-struct FetchHandler {
+/// See [`Programs::artifacts_cache`].
+enum ArtifactsCache {
+    /// The document doesn't designate any program, or this program can't be used or has terminated.
+    Unavailable,
+    /// The program isn't ready yet. In the meantime, programs are compiled without looking for an
+    /// artifact.
+    Pending {
+        /// Program to use as the handler of the `cache` interface.
+        handler: PendingHandler,
+        /// Artifacts to store once the handler is ready.
+        artifacts: Vec<NewArtifact>,
+    },
+    /// An external program whose public key is [`Programs::cache_user_public_key`] is registered
+    /// in the executor and uses the `cache` interface.
+    Ready,
+}
+
+/// See [`Programs::cache_requests`].
+enum CacheRequest {
+    /// Asks for the artifact of the given program, which must be prepared afterwards.
+    // TODO: if the handler never answers, the program never starts
+    Get(ProgramToPrepare),
+    /// Stores an artifact.
+    Set,
+}
+
+/// Program of the document that `init` uses once it is ready. See [`Programs::pending_fetch_handler`]
+/// and [`ArtifactsCache::Pending`].
+struct PendingHandler {
     /// Index of the program in [`Programs::startup_programs`].
     program: usize,
     /// Indices of the other programs that must have been started beforehand.
@@ -109,12 +170,21 @@ impl Programs {
     /// [`Programs::make_progress`] is called.
     ///
     /// `public_key` must be the public key that all the native interfaces have been registered with
-    /// in the executor. No external program with this public key must be registered in the executor.
+    /// in the executor. `cache_user_public_key` must be a different public key. No external program with
+    /// one of these public keys must be registered in the executor.
+    ///
+    /// `artifacts_key` must be secret and randomly generated every time that this program starts. See
+    /// the documentation of the `compiler` module.
     ///
     /// # Panic
     ///
     /// Panics if the document isn't valid. See [`Document::validate`].
-    pub fn new(public_key: [u8; 32], document: &Document) -> Self {
+    pub fn new(
+        public_key: [u8; 32],
+        cache_user_public_key: [u8; 32],
+        artifacts_key: [u8; 32],
+        document: &Document,
+    ) -> Self {
         let ordered = document
             .programs_by_start_order()
             .unwrap_or_else(|err| panic!("invalid startup programs document: {err}"));
@@ -148,18 +218,24 @@ impl Programs {
                     state: StartupProgramState::WaitingForHandlers,
                 })
                 .collect::<Vec<_>>(),
-            pending_fetch_handler: document.programs_fetch_handler.as_ref().map(|handler| {
-                FetchHandler {
-                    program: indices[handler.name.as_str()],
-                    after: handler
-                        .after
-                        .iter()
-                        .map(|(name, _)| indices[name.as_str()])
-                        .collect::<Vec<_>>(),
-                }
-            }),
+            pending_fetch_handler: document
+                .programs_fetch_handler
+                .as_ref()
+                .map(|program| PendingHandler::new(program, &indices)),
             fetch_handler_set: false,
             fetches: BTreeMap::new(),
+            cache_user_public_key,
+            artifacts_key,
+            artifacts_cache: match &document.programs_compilation_cache {
+                Some(program) => ArtifactsCache::Pending {
+                    handler: PendingHandler::new(program, &indices),
+                    artifacts: Vec::new(),
+                },
+                None => ArtifactsCache::Unavailable,
+            },
+            cache_requests: BTreeMap::new(),
+            next_cache_request_id: 0,
+            programs_to_prepare: VecDeque::new(),
         }
     }
 
@@ -175,8 +251,9 @@ impl Programs {
     }
 
     /// Requests to start the programs of the document that haven't been started yet and whose handlers
-    /// have all been started, sets the handler of the `content-address-fetch` interface if it is
-    /// ready, then starts fetching the programs that have been found to be missing.
+    /// have all been started, sets the handlers of the `content-address-fetch` and `cache` interfaces
+    /// if they are ready, starts fetching the programs that have been found to be missing, then
+    /// looks for the artifacts of the programs to compile.
     ///
     /// Must be called after initialization and after calling the other functions, although not
     /// necessarily immediately. Programs can then be returned by
@@ -247,34 +324,66 @@ impl Programs {
         }
 
         if let Some(handler) = &self.pending_fetch_handler {
-            let states = core::iter::once(&handler.program)
-                .chain(&handler.after)
-                .map(|index| self.startup_programs[*index].state)
-                .collect::<Vec<_>>();
-            if states.contains(&StartupProgramState::Failed) {
-                println!(
-                    "Programs that aren't on the disk can't be fetched, as `{}` or a program that it \
-                     needs has failed to start",
-                    self.startup_programs[handler.program].name
-                );
-                self.pending_fetch_handler = None;
-            } else if states
-                .iter()
-                .all(|state| matches!(state, StartupProgramState::Started(_)))
-                && let StartupProgramState::Started(public_key) = states[0]
-            {
-                match executor.register_external_program(
-                    self.public_key,
-                    [(content_address_fetch::HASH, public_key)],
-                ) {
-                    Ok(()) => self.fetch_handler_set = true,
-                    // Happens if the program has terminated.
-                    Err(err) => println!(
-                        "Programs that aren't on the disk can't be fetched through `{}`: {err}",
-                        self.startup_programs[handler.program].name
-                    ),
+            match handler.state(&self.startup_programs) {
+                StartupProgramState::Started(public_key) => {
+                    match executor.register_external_program(
+                        self.public_key,
+                        [(content_address_fetch::HASH, public_key)],
+                    ) {
+                        Ok(()) => self.fetch_handler_set = true,
+                        // Happens if the program has terminated.
+                        Err(err) => println!(
+                            "Programs that aren't on the disk can't be fetched through `{}`: {err}",
+                            self.startup_programs[handler.program].name
+                        ),
+                    }
+                    self.pending_fetch_handler = None;
                 }
-                self.pending_fetch_handler = None;
+                StartupProgramState::Failed => {
+                    println!(
+                        "Programs that aren't on the disk can't be fetched, as `{}` or a program \
+                         that it needs has failed to start",
+                        self.startup_programs[handler.program].name
+                    );
+                    self.pending_fetch_handler = None;
+                }
+                StartupProgramState::WaitingForHandlers | StartupProgramState::Starting => {}
+            }
+        }
+
+        if let ArtifactsCache::Pending { handler, artifacts } = &mut self.artifacts_cache {
+            match handler.state(&self.startup_programs) {
+                StartupProgramState::Started(public_key) => {
+                    match executor.register_external_program(
+                        self.cache_user_public_key,
+                        [(cache::HASH, public_key)],
+                    ) {
+                        Ok(()) => {
+                            let artifacts = core::mem::take(artifacts);
+                            self.artifacts_cache = ArtifactsCache::Ready;
+                            for artifact in artifacts {
+                                self.store_artifact(executor, artifact);
+                            }
+                        }
+                        // Happens if the program has terminated.
+                        Err(err) => {
+                            println!(
+                                "Compiled programs can't be stored in `{}`: {err}",
+                                self.startup_programs[handler.program].name
+                            );
+                            self.artifacts_cache = ArtifactsCache::Unavailable;
+                        }
+                    }
+                }
+                StartupProgramState::Failed => {
+                    println!(
+                        "Compiled programs can't be stored, as `{}` or a program that it needs has \
+                         failed to start",
+                        self.startup_programs[handler.program].name
+                    );
+                    self.artifacts_cache = ArtifactsCache::Unavailable;
+                }
+                StartupProgramState::WaitingForHandlers | StartupProgramState::Starting => {}
             }
         }
 
@@ -293,13 +402,38 @@ impl Programs {
                 },
             );
         }
+
+        while let Some(mut program) = self.executor_interface.next_program_to_prepare() {
+            match self.artifacts_cache {
+                ArtifactsCache::Ready => {
+                    // If the program isn't on the disk, its artifact is looked up a second time once
+                    // it has been fetched.
+                    let mut request = Vec::new();
+                    cache::GetRequest {
+                        tag: (),
+                        key: &program.hash,
+                    }
+                    .encode_into(|bytes| request.extend_from_slice(bytes));
+                    self.send_to_cache(executor, CacheRequest::Get(program), &request);
+                }
+                ArtifactsCache::Pending { .. } => {
+                    program.artifact = ProgramArtifact::Create {
+                        key: self.artifacts_key,
+                    };
+                    self.programs_to_prepare.push_back(program);
+                }
+                ArtifactsCache::Unavailable => self.programs_to_prepare.push_back(program),
+            }
+        }
     }
 
-    /// Returns a program that must be loaded and compiled, or `None` if there isn't any. See
-    /// [`ExecutorInterface::next_program_to_prepare`].
+    /// Returns a program that must be loaded and compiled, or `None` if there isn't any. Each program is
+    /// only returned once, except if it has been fetched in the meantime.
+    ///
+    /// [`Programs::prepare_finished`] must later be called with the identifier of the program.
     #[inline]
     pub fn next_program_to_prepare(&mut self) -> Option<ProgramToPrepare> {
-        self.executor_interface.next_program_to_prepare()
+        self.programs_to_prepare.pop_front()
     }
 
     /// Must be called when a program returned by [`Programs::next_program_to_prepare`] is ready to be
@@ -309,6 +443,8 @@ impl Programs {
     /// In case of [`PrepareProgramError::NotFound`], the program is fetched through the
     /// `content-address-fetch` interface, as soon as its handler is set.
     ///
+    /// If the program has been compiled, its artifact is sent to the handler of the `cache` interface.
+    ///
     /// # Panic
     ///
     /// Panics if the identifier is invalid.
@@ -316,8 +452,18 @@ impl Programs {
         &mut self,
         executor: &executor::Executor<Mmap, Mmap, Mmap>,
         start_id: u32,
-        outcome: Result<PreparedProgram, PrepareProgramError>,
+        mut outcome: Result<PreparedProgram, PrepareProgramError>,
     ) -> Option<Response> {
+        if let Ok(program) = &mut outcome
+            && let Some(artifact) = program.new_artifact.take()
+        {
+            match &mut self.artifacts_cache {
+                ArtifactsCache::Unavailable => {}
+                ArtifactsCache::Pending { artifacts, .. } => artifacts.push(artifact),
+                ArtifactsCache::Ready => self.store_artifact(executor, artifact),
+            }
+        }
+
         let response = self
             .executor_interface
             .prepare_finished(executor, start_id, outcome)?;
@@ -354,6 +500,55 @@ impl Programs {
         executor: &executor::Executor<Mmap, Mmap, Mmap>,
         public_key: &[u8; 32],
     ) -> Vec<Response> {
+        if *public_key == self.cache_user_public_key {
+            while let Some(message) = executor.next_external_message(public_key) {
+                // The executor always returns valid messages.
+                let message = program_mailbox::decode(&message).unwrap_or_else(|_| unreachable!());
+                let (id, artifact) = match message.kind {
+                    program_mailbox::DeliveryKind::Response { id } => (
+                        id,
+                        // The response to `CacheRequest::Set` doesn't contain anything.
+                        cache::GetResponse::decode(message.message)
+                            .ok()
+                            .and_then(|response| response.value),
+                    ),
+                    program_mailbox::DeliveryKind::HandlerTerminated { id } => {
+                        if let ArtifactsCache::Ready = self.artifacts_cache {
+                            println!(
+                                "Compiled programs are no longer stored: the program that stores \
+                                 them has terminated"
+                            );
+                            self.artifacts_cache = ArtifactsCache::Unavailable;
+                        }
+                        (id, None)
+                    }
+                    // No program can use `init` as a handler through the executor.
+                    program_mailbox::DeliveryKind::Notification { .. }
+                    | program_mailbox::DeliveryKind::Request { .. }
+                    | program_mailbox::DeliveryKind::UserConnected
+                    | program_mailbox::DeliveryKind::UserTerminated => unreachable!(),
+                };
+                let Some(request) = self.cache_requests.remove(&id) else {
+                    // The executor only accepts one response per request.
+                    unreachable!()
+                };
+                if let CacheRequest::Get(mut program) = request {
+                    program.artifact = match (artifact, &self.artifacts_cache) {
+                        (Some(artifact), _) => ProgramArtifact::Use {
+                            key: self.artifacts_key,
+                            artifact: artifact.to_vec(),
+                        },
+                        (None, ArtifactsCache::Unavailable) => ProgramArtifact::Disabled,
+                        (None, _) => ProgramArtifact::Create {
+                            key: self.artifacts_key,
+                        },
+                    };
+                    self.programs_to_prepare.push_back(program);
+                }
+            }
+            return Vec::new();
+        }
+
         if *public_key != self.public_key {
             return self
                 .executor_interface
@@ -529,16 +724,111 @@ impl Programs {
             )
             .unwrap_or_else(|err| panic!("the handler hasn't been set: {err}"));
     }
+    /// Sends an artifact to the handler of the `cache` interface.
+    ///
+    /// # Panic
+    ///
+    /// Panics if [`Programs::artifacts_cache`] has never been [`ArtifactsCache::Ready`].
+    fn store_artifact(
+        &mut self,
+        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        artifact: NewArtifact,
+    ) {
+        let mut request = Vec::with_capacity(artifact.artifact.len() + 64);
+        cache::SetRequest {
+            tag: (),
+            key: &artifact.program_hash,
+            value: &artifact.artifact,
+            expiration: None,
+        }
+        .encode_into(|bytes| request.extend_from_slice(bytes));
+        self.send_to_cache(executor, CacheRequest::Set, &request);
+    }
+
+    /// Sends a request to the handler of the `cache` interface. `message` is the encoding of
+    /// `request`.
+    ///
+    /// # Panic
+    ///
+    /// Panics if [`Programs::artifacts_cache`] has never been [`ArtifactsCache::Ready`].
+    fn send_to_cache(
+        &mut self,
+        executor: &executor::Executor<Mmap, Mmap, Mmap>,
+        request: CacheRequest,
+        message: &[u8],
+    ) {
+        // `u32::MAX` requests don't fit in memory.
+        let id = (self.next_cache_request_id..=u32::MAX)
+            .chain(0..self.next_cache_request_id)
+            .find(|id| !self.cache_requests.contains_key(id))
+            .unwrap_or_else(|| unreachable!());
+        self.next_cache_request_id = id.wrapping_add(1);
+        self.cache_requests.insert(id, request);
+        executor
+            .send_external_message(
+                None,
+                program_mailbox::Delivery {
+                    sender_public_key: &self.cache_user_public_key,
+                    kind: program_mailbox::DeliveryKind::Request {
+                        interface: cache::HASH,
+                        id,
+                    },
+                    message,
+                },
+            )
+            .unwrap_or_else(|err| panic!("the handler hasn't been set: {err}"));
+    }
+}
+
+impl PendingHandler {
+    /// `indices` contains the index in [`Programs::startup_programs`] of each program of the document.
+    ///
+    /// # Panic
+    ///
+    /// Panics if one of the programs isn't in `indices`.
+    fn new(program: &DesignatedProgram, indices: &BTreeMap<&str, usize>) -> Self {
+        PendingHandler {
+            program: indices[program.name.as_str()],
+            after: program
+                .after
+                .iter()
+                .map(|(name, _)| indices[name.as_str()])
+                .collect::<Vec<_>>(),
+        }
+    }
+
+    /// Returns [`StartupProgramState::Started`] with the public key of the handler if all the programs
+    /// have been started, [`StartupProgramState::Failed`] if any of them has failed to start, or
+    /// [`StartupProgramState::Starting`] otherwise.
+    fn state(&self, startup_programs: &[StartupProgram]) -> StartupProgramState {
+        let mut outcome = startup_programs[self.program].state;
+        for index in core::iter::once(&self.program).chain(&self.after) {
+            match startup_programs[*index].state {
+                StartupProgramState::Started(_) => {}
+                StartupProgramState::Failed => return StartupProgramState::Failed,
+                StartupProgramState::WaitingForHandlers | StartupProgramState::Starting => {
+                    outcome = StartupProgramState::Starting;
+                }
+            }
+        }
+        outcome
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Mmap, PrepareProgramError, Programs, Response, StartupProgramState, executor_bindings,
+        ArtifactsCache, Mmap, PrepareProgramError, Programs, Response, StartupProgramState, cache,
+        executor_bindings,
     };
-    use crate::compiler::prepare_program;
-    use alloc::{collections::BTreeMap, format, vec::Vec};
-    use startup_programs_document::{Binding, Document, Handler, Program, ProgramsFetchHandler};
+    use crate::compiler::{ProgramArtifact, prepare_program};
+    use alloc::{
+        collections::{BTreeMap, VecDeque},
+        format,
+        string::String,
+        vec::Vec,
+    };
+    use startup_programs_document::{Binding, DesignatedProgram, Document, Handler, Program};
 
     /// Starts the programs of random documents, then performs random operations, and compares the
     /// outcome with a model of what is expected.
@@ -713,6 +1003,7 @@ mod tests {
             let mut document = Document {
                 programs: BTreeMap::new(),
                 programs_fetch_handler: None,
+                programs_compilation_cache: None,
             };
             rng ^= rng << 13;
             rng ^= rng >> 7;
@@ -789,7 +1080,7 @@ mod tests {
                 .map(|pick| usize::from(*pick) % startup.len().min(2))
                 .collect::<Vec<_>>();
             if let [handler, after @ ..] = &fetch_programs[..] {
-                document.programs_fetch_handler = Some(ProgramsFetchHandler {
+                document.programs_fetch_handler = Some(DesignatedProgram {
                     name: format!("p{handler}"),
                     name_span: 0..0,
                     after: after
@@ -840,7 +1131,7 @@ mod tests {
                     .is_ok()
             );
             let executor = executor_builder.build();
-            let mut programs = Programs::new(PUBLIC_KEY, &document);
+            let mut programs = Programs::new(PUBLIC_KEY, [0xfe; 32], [0; 32], &document);
             assert!(start_all(&mut programs, &executor, &handler_wasm).is_empty());
             assert_eq!(programs.fetch_handler_set, fetch_handler_set);
             assert!(programs.pending_fetch_handler.is_none() || !fetch_handler_set);
@@ -1125,5 +1416,388 @@ mod tests {
         }
 
         assert!(num_outcomes.iter().all(|n| *n >= 5), "{num_outcomes:?}");
+    }
+    /// Starts random programs while the program that handles the `cache` interface answers the
+    /// requests in various incorrect ways, and checks that the artifacts are used only if they are the
+    /// right ones and haven't been altered, and that the correct programs are executed.
+    #[test]
+    fn fuzz_compilation_cache() {
+        const PUBLIC_KEY: [u8; 32] = [0xff; 32];
+        const CACHE_USER_PUBLIC_KEY: [u8; 32] = [0xfe; 32];
+
+        // Forwards the messages that it receives as requests on the interface `[1; 32]`, and the
+        // responses in the other direction. The identifiers of the requests must be less than 24.
+        // Assumes that there is a single user, whose public key is stored at 65536.
+        let cache_wasm = wat_to_wasm::wat_to_wasm!(
+            r#"
+            (module
+              (import "interface-0101010101010101010101010101010101010101010101010101010101010101"
+                "request" (func $request (param i32 i32 i32)))
+              (import "interface" "wait_for_message" (func $wait (param i32 i32) (result i32)))
+              (import "interface" "respond" (func $respond (param i32 i32 i32 i32)))
+              (memory 2)
+              (func (export "main") (local $len i32) (local $start i32)
+                (loop $next
+                  (local.set $len (call $wait (i32.const 0) (i32.const 65536)))
+                  (if (i32.gt_u (local.get $len) (i32.const 65536)) (then (unreachable)))
+                  (if (i32.eq (i32.load8_u (i32.const 34)) (i32.const 1))
+                    (then
+                      (memory.copy (i32.const 65536) (i32.const 2) (i32.const 32))
+                      (call $request (i32.load8_u (i32.const 35)) (i32.const 0) (local.get $len))))
+                  (if (i32.eq (i32.load8_u (i32.const 34)) (i32.const 2))
+                    (then
+                      ;; The length of the message is encoded in 0, 1, or 2 bytes.
+                      (local.set $start
+                        (select
+                          (i32.sub (i32.load8_u (i32.const 36)) (i32.const 0x57))
+                          (i32.const 0)
+                          (i32.ge_u (i32.load8_u (i32.const 36)) (i32.const 0x58))))
+                      (local.set $start (i32.add (local.get $start) (i32.const 37)))
+                      (call $respond (i32.const 65536) (i32.load8_u (i32.const 35))
+                        (local.get $start) (i32.sub (local.get $len) (local.get $start)))))
+                  (br $next))))
+            "#
+        );
+        // Sends a notification that contains one byte, and terminates.
+        let notify_wasm = wat_to_wasm::wat_to_wasm!(
+            r#"
+            (module
+              (import "interface-0101010101010101010101010101010101010101010101010101010101010101"
+                "notification" (func $notify (param i32 i32)))
+              (memory 1)
+              (func (export "main")
+                (i32.store8 (i32.const 0) (i32.const 0x11))
+                (call $notify (i32.const 0) (i32.const 1))))
+            "#
+        );
+        // Location of the value of the byte in the Wasm code.
+        let notify_byte = 3 + notify_wasm
+            .windows(5)
+            .position(|bytes| *bytes == [0x41, 0, 0x41, 0x11, 0x3a])
+            .unwrap_or_else(|| panic!());
+
+        // State of the xorshift random number generator.
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        // Artifacts stored before the last "reboot".
+        let mut previous_entries = BTreeMap::<Vec<u8>, (u8, Vec<u8>)>::new();
+        // Number of times that an artifact has been used, and that each behavior of the cache has
+        // led to a compilation.
+        let mut num_used = 0;
+        let mut num_rejected = [0usize; 8];
+        let mut num_cancelled = 0;
+        let mut num_unavailable = 0;
+
+        for iteration in 0..80u8 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let random = rng.to_le_bytes();
+
+            // The program `n` has `[n; 32]` as hash.
+            let is_designated = random[0] % 16 != 0;
+            let is_broken = random[1] % 16 == 0;
+            let system_interface = BTreeMap::from([(
+                [1; 32],
+                Binding {
+                    interface_span: 0..0,
+                    handler: Handler::System,
+                },
+            )]);
+            let document = Document {
+                programs: [
+                    ("cache", 0xcc, system_interface.clone()),
+                    (
+                        "dependency",
+                        1,
+                        if is_broken {
+                            BTreeMap::new()
+                        } else {
+                            system_interface.clone()
+                        },
+                    ),
+                    ("other", 2, system_interface),
+                ]
+                .into_iter()
+                .map(|(name, hash, interfaces)| {
+                    (
+                        String::from(name),
+                        Program {
+                            name_span: 0..0,
+                            hash: [hash; 32],
+                            hash_span: 0..0,
+                            interfaces,
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+                programs_fetch_handler: None,
+                programs_compilation_cache: is_designated.then(|| DesignatedProgram {
+                    name: String::from("cache"),
+                    name_span: 0..0,
+                    after: Vec::from([(String::from("dependency"), 0..0)]),
+                }),
+            };
+            let mut executor_builder = executor::ExecutorBuilder::new();
+            assert!(
+                executor_builder
+                    .register_native_interface([1; 32], PUBLIC_KEY)
+                    .is_ok()
+            );
+            let executor = executor_builder.build();
+            let mut programs = Programs::new(
+                PUBLIC_KEY,
+                CACHE_USER_PUBLIC_KEY,
+                [iteration; 32],
+                &document,
+            );
+
+            // Entries of the cache, with the byte that the program they come from sends.
+            let mut entries = BTreeMap::<Vec<u8>, (u8, Vec<u8>)>::new();
+            // For each program, a value that is added to the byte that it sends. Modifying it
+            // simulates a disk that contains the wrong program.
+            let mut variants = [0u8; 8];
+            let mut cache_terminated = false;
+
+            // The first round only starts the programs of the document. There are at most 23
+            // requests in total on the `cache` interface.
+            for round in 0..6u32 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let random = rng.to_le_bytes();
+                let was_terminated = cache_terminated;
+
+                // Bytes that are expected to be sent, and requests that must be answered.
+                let mut expected_bytes = Vec::new();
+                let mut expected_responses = Vec::new();
+                if round == 0 {
+                    expected_bytes.push(2);
+                    if !is_broken {
+                        expected_bytes.push(1);
+                    }
+                } else {
+                    if random[0] % 4 == 0 {
+                        variants[usize::from(random[1] % 8)] ^= 0x20;
+                    }
+                    for (id, pick) in (0..).zip(&random[2..3 + usize::from(random[0] >> 7)]) {
+                        // Mostly the same programs, so that they are in the cache.
+                        let program = 2 + pick % 3;
+                        let user = [0x10 + u8::try_from(id).unwrap_or_else(|_| panic!()); 32];
+                        let mut request = Vec::new();
+                        executor_bindings::StartRequest {
+                            tag: (),
+                            hash: [program; 32],
+                            interfaces: executor_bindings::Interfaces(BTreeMap::from([(
+                                [1; 32],
+                                Some(PUBLIC_KEY),
+                            )])),
+                        }
+                        .encode_into(|bytes| request.extend_from_slice(bytes));
+                        let Ok(responses) = programs.request(&executor, user, id, &request) else {
+                            panic!()
+                        };
+                        assert!(responses.is_empty());
+                        programs.make_progress(&executor);
+                        if *pick >= 224 {
+                            programs.user_terminated(&executor, &user);
+                            num_cancelled += 1;
+                        } else {
+                            expected_bytes.push(program + variants[usize::from(program)]);
+                            expected_responses.push((user, id));
+                        }
+                    }
+                }
+
+                // For each response of the cache that `init` hasn't processed yet, whether it
+                // contains an artifact that can be used, and the behavior.
+                let mut answers = VecDeque::<(bool, usize)>::new();
+                let mut bytes = Vec::new();
+                let mut responses = Vec::new();
+                loop {
+                    programs.make_progress(&executor);
+                    while let Some(program) = programs.next_program_to_prepare() {
+                        let start_id = program.id;
+                        let hash = program.hash[0];
+                        let is_disabled = matches!(program.artifact, ProgramArtifact::Disabled);
+                        // There is no lookup until the cache is ready.
+                        let answer = if round == 0 || cache_terminated {
+                            None
+                        } else {
+                            answers.pop_front()
+                        };
+                        let outcome = prepare_program(program, |_| {
+                            if hash == 0xcc {
+                                return Ok(cache_wasm.to_vec());
+                            }
+                            let mut wasm = notify_wasm.to_vec();
+                            wasm[notify_byte] = hash + variants[usize::from(hash)];
+                            Ok(wasm)
+                        });
+                        match &outcome {
+                            Ok(prepared) => {
+                                let is_used = !is_disabled && prepared.new_artifact.is_none();
+                                if let Some((can_use, behavior)) = answer {
+                                    assert!(!is_disabled);
+                                    assert_eq!(is_used, can_use, "{behavior}");
+                                    num_used += usize::from(is_used);
+                                    num_rejected[behavior] += usize::from(!is_used);
+                                } else if !cache_terminated {
+                                    assert!(!is_used);
+                                }
+                                if is_disabled {
+                                    assert!(prepared.new_artifact.is_none());
+                                    num_unavailable += 1;
+                                }
+                            }
+                            Err(PrepareProgramError::Cancelled) => {}
+                            Err(err) => panic!("{err}"),
+                        }
+                        responses.extend(programs.prepare_finished(&executor, start_id, outcome));
+                        programs.make_progress(&executor);
+                    }
+
+                    match executor.run() {
+                        executor::RunOutcome::Idle => break,
+                        executor::RunOutcome::ExternalMessageReady { program } => {
+                            assert_eq!(program, CACHE_USER_PUBLIC_KEY);
+                            assert!(programs.on_message_ready(&executor, &program).is_empty());
+                        }
+                        executor::RunOutcome::NativeNotification { message, .. } => {
+                            bytes.extend(message);
+                        }
+                        executor::RunOutcome::NativeRequest {
+                            sender,
+                            id,
+                            message,
+                            ..
+                        } => {
+                            assert!(is_designated && !is_broken);
+                            let Ok(message) = program_mailbox::decode(&message) else {
+                                panic!()
+                            };
+                            assert_eq!(*message.sender_public_key, CACHE_USER_PUBLIC_KEY);
+                            let mut response = Vec::new();
+                            if let Ok(request) = cache::SetRequest::decode(message.message) {
+                                let byte = match request.key[0] {
+                                    0xcc => 0xcc,
+                                    program => program + variants[usize::from(program)],
+                                };
+                                entries
+                                    .insert(request.key.to_vec(), (byte, request.value.to_vec()));
+                                cache::SetResponse { tag: () }
+                                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                                executor.respond_native(&[1; 32], &sender, id, response);
+                                continue;
+                            }
+                            let Ok(request) = cache::GetRequest::decode(message.message) else {
+                                panic!()
+                            };
+                            let expected_byte =
+                                request.key[0] + variants[usize::from(request.key[0])];
+
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            let random = rng.to_le_bytes();
+                            let pick = usize::from(random[1]) * 256 + usize::from(random[2]);
+                            let behavior = usize::from(random[0] % 16).saturating_sub(8);
+                            let mut value = entries.get(request.key).cloned();
+                            let mut is_altered = false;
+                            match behavior {
+                                // Correct behavior.
+                                0 => {}
+                                // The entry has disappeared.
+                                1 => value = None,
+                                // One bit is different.
+                                2 => {
+                                    if let Some((_, value)) = &mut value {
+                                        let index = pick % value.len();
+                                        value[index] ^= 1 << (random[3] % 8);
+                                        is_altered = true;
+                                    }
+                                }
+                                // Truncated.
+                                3 => {
+                                    if let Some((_, value)) = &mut value {
+                                        value.truncate(pick % value.len());
+                                        is_altered = true;
+                                    }
+                                }
+                                // Another entry, which might be the right one.
+                                4 => value = entries.values().nth(pick % entries.len()).cloned(),
+                                // Entry from before the last reboot.
+                                5 => {
+                                    value = previous_entries.get(request.key).cloned();
+                                    is_altered = true;
+                                }
+                                // Invalid response.
+                                6 => {
+                                    answers.push_back((false, behavior));
+                                    executor.respond_native(&[1; 32], &sender, id, vec![0xff]);
+                                    continue;
+                                }
+                                _ => {
+                                    executor.terminate_instance(&sender);
+                                    cache_terminated = true;
+                                    num_rejected[behavior] += 1;
+                                    continue;
+                                }
+                            }
+                            answers.push_back((
+                                !is_altered
+                                    && value.as_ref().is_some_and(|(b, _)| *b == expected_byte),
+                                behavior,
+                            ));
+                            cache::GetResponse {
+                                tag: (),
+                                value: value.as_ref().map(|(_, value)| &value[..]),
+                            }
+                            .encode_into(|bytes| response.extend_from_slice(bytes));
+                            executor.respond_native(&[1; 32], &sender, id, response);
+                        }
+                        executor::RunOutcome::Ran
+                        | executor::RunOutcome::NativeUserConnected { .. }
+                        | executor::RunOutcome::NativeUserTerminated { .. } => {}
+                    }
+                }
+
+                // All the programs have been started, no matter what the cache has done.
+                bytes.sort_unstable();
+                expected_bytes.sort_unstable();
+                assert_eq!(bytes, expected_bytes);
+                let mut responded = responses
+                    .iter()
+                    .map(|response| {
+                        assert!(
+                            executor_bindings::ProgramStarted::decode(&response.message).is_ok()
+                        );
+                        (response.requester, response.id)
+                    })
+                    .collect::<Vec<_>>();
+                responded.sort_unstable();
+                assert_eq!(responded, expected_responses);
+                assert!(programs.cache_requests.is_empty());
+
+                let is_ready = matches!(programs.artifacts_cache, ArtifactsCache::Ready);
+                assert_eq!(is_ready, is_designated && !is_broken && !cache_terminated);
+                if round == 0 && is_ready {
+                    // Includes what has been compiled before the cache was ready.
+                    assert!(entries.keys().map(|key| key[0]).eq([1, 2, 0xcc]));
+                }
+                if was_terminated {
+                    assert!(answers.is_empty());
+                }
+            }
+
+            if !entries.is_empty() {
+                previous_entries = entries;
+            }
+        }
+
+        assert!(num_used >= 50, "{num_used}");
+        // The correct behavior leads to a compilation if the program isn't in the cache yet.
+        assert!(num_rejected.iter().all(|n| *n >= 5), "{num_rejected:?}");
+        assert!(num_cancelled >= 5, "{num_cancelled}");
+        assert!(num_unavailable >= 5, "{num_unavailable}");
     }
 }

@@ -17,7 +17,9 @@
 
 use crate::{
     alloc_mmap::Mmap,
-    compiler::{PrepareProgramError, PreparedProgram, ProgramSource, ProgramToPrepare},
+    compiler::{
+        PrepareProgramError, PreparedProgram, ProgramArtifact, ProgramSource, ProgramToPrepare,
+    },
 };
 use alloc::{
     collections::{BTreeMap, VecDeque},
@@ -215,7 +217,7 @@ impl ExecutorInterface {
                         id,
                         hash,
                         interfaces,
-                        state: StartingProgramState::MustPrepare(ProgramSource::Disk(hash)),
+                        state: StartingProgramState::MustPrepare(ProgramSource::Disk),
                         cancelled: Arc::new(AtomicBool::new(false)),
                     },
                 );
@@ -368,6 +370,9 @@ impl ExecutorInterface {
     /// Returns a program that must be loaded and compiled, or `None` if there isn't any. Each program
     /// is only returned once, except if it has been fetched in the meantime.
     ///
+    /// [`ProgramToPrepare::artifact`] is always [`ProgramArtifact::Disabled`], but can be modified.
+    /// [`PreparedProgram::new_artifact`] is ignored.
+    ///
     /// Must be called after [`ExecutorInterface::request`] and
     /// [`ExecutorInterface::fetch_finished`].
     ///
@@ -385,7 +390,9 @@ impl ExecutorInterface {
             };
             return Some(ProgramToPrepare {
                 id: *start_id,
+                hash: program.hash,
                 source,
+                artifact: ProgramArtifact::Disabled,
                 cancelled: Arc::clone(&program.cancelled),
             });
         }
@@ -436,6 +443,7 @@ impl ExecutorInterface {
                 Ok(PreparedProgram {
                     public_key,
                     instance,
+                    new_artifact: _,
                 }) => self.start(
                     executor,
                     program.requester,

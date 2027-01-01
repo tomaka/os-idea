@@ -1854,6 +1854,32 @@ impl<'a, TCodeAlloc: Allocator> ModuleCompilation<'a, TCodeAlloc> {
         self.inner.compile_next(buffers)
     }
 
+    /// See [`low_level_vm::Compilation::export_code`].
+    ///
+    /// # Panic
+    ///
+    /// Panics if a call to [`ModuleCompilation::compile_next`] has panicked.
+    #[inline]
+    pub fn export_code(&mut self) -> Option<Vec<u8>> {
+        self.inner.export_code()
+    }
+
+    /// See [`low_level_vm::Compilation::import_code`].
+    ///
+    /// # Safety
+    ///
+    /// `code` must have been returned by [`ModuleCompilation::export_code`] for the exact same Wasm
+    /// module, during the same execution of the program that uses this library.
+    ///
+    /// # Panic
+    ///
+    /// Panics if `code` is truncated.
+    #[inline]
+    pub unsafe fn import_code(&mut self, code: &[u8]) {
+        // SAFETY: same requirements.
+        unsafe { self.inner.import_code(code) }
+    }
+
     /// Compiles the functions that haven't been compiled yet, if any, and builds the [`Module`].
     ///
     /// See [`low_level_vm::Compilation::finish`] for what is necessary in order to run the module on

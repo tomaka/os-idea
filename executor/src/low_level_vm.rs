@@ -1132,6 +1132,158 @@ impl<'a, TCodeAlloc: Allocator> Compilation<'a, TCodeAlloc> {
         })
     }
 
+    /// Compiles the functions that haven't been compiled yet, if any, and returns the machine code of
+    /// all of them, in an opaque format. It can later be passed to [`Compilation::import_code`] in order
+    /// to not compile the same module again.
+    ///
+    /// The machine code is always the same for a given Wasm module.
+    ///
+    /// Returns `None` if an error has happened, in which case [`Compilation::finish`] returns it.
+    ///
+    /// # Panic
+    ///
+    /// Panics if a call to [`Compilation::compile_next`] has panicked.
+    pub fn export_code(&mut self) -> Option<Vec<u8>> {
+        let mut buffers = CompilationBuffers::new();
+        while self.compile_next(&mut buffers) {}
+        drop(buffers);
+        if self.error.get_mut().is_some() {
+            return None;
+        }
+
+        let mut compiled = mem::take(&mut self.compiled)
+            .into_iter()
+            .collect::<Vec<_>>();
+        compiled.sort_unstable_by_key(|function| function.name);
+
+        // All the integers are in little endian. For each function: its name, the length of its code,
+        // its number of relocations, its code, and its relocations. Each relocation is made of the
+        // offset, the kind, the kind of target, the target, and the addend.
+        let mut out = Vec::with_capacity(
+            compiled
+                .iter()
+                .map(|function| 16 + function.code.len() + function.relocs.len() * 22)
+                .sum::<usize>(),
+        );
+        let mut is_supported = true;
+        for function in &compiled {
+            // Cranelift represents the offsets within a function with `u32`s.
+            let [code_len, num_relocs] = [function.code.len(), function.relocs.len()]
+                .map(|len| u32::try_from(len).unwrap_or_else(|_| unreachable!()));
+            for value in [function.name.0, function.name.1, code_len, num_relocs] {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&function.code);
+            for (offset, kind, target, addend) in &function.relocs {
+                let offset = u32::try_from(*offset).unwrap_or_else(|_| unreachable!());
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.push(match kind {
+                    Reloc::X86CallPCRel4 => 0,
+                    Reloc::X86PCRel4 => 1,
+                    Reloc::Arm64Call => 2,
+                    Reloc::RiscvCallPlt => 3,
+                    Reloc::Abs8 => 4,
+                    _ => {
+                        is_supported = false;
+                        break;
+                    }
+                });
+                match target {
+                    RelocTarget::Compiled(namespace, index) => {
+                        out.push(0);
+                        out.extend_from_slice(&namespace.to_le_bytes());
+                        out.extend_from_slice(&index.to_le_bytes());
+                    }
+                    RelocTarget::Host(addr) => {
+                        out.push(1);
+                        out.extend_from_slice(&addr.to_le_bytes());
+                    }
+                }
+                out.extend_from_slice(&addend.to_le_bytes());
+            }
+        }
+
+        for function in compiled {
+            self.compiled.push(function);
+        }
+        is_supported.then_some(out)
+    }
+
+    /// Uses the given machine code instead of compiling the functions. The functions that have already
+    /// been compiled are discarded, and [`Compilation::compile_next`] has nothing left to do.
+    ///
+    /// The body of the functions isn't validated, as this was done when they were compiled.
+    ///
+    /// # Safety
+    ///
+    /// `code` must have been returned by [`Compilation::export_code`] for the exact same Wasm module,
+    /// during the same execution of the program that uses this library. In particular, the
+    /// code contains addresses of functions of this library, and depends on the version of this library
+    /// and on the features of the CPU.
+    ///
+    /// # Panic
+    ///
+    /// Panics if `code` is truncated.
+    pub unsafe fn import_code(&mut self, mut code: &[u8]) {
+        self.compiled = crossbeam_queue::SegQueue::new();
+        *self.error.get_mut() = None;
+        *self.next_item.get_mut() = self.bodies.len() + self.wrapped_imports.len() + 2;
+
+        /// Removes the first `N` bytes of `code` and returns them.
+        fn take<const N: usize>(code: &mut &[u8]) -> [u8; N] {
+            let Some((bytes, rest)) = code.split_first_chunk::<N>() else {
+                panic!("truncated machine code")
+            };
+            *code = rest;
+            *bytes
+        }
+
+        while !code.is_empty() {
+            let name = (
+                u32::from_le_bytes(take(&mut code)),
+                u32::from_le_bytes(take(&mut code)),
+            );
+            // The VM only supports 64-bit architectures.
+            let [code_len, num_relocs] = [take(&mut code), take(&mut code)].map(|len| {
+                usize::try_from(u32::from_le_bytes(len)).unwrap_or_else(|_| unreachable!())
+            });
+            let Some((function_code, rest)) = code.split_at_checked(code_len) else {
+                panic!("truncated machine code")
+            };
+            code = rest;
+            let relocs = (0..num_relocs)
+                .map(|_| {
+                    let offset = usize::try_from(u32::from_le_bytes(take(&mut code)))
+                        .unwrap_or_else(|_| unreachable!());
+                    let [kind, target_kind] = take(&mut code);
+                    let kind = match kind {
+                        0 => Reloc::X86CallPCRel4,
+                        1 => Reloc::X86PCRel4,
+                        2 => Reloc::Arm64Call,
+                        3 => Reloc::RiscvCallPlt,
+                        4 => Reloc::Abs8,
+                        // Forbidden by the safety requirements.
+                        _ => unreachable!(),
+                    };
+                    let target = if target_kind == 0 {
+                        RelocTarget::Compiled(
+                            u32::from_le_bytes(take(&mut code)),
+                            u32::from_le_bytes(take(&mut code)),
+                        )
+                    } else {
+                        RelocTarget::Host(u64::from_le_bytes(take(&mut code)))
+                    };
+                    (offset, kind, target, i64::from_le_bytes(take(&mut code)))
+                })
+                .collect::<Vec<_>>();
+            self.compiled.push(CompiledFunction {
+                name,
+                code: function_code.to_vec(),
+                relocs,
+            });
+        }
+    }
+
     /// Compiles the functions that haven't been compiled yet, if any, and builds the [`Module`].
     ///
     /// On architectures whose instruction cache isn't coherent with the data cache (AArch64 and
