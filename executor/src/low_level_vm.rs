@@ -9,7 +9,8 @@
 //!
 //! - Function imports only, each with at most four parameters and at most one result. No start
 //!   function.
-//! - Only `i32`, `i64`, `f32` and `f64` value types (no SIMD, no references).
+//! - Only `i32`, `i64`, `f32` and `f64` value types (no SIMD), plus references to exceptions, which
+//!   can't be used in globals, tables, imports, nor exports. No other kind of reference.
 //! - Control flow (`block`, `loop`, `if`/`else`, `br`, `br_if`, `br_table`, `return`,
 //!   `unreachable`), direct and indirect calls, locals, globals, all integer and floating
 //!   point arithmetic and conversions, including the non-trapping float-to-int conversions.
@@ -18,6 +19,8 @@
 //! - At most one linear memory, with explicit bounds checks, including `memory.copy`,
 //!   `memory.fill`, `memory.init`, and `data.drop`. Data segments can be active or passive.
 //! - Shared memories and all the atomic instructions. See below.
+//! - Exceptions, with non-imported tags. The legacy instructions (`try`, `catch`, `delegate`, etc.)
+//!   aren't supported. See below.
 //! - Any number of non-imported `funcref` tables, initialized by active element segments and
 //!   only accessible through `call_indirect`. As no instruction can modify them, their content
 //!   is shared between all the instances of a module.
@@ -63,6 +66,23 @@
 //!
 //! In each case, the code to call in order to continue the execution and its resume index are
 //! written to the `resume_fn` and `resume_idx` fields of the [`VmCtx`].
+//!
+//! # Exceptions
+//!
+//! Throwing an exception consists in writing its values to the values buffer and its tag to the
+//! [`VmCtx`], then jumping to the code that compares the tag with the `catch` clauses of the innermost
+//! `try_table`. If none matches, this code jumps to the one of the parent `try_table`, and so on.
+//!
+//! If no `try_table` of the function catches the exception, the function returns to its caller, but
+//! with [`RESUME_IDX_EXCEPTION`] added to the resume index. In that situation, the caller either
+//! restores its state and jumps to the code of the `try_table` that contains the call site, or, if
+//! there is none, immediately returns to its own caller in the same way. `try_table` consequently costs
+//! nothing when no exception is thrown.
+//!
+//! References to exceptions are opaque 64-bit numbers, equal to 0 if null. The exceptions themselves are
+//! stored by the host, and only if the Wasm code asks for a reference, which is the case of `catch_ref`
+//! and `catch_all_ref`. In order to find out which exceptions can be freed, the host looks for
+//! their references in the Wasm stack, where all the active functions have saved their state.
 //!
 //! # Threads
 //!
@@ -115,6 +135,7 @@ use cranelift_codegen::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use wasmparser::{BlockType, FuncType, Operator, Payload, ValType};
 
+mod exceptions;
 mod liveness;
 mod tests;
 
@@ -148,6 +169,17 @@ const IMPORT_IDX_ATOMIC_WAIT32: u32 = u32::MAX - 1;
 const IMPORT_IDX_ATOMIC_WAIT64: u32 = u32::MAX - 2;
 /// Same as [`IMPORT_IDX_MEMORY_GROW`], for `memory.atomic.notify`.
 const IMPORT_IDX_ATOMIC_NOTIFY: u32 = u32::MAX - 3;
+/// Same as [`IMPORT_IDX_MEMORY_GROW`], in order to store the exception being caught and obtain a
+/// reference to it. Never visible from outside of this module.
+const IMPORT_IDX_STORE_EXCEPTION: u32 = u32::MAX - 4;
+/// Same as [`IMPORT_IDX_MEMORY_GROW`], in order to load the exception that `throw_ref` throws. Never
+/// visible from outside of this module.
+const IMPORT_IDX_LOAD_EXCEPTION: u32 = u32::MAX - 5;
+
+/// Added to the resume index when a function returns to its caller because of an exception. The
+/// number of resume indices of a function is always inferior, as the validator limits the size of
+/// functions.
+const RESUME_IDX_EXCEPTION: u32 = 1 << 31;
 
 // Values written by the compiled code to the `status` field of the [`VmCtx`] before returning
 // to the host.
@@ -168,6 +200,8 @@ const STATUS_TRAP_BAD_SIGNATURE: u32 = 9;
 const STATUS_TRAP_INVALID_CONVERSION: u32 = 10;
 const STATUS_TRAP_UNALIGNED_ATOMIC: u32 = 11;
 const STATUS_TRAP_WAIT_ON_UNSHARED_MEMORY: u32 = 12;
+const STATUS_TRAP_UNCAUGHT_EXCEPTION: u32 = 13;
+const STATUS_TRAP_NULL_EXCEPTION: u32 = 14;
 
 /// A Wasm value.
 ///
@@ -243,6 +277,12 @@ pub enum Trap {
     UnalignedAtomic,
     /// `memory.atomic.wait32` or `memory.atomic.wait64` was executed on a memory that isn't shared.
     WaitOnUnsharedMemory,
+    /// An exception was thrown and the Wasm code doesn't catch it.
+    UncaughtException,
+    /// `throw_ref` was executed on a null reference.
+    NullExceptionReference,
+    /// The Wasm code holds references to too many exceptions.
+    TooManyExceptions,
 }
 
 /// What happened to the execution of Wasm code after [`Instance::call`] or
@@ -353,6 +393,16 @@ struct VmCtx {
     /// Index of the import called by the Wasm code, or [`IMPORT_IDX_MEMORY_GROW`], written by
     /// the compiled code before it yields.
     import_idx: u32,
+    /// Tag of the exception being thrown. Its values are in the values buffer.
+    exception_tag: u32,
+    /// Number of values of the exception being thrown.
+    exception_len: u32,
+    /// Reference to the exception to load or that has been stored. See [`IMPORT_IDX_LOAD_EXCEPTION`]
+    /// and [`IMPORT_IDX_STORE_EXCEPTION`].
+    exception_ref: u64,
+    /// Offset in bytes within the Wasm stack of the end of the frame of the function being executed.
+    /// Only written before yielding with [`IMPORT_IDX_STORE_EXCEPTION`].
+    stack_top: u64,
 }
 
 /// Location and size of a table, accessed by the compiled code.
@@ -385,7 +435,8 @@ struct TableEntry {
     type_id: u64,
 }
 
-/// Signature of a Wasm function, restricted to the supported types.
+/// Signature of a Wasm function, restricted to the supported types. References to exceptions are
+/// represented as `i64`s, and two different Wasm signatures can thus be equal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FuncSig {
     params: Vec<ir::Type>,
@@ -425,8 +476,20 @@ fn val_type(ty: ValType) -> Result<ir::Type, Error> {
         ValType::I64 => Ok(types::I64),
         ValType::F32 => Ok(types::F32),
         ValType::F64 => Ok(types::F64),
+        ValType::Ref(ty) if is_exception_ref(ty.heap_type()) => Ok(types::I64),
         _ => Err(Error::Unsupported("SIMD or reference value type")),
     }
+}
+
+/// Returns `true` if the references to this type are references to exceptions.
+fn is_exception_ref(ty: wasmparser::HeapType) -> bool {
+    matches!(
+        ty,
+        wasmparser::HeapType::Abstract {
+            shared: false,
+            ty: wasmparser::AbstractHeapType::Exn | wasmparser::AbstractHeapType::NoExn,
+        }
+    )
 }
 
 /// Evaluates a constant expression consisting of a single `i32.const`, `i64.const`,
@@ -528,6 +591,9 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
 
         let mut validator = wasmparser::Validator::new();
         let mut types = Vec::new();
+        // Same as `types`, but where references can be distinguished from numbers.
+        let mut wasm_types = Vec::<FuncType>::new();
+        let mut tags = Vec::new();
         let mut imports = Vec::new();
         let mut func_types = Vec::new();
         let mut memory_pages = None;
@@ -550,7 +616,9 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             match payload {
                 Payload::TypeSection(reader) => {
                     for ty in reader.into_iter_err_on_gc_types() {
-                        types.push(FuncSig::from_wasm(&ty?)?);
+                        let ty = ty?;
+                        types.push(FuncSig::from_wasm(&ty)?);
+                        wasm_types.push(ty);
                     }
                 }
                 Payload::FunctionSection(reader) => {
@@ -619,6 +687,15 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                         }
                         if sig.results.len() > 1 {
                             return Err(Error::Unsupported("import with more than one result"));
+                        }
+                        let wasm_type = &wasm_types[ty as usize];
+                        if wasm_type
+                            .params()
+                            .iter()
+                            .chain(wasm_type.results())
+                            .any(|ty| matches!(ty, ValType::Ref(_)))
+                        {
+                            return Err(Error::Unsupported("import that uses references"));
                         }
                         // Imports always precede the function section.
                         func_types.push(ty);
@@ -714,9 +791,24 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
                         elements.push((table_index, offset, items));
                     }
                 }
-                Payload::TagSection(_) => return Err(Error::Unsupported("exceptions")),
+                Payload::TagSection(reader) => {
+                    for tag in reader {
+                        tags.push(tag?.func_type_idx);
+                    }
+                }
                 _ => {}
             }
+        }
+
+        // The user of the VM could otherwise provide invalid references.
+        if exports.iter().any(|(_, func_idx)| {
+            let ty = &wasm_types[func_types[*func_idx as usize] as usize];
+            ty.params()
+                .iter()
+                .chain(ty.results())
+                .any(|ty| matches!(ty, ValType::Ref(_)))
+        }) {
+            return Err(Error::Unsupported("exported function that uses references"));
         }
 
         let funcs = func_types
@@ -724,7 +816,7 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             .map(|idx| types[*idx as usize].clone())
             .collect::<Vec<FuncSig>>();
         // Includes the types that aren't the type of any function, as `call_indirect` writes the
-        // parameters to the values buffer.
+        // parameters to the values buffer, and as `throw` writes the values of the exception.
         let values_len = types
             .iter()
             .map(|sig| sig.params.len().max(sig.results.len()))
@@ -736,10 +828,10 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
         // Identifier of the signature of each type, used to check the signature of the
         // functions called with `call_indirect`. Wasm requires types to be compared
         // structurally, hence why the identifier is the index of the first identical type.
-        let type_ids = types
+        let type_ids = wasm_types
             .iter()
             .map(|sig| {
-                let first = types
+                let first = wasm_types
                     .iter()
                     .position(|other| other == sig)
                     .unwrap_or_else(|| unreachable!());
@@ -770,6 +862,7 @@ impl<'a, TCodeAlloc: Allocator> Builder<'a, TCodeAlloc> {
             error: spin::Mutex::new(None),
             types,
             type_ids,
+            tags,
             func_types,
             funcs,
             imports,
@@ -810,6 +903,8 @@ pub struct Compilation<'a, TCodeAlloc: Allocator> {
     types: Vec<FuncSig>,
     /// Identifier of the signature of each entry of `types`. See [`TableEntry::type_id`].
     type_ids: Vec<u64>,
+    /// Index in `types` of the type of each tag, whose parameters are the values of the exception.
+    tags: Vec<u32>,
     /// Index in `types` of the signature of each function, imported functions first.
     func_types: Vec<u32>,
     /// See [`Module::funcs`].
@@ -949,6 +1044,7 @@ impl<'a, TCodeAlloc: Allocator> Compilation<'a, TCodeAlloc> {
             isa,
             types,
             type_ids,
+            tags,
             funcs,
             imports,
             wrapped_imports,
@@ -975,6 +1071,7 @@ impl<'a, TCodeAlloc: Allocator> Compilation<'a, TCodeAlloc> {
                 builder,
                 types,
                 type_ids,
+                tags,
                 funcs,
                 imports.len(),
                 globals,
@@ -1019,6 +1116,7 @@ impl<'a, TCodeAlloc: Allocator> Compilation<'a, TCodeAlloc> {
                 builder,
                 types,
                 type_ids,
+                tags,
                 funcs,
                 imports.len(),
                 globals,
@@ -1531,7 +1629,8 @@ fn build_entry_trampoline(
 }
 
 /// Builds the function with the same signature as the compiled Wasm functions that the
-/// function called by the host returns to. It writes [`STATUS_FINISHED`] to the [`VmCtx`] and
+/// function called by the host returns to. It writes [`STATUS_FINISHED`] to the [`VmCtx`], or
+/// [`STATUS_TRAP_UNCAUGHT_EXCEPTION`] if the function has returned because of an exception, and
 /// returns to the host.
 fn build_exit_function(
     func: &mut ir::Function,
@@ -1543,8 +1642,15 @@ fn build_exit_function(
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
-    let vmctx = builder.block_params(entry)[0];
-    let status = builder.ins().iconst(types::I32, i64::from(STATUS_FINISHED));
+    let [vmctx, resume_idx] = *builder.block_params(entry) else {
+        unreachable!()
+    };
+    let finished = builder.ins().iconst(types::I32, i64::from(STATUS_FINISHED));
+    let uncaught = builder
+        .ins()
+        .iconst(types::I32, i64::from(STATUS_TRAP_UNCAUGHT_EXCEPTION));
+    // The resume index is 0 if there is no exception.
+    let status = builder.ins().select(resume_idx, uncaught, finished);
     builder.ins().store(
         MemFlagsData::trusted(),
         status,
@@ -1624,6 +1730,8 @@ pub struct Instance<
     stack: Box<[u64], TStackAlloc>,
     /// Linear memory.
     memory: InstanceMemory<TMemAlloc>,
+    /// Exceptions that the Wasm code holds a reference to.
+    exceptions: exceptions::Exceptions,
     // These fields are accessed through raw pointers in `vmctx`.
     _globals: Vec<u64>,
     _data_segments: Vec<DataSegmentInfo>,
@@ -1816,6 +1924,10 @@ impl<
             resume_idx: 0,
             status: STATUS_FINISHED,
             import_idx: 0,
+            exception_tag: 0,
+            exception_len: 0,
+            exception_ref: 0,
+            stack_top: 0,
         }));
 
         Instance {
@@ -1824,6 +1936,7 @@ impl<
             state: InstanceState::Idle,
             stack,
             memory,
+            exceptions: exceptions::Exceptions::new(),
             _globals: globals,
             _data_segments: data_segments,
             _values: values,
@@ -1955,6 +2068,8 @@ impl<
         let (func_idx, offset) = *module.exports.get(export).ok_or(Error::NoSuchExport)?;
         self.write_values(&module.funcs[func_idx as usize].params, args)?;
         self.state = InstanceState::Idle;
+        // References can only be found in the Wasm stack, which is now empty.
+        self.exceptions.clear();
         let code_base = module.code.as_ptr().addr() as u64;
         let exit_fn = code_base + module.exit_offset as u64;
 
@@ -2083,10 +2198,54 @@ impl<
         // compiled code before it returned to the host with a status other than finished
         // or a trap. `self.state` tracks whether this is the case.
         // The Wasm stack and the `VmCtx` outlive the execution.
-        let status = unsafe {
+        let mut status = unsafe {
             entry(vmctx, (*vmctx).resume_fn, (*vmctx).resume_idx);
             (*vmctx).status
         };
+
+        // Store and load exceptions, then continue the execution.
+        while status == STATUS_YIELDED
+            && let import_idx @ (IMPORT_IDX_STORE_EXCEPTION | IMPORT_IDX_LOAD_EXCEPTION) =
+                unsafe { (*vmctx).import_idx }
+        {
+            // SAFETY: the Wasm code isn't running.
+            let vmctx_ref = unsafe { &mut *vmctx };
+            // SAFETY: same. The buffer always has a length of `values_len`.
+            let values = unsafe {
+                slice::from_raw_parts_mut(vmctx_ref.values, self.module.as_ref().values_len)
+            };
+            if import_idx == IMPORT_IDX_STORE_EXCEPTION {
+                let len =
+                    usize::try_from(vmctx_ref.exception_len).unwrap_or_else(|_| unreachable!());
+                let stack_top =
+                    usize::try_from(vmctx_ref.stack_top / 8).unwrap_or_else(|_| unreachable!());
+                let Some(reference) = self.exceptions.insert(
+                    vmctx_ref.exception_tag,
+                    &values[..len],
+                    &self.stack[..stack_top],
+                ) else {
+                    self.state = InstanceState::Idle;
+                    return Err(Error::Trap(Trap::TooManyExceptions));
+                };
+                vmctx_ref.exception_ref = reference;
+            } else {
+                // The validation guarantees that references are never modified by the Wasm code,
+                // and the exceptions whose reference is in the Wasm stack are never removed.
+                let Some((tag, exception_values)) = self.exceptions.get(vmctx_ref.exception_ref)
+                else {
+                    unreachable!()
+                };
+                values[..exception_values.len()].copy_from_slice(exception_values);
+                vmctx_ref.exception_tag = tag;
+                vmctx_ref.exception_len =
+                    u32::try_from(exception_values.len()).unwrap_or_else(|_| unreachable!());
+            }
+            // SAFETY: see above.
+            status = unsafe {
+                entry(vmctx, (*vmctx).resume_fn, (*vmctx).resume_idx);
+                (*vmctx).status
+            };
+        }
 
         let trap = match status {
             STATUS_FINISHED => {
@@ -2165,6 +2324,8 @@ impl<
             STATUS_TRAP_INVALID_CONVERSION => Trap::InvalidConversionToInteger,
             STATUS_TRAP_UNALIGNED_ATOMIC => Trap::UnalignedAtomic,
             STATUS_TRAP_WAIT_ON_UNSHARED_MEMORY => Trap::WaitOnUnsharedMemory,
+            STATUS_TRAP_UNCAUGHT_EXCEPTION => Trap::UncaughtException,
+            STATUS_TRAP_NULL_EXCEPTION => Trap::NullExceptionReference,
             // The compiled code only writes the values above.
             _ => unreachable!(),
         };
@@ -2270,6 +2431,19 @@ enum FrameKind {
         /// Parameters of the `if`, to restore when entering the `else` branch.
         params: Vec<ir::Value>,
     },
+    TryTable {
+        catches: Vec<wasmparser::Catch>,
+        /// Block to jump to when an exception is thrown within the construct, after having written
+        /// it to the [`VmCtx`]. All the variables of [`Translator::stack_vars`] up to the height
+        /// of the construct, and all the locals of `live_locals`, must have been assigned. Filled
+        /// when reaching the end of the construct.
+        handler: ir::Block,
+        /// Whether `handler` is reachable.
+        handler_reached: bool,
+        /// Locals that might be read after an exception has been caught. Same format as
+        /// [`Translator::live_locals`].
+        live_locals: Option<liveness::LocalsSet>,
+    },
     /// Construct found in unreachable code. Only used for keeping track of nesting.
     Dead,
 }
@@ -2285,6 +2459,8 @@ struct Translator<'a> {
     types: &'a [FuncSig],
     /// Identifier of the signature of each entry of `types`. See [`TableEntry::type_id`].
     type_ids: &'a [u64],
+    /// Index in `types` of the type of each tag.
+    tags: &'a [u32],
     funcs: &'a [FuncSig],
     /// Number of imported functions, which are the first entries of `funcs`.
     num_imports: usize,
@@ -2299,6 +2475,12 @@ struct Translator<'a> {
     vmctx: ir::Value,
     /// Blocks where the execution starts, indexed by resume index.
     resume_blocks: Vec<ir::Block>,
+    /// For the call sites located in a `try_table`, block where the execution starts if the callee has
+    /// thrown an exception. Indexed by resume index.
+    exception_blocks: BTreeMap<u32, ir::Block>,
+    /// Block that returns to the caller because of an exception, if it is used. Filled by
+    /// [`Translator::finish`].
+    rethrow_block: Option<ir::Block>,
     /// Offset in bytes of the frame of the function within the Wasm stack.
     fp_var: Variable,
     /// Address of the frame of the function. Must be computed again after every call, as the
@@ -2330,7 +2512,7 @@ struct Translator<'a> {
     /// the entries below its height are assigned a variable, and the corresponding entries of
     /// `stack` are updated with [`FunctionBuilder::use_var`] whenever the translation switches
     /// to a block that isn't dominated by the previous one, which happens on `loop`, `else`,
-    /// and `end`.
+    /// `end`, and when catching an exception.
     ///
     /// Its length is always equal to the height of the innermost frame, not counting the
     /// frames found in unreachable code.
@@ -2345,6 +2527,7 @@ impl<'a> Translator<'a> {
         mut builder: FunctionBuilder<'a>,
         types: &'a [FuncSig],
         type_ids: &'a [u64],
+        tags: &'a [u32],
         funcs: &'a [FuncSig],
         num_imports: usize,
         globals: &'a [Value],
@@ -2366,6 +2549,7 @@ impl<'a> Translator<'a> {
             builder,
             types,
             type_ids,
+            tags,
             funcs,
             num_imports,
             globals,
@@ -2374,6 +2558,8 @@ impl<'a> Translator<'a> {
             entry,
             vmctx,
             resume_blocks: Vec::new(),
+            exception_blocks: BTreeMap::new(),
+            rethrow_block: None,
             fp_var,
             frame_var,
             frame_size_insts: Vec::new(),
@@ -2486,8 +2672,51 @@ impl<'a> Translator<'a> {
             self.builder.ins().return_(&[]);
         }
 
-        // Dispatch on the resume index. Resume indices are always valid, hence why the
-        // default target doesn't matter.
+        // Resume indices are always valid, hence why the default target only matters if the callee
+        // has thrown an exception, which can't happen if there is no tag.
+        let mut default_target = self.resume_blocks[0];
+        if !self.tags.is_empty() {
+            let resume_idx = self.builder.block_params(self.entry)[1];
+            default_target = self.builder.create_block();
+            self.builder.set_cold_block(default_target);
+            self.builder.switch_to_block(default_target);
+            let not_caught = if self.exception_blocks.is_empty() {
+                default_target
+            } else {
+                let not_caught = self.builder.create_block();
+                self.builder.set_cold_block(not_caught);
+                let resume_idx = self
+                    .builder
+                    .ins()
+                    .band_imm_u(resume_idx, i64::from(RESUME_IDX_EXCEPTION - 1));
+                let pool = &mut self.builder.func.dfg.value_lists;
+                let targets = (0..)
+                    .take(self.resume_blocks.len())
+                    .map(|idx| {
+                        let block = self.exception_blocks.get(&idx).unwrap_or(&not_caught);
+                        BlockCall::new(*block, [], pool)
+                    })
+                    .collect::<Vec<_>>();
+                let default = BlockCall::new(not_caught, [], pool);
+                let jt = self
+                    .builder
+                    .create_jump_table(JumpTableData::new(default, &targets));
+                self.builder.ins().br_table(resume_idx, jt);
+                not_caught
+            };
+            if not_caught != default_target {
+                self.builder.switch_to_block(not_caught);
+            }
+            self.load_frame();
+            let rethrow = self.exception_target();
+            self.builder.ins().jump(rethrow, &[]);
+        }
+        if let Some(block) = self.rethrow_block {
+            self.builder.switch_to_block(block);
+            self.return_to_caller(RESUME_IDX_EXCEPTION);
+        }
+
+        // Dispatch on the resume index.
         self.builder.switch_to_block(self.entry);
         let resume_idx = self.builder.block_params(self.entry)[1];
         let pool = &mut self.builder.func.dfg.value_lists;
@@ -2496,9 +2725,10 @@ impl<'a> Translator<'a> {
             .iter()
             .map(|block| BlockCall::new(*block, [], pool))
             .collect::<Vec<_>>();
+        let default_target = BlockCall::new(default_target, [], pool);
         let jt = self
             .builder
-            .create_jump_table(JumpTableData::new(targets[0], &targets));
+            .create_jump_table(JumpTableData::new(default_target, &targets));
         self.builder.ins().br_table(resume_idx, jt);
 
         self.builder.seal_all_blocks();
@@ -2668,7 +2898,7 @@ impl<'a> Translator<'a> {
     /// Writes the Wasm parameters of a call to a Wasm function to the values buffer, saves the
     /// state of the function, and writes the header of the frame of the callee. Must be
     /// followed with a tail call to the callee with a resume index of 0, then with
-    /// [`Translator::restore_state`] with the returned block.
+    /// [`Translator::finish_wasm_call`] with the returned block.
     fn prepare_wasm_call(&mut self, num_params: usize) -> ir::Block {
         // TODO: the parameters (and similarly the results in `emit_return`) are passed through
         // memory; consider adding a few `i64` parameters to `wasm_func_signature` in order to
@@ -2715,8 +2945,61 @@ impl<'a> Translator<'a> {
         block
     }
 
-    /// Writes the results to the values buffer, then tail-calls the location found in the
-    /// header of the frame of the function.
+    /// Continues the translation after the tail call to a Wasm function, and pushes its results on the
+    /// operand stack. `block` must be the block returned by [`Translator::prepare_wasm_call`].
+    fn finish_wasm_call(&mut self, block: ir::Block, results: &[ir::Type]) {
+        // What to do if the callee throws an exception that this function might catch.
+        if let Some((height, live_locals)) = self.frames.iter().rev().find_map(|frame| match &frame
+            .kind
+        {
+            FrameKind::TryTable { live_locals, .. } => Some((frame.height, live_locals.clone())),
+            _ => None,
+        }) {
+            let exception_block = self.builder.create_block();
+            self.builder.set_cold_block(exception_block);
+            let resume_idx =
+                u32::try_from(self.resume_blocks.len() - 1).unwrap_or_else(|_| unreachable!());
+            self.exception_blocks.insert(resume_idx, exception_block);
+
+            // Only what the code that catches the exception needs is restored.
+            let live_locals = mem::replace(&mut self.live_locals, live_locals);
+            let caught_stack = self.stack[..height].to_vec();
+            let stack = mem::replace(&mut self.stack, caught_stack);
+            self.restore_state(exception_block);
+            self.stack = stack;
+            self.live_locals = live_locals;
+            let target = self.exception_target();
+            self.builder.ins().jump(target, &[]);
+        }
+
+        self.restore_state(block);
+        self.push_values(results);
+    }
+
+    /// Returns the block to jump to in order to throw the exception found in the [`VmCtx`] from the
+    /// current location. See [`FrameKind::TryTable`] for the requirements.
+    fn exception_target(&mut self) -> ir::Block {
+        for frame in self.frames.iter_mut().rev() {
+            if let FrameKind::TryTable {
+                handler,
+                handler_reached,
+                ..
+            } = &mut frame.kind
+            {
+                *handler_reached = true;
+                return *handler;
+            }
+        }
+        if let Some(block) = self.rethrow_block {
+            return block;
+        }
+        let block = self.builder.create_block();
+        self.builder.set_cold_block(block);
+        self.rethrow_block = Some(block);
+        block
+    }
+
+    /// Writes the results to the values buffer, then returns to the caller.
     fn emit_return(&mut self, results: &[ir::Value]) {
         if !results.is_empty() {
             let values = self.vmctx_load(offset_of!(VmCtx, values));
@@ -2728,6 +3011,12 @@ impl<'a> Translator<'a> {
                     .store(MemFlagsData::trusted(), *result, values, (i * 8) as i32);
             }
         }
+        self.return_to_caller(0);
+    }
+
+    /// Tail-calls the location found in the header of the frame of the function. `resume_idx_flags` is
+    /// added to the resume index, and must be 0 or [`RESUME_IDX_EXCEPTION`].
+    fn return_to_caller(&mut self, resume_idx_flags: u32) {
         let frame = self.builder.use_var(self.frame_var);
         let [return_fn, return_idx, return_fp] = [0, 8, 16].map(|offset| {
             self.builder
@@ -2740,7 +3029,13 @@ impl<'a> Translator<'a> {
             self.vmctx,
             offset_of!(VmCtx, fp) as i32,
         );
-        let return_idx = self.builder.ins().ireduce(types::I32, return_idx);
+        let mut return_idx = self.builder.ins().ireduce(types::I32, return_idx);
+        if resume_idx_flags != 0 {
+            return_idx = self
+                .builder
+                .ins()
+                .bor_imm_u(return_idx, i64::from(resume_idx_flags));
+        }
         self.builder.ins().return_call_indirect(
             self.wasm_sig,
             return_fn,
@@ -2781,9 +3076,9 @@ impl<'a> Translator<'a> {
         self.builder.switch_to_block(next);
     }
 
-    /// Loads the results of a call to a Wasm function from the values buffer, and pushes them
-    /// on the operand stack.
-    fn push_call_results(&mut self, results: &[ir::Type]) {
+    /// Loads the results of a call to a Wasm function, or the values of an exception, from the values
+    /// buffer, and pushes them on the operand stack.
+    fn push_values(&mut self, results: &[ir::Type]) {
         if results.is_empty() {
             return;
         }
@@ -3047,7 +3342,10 @@ impl<'a> Translator<'a> {
         // In unreachable code, only keep track of the nesting of control constructs.
         if !self.reachable {
             match op {
-                Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } => {
+                Operator::Block { .. }
+                | Operator::Loop { .. }
+                | Operator::If { .. }
+                | Operator::TryTable { .. } => {
                     self.frames.push(Frame {
                         kind: FrameKind::Dead,
                         dest: self.frames.last().unwrap().dest,
@@ -3086,6 +3384,100 @@ impl<'a> Translator<'a> {
                     num_results: results.len(),
                     height: self.stack.len() - params.len(),
                 });
+            }
+            Operator::TryTable { try_table } => {
+                let (params, results) = self.block_type(try_table.ty)?;
+                let dest = self.create_block_with_params(&results);
+                let handler = self.builder.create_block();
+                self.builder.set_cold_block(handler);
+                self.assign_stack_vars(self.stack.len() - params.len());
+                self.frames.push(Frame {
+                    kind: FrameKind::TryTable {
+                        catches: try_table.catches,
+                        handler,
+                        handler_reached: false,
+                        live_locals: self.live_locals.take(),
+                    },
+                    dest,
+                    dest_reached: false,
+                    num_params: params.len(),
+                    num_results: results.len(),
+                    height: self.stack.len() - params.len(),
+                });
+            }
+            Operator::Throw { tag_index } => {
+                let types = self.types;
+                let num_values = types[self.tags[tag_index as usize] as usize].params.len();
+                let values = self.stack.split_off(self.stack.len() - num_values);
+                if !values.is_empty() {
+                    let buffer = self.vmctx_load(offset_of!(VmCtx, values));
+                    for (i, value) in values.into_iter().enumerate() {
+                        // `values_len` is at least the number of parameters of every type.
+                        self.builder.ins().store(
+                            MemFlagsData::trusted(),
+                            value,
+                            buffer,
+                            (i * 8) as i32,
+                        );
+                    }
+                }
+                let tag = self.builder.ins().iconst(i32t, i64::from(tag_index));
+                self.builder.ins().store(
+                    MemFlagsData::trusted(),
+                    tag,
+                    self.vmctx,
+                    offset_of!(VmCtx, exception_tag) as i32,
+                );
+                let len = self.builder.ins().iconst(i32t, num_values as i64);
+                self.builder.ins().store(
+                    MemFlagsData::trusted(),
+                    len,
+                    self.vmctx,
+                    offset_of!(VmCtx, exception_len) as i32,
+                );
+                let target = self.exception_target();
+                self.builder.ins().jump(target, &[]);
+                self.reachable = false;
+            }
+            Operator::ThrowRef => {
+                let reference = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let is_null = self.builder.ins().icmp_imm_u(IntCC::Equal, reference, 0);
+                self.trap_if(is_null, STATUS_TRAP_NULL_EXCEPTION);
+                self.builder.ins().store(
+                    MemFlagsData::trusted(),
+                    reference,
+                    self.vmctx,
+                    offset_of!(VmCtx, exception_ref) as i32,
+                );
+                let import_idx = self
+                    .builder
+                    .ins()
+                    .iconst(i32t, i64::from(IMPORT_IDX_LOAD_EXCEPTION));
+                self.builder.ins().store(
+                    MemFlagsData::trusted(),
+                    import_idx,
+                    self.vmctx,
+                    offset_of!(VmCtx, import_idx) as i32,
+                );
+                // The rest of the operand stack is no longer needed.
+                self.stack.truncate(self.stack_vars.len());
+                let (block, resume_idx) = self.save_state();
+                self.yield_to_host(STATUS_YIELDED, resume_idx);
+                self.restore_state(block);
+                let target = self.exception_target();
+                self.builder.ins().jump(target, &[]);
+                self.reachable = false;
+            }
+            Operator::RefNull { hty } if is_exception_ref(hty) => {
+                let v = self.builder.ins().iconst(i64t, 0);
+                self.stack.push(v);
+            }
+            Operator::RefIsNull => {
+                // The only references that can be on the operand stack are the ones to exceptions.
+                let a = self.stack.pop().unwrap_or_else(|| unreachable!());
+                let c = self.builder.ins().icmp_imm_u(IntCC::Equal, a, 0);
+                let v = self.builder.ins().uextend(i32t, c);
+                self.stack.push(v);
             }
             Operator::Loop { blockty } => {
                 let (params, results) = self.block_type(blockty)?;
@@ -3194,11 +3586,108 @@ impl<'a> Translator<'a> {
                 }
                 self.stack.truncate(frame.height);
                 self.stack_vars.truncate(frame.height);
+                if let FrameKind::TryTable {
+                    catches,
+                    handler,
+                    handler_reached: true,
+                    live_locals,
+                } = &frame.kind
+                {
+                    self.builder.switch_to_block(*handler);
+                    // `false` if the previous clauses catch all the exceptions.
+                    let mut is_reachable = true;
+                    for catch in catches {
+                        if !is_reachable {
+                            break;
+                        }
+                        let (tag, label, has_ref) = match *catch {
+                            wasmparser::Catch::One { tag, label } => (Some(tag), label, false),
+                            wasmparser::Catch::OneRef { tag, label } => (Some(tag), label, true),
+                            wasmparser::Catch::All { label } => (None, label, false),
+                            wasmparser::Catch::AllRef { label } => (None, label, true),
+                        };
+                        let mut next = None;
+                        if let Some(tag) = tag {
+                            let next = *next.insert(self.builder.create_block());
+                            self.builder.set_cold_block(next);
+                            let matches = self.builder.create_block();
+                            self.builder.set_cold_block(matches);
+                            let thrown_tag = self.builder.ins().load(
+                                i32t,
+                                MemFlagsData::trusted(),
+                                self.vmctx,
+                                offset_of!(VmCtx, exception_tag) as i32,
+                            );
+                            let is_equal = self.builder.ins().icmp_imm_u(
+                                IntCC::Equal,
+                                thrown_tag,
+                                i64::from(tag),
+                            );
+                            self.builder.ins().brif(is_equal, matches, &[], next, &[]);
+                            self.builder.switch_to_block(matches);
+                        }
+
+                        for (i, var) in self.stack_vars.iter().enumerate() {
+                            self.stack[i] = self.builder.use_var(*var);
+                        }
+                        if has_ref {
+                            let fp = self.builder.use_var(self.fp_var);
+                            let frame_size = self.builder.ins().iconst(i64t, 0);
+                            self.frame_size_insts
+                                .push(self.builder.func.dfg.value_def(frame_size).unwrap_inst());
+                            let stack_top = self.builder.ins().iadd(fp, frame_size);
+                            self.builder.ins().store(
+                                MemFlagsData::trusted(),
+                                stack_top,
+                                self.vmctx,
+                                offset_of!(VmCtx, stack_top) as i32,
+                            );
+                            let import_idx = self
+                                .builder
+                                .ins()
+                                .iconst(i32t, i64::from(IMPORT_IDX_STORE_EXCEPTION));
+                            self.builder.ins().store(
+                                MemFlagsData::trusted(),
+                                import_idx,
+                                self.vmctx,
+                                offset_of!(VmCtx, import_idx) as i32,
+                            );
+                            self.live_locals = live_locals.clone();
+                            let (block, resume_idx) = self.save_state();
+                            self.yield_to_host(STATUS_YIELDED, resume_idx);
+                            self.restore_state(block);
+                        }
+                        if let Some(tag) = tag {
+                            let types = self.types;
+                            self.push_values(&types[self.tags[tag as usize] as usize].params);
+                        }
+                        if has_ref {
+                            let reference = self.vmctx_load(offset_of!(VmCtx, exception_ref));
+                            self.stack.push(reference);
+                        }
+                        // The labels are relative to the parent of the `try_table`.
+                        let (target, n) = self.branch_target(label);
+                        let args = self.top_n(n);
+                        self.builder.ins().jump(target, &args);
+                        self.stack.truncate(frame.height);
+                        match next {
+                            Some(next) => self.builder.switch_to_block(next),
+                            None => is_reachable = false,
+                        }
+                    }
+                    if is_reachable {
+                        let target = self.exception_target();
+                        self.builder.ins().jump(target, &[]);
+                    }
+                }
                 self.builder.switch_to_block(frame.dest);
                 // `use_var` might add parameters to the block, which must be retrieved before.
                 let dest_params = self.builder.block_params(frame.dest).to_vec();
-                for (i, var) in self.stack_vars.iter().enumerate() {
-                    self.stack[i] = self.builder.use_var(*var);
+                // Blocks that can't be reached must stay empty, as nothing terminates them.
+                if frame.dest_reached {
+                    for (i, var) in self.stack_vars.iter().enumerate() {
+                        self.stack[i] = self.builder.use_var(*var);
+                    }
                 }
                 // The entries between the height of the parent frame and the height of the
                 // construct can now be popped, and thus no longer have a variable.
@@ -3310,8 +3799,7 @@ impl<'a> Translator<'a> {
                 self.builder
                     .ins()
                     .return_call(func_ref, &[self.vmctx, zero]);
-                self.restore_state(block);
-                self.push_call_results(&sig.results);
+                self.finish_wasm_call(block, &sig.results);
             }
             Operator::CallIndirect {
                 type_index,
@@ -3375,8 +3863,7 @@ impl<'a> Translator<'a> {
                 self.builder
                     .ins()
                     .return_call_indirect(self.wasm_sig, callee, &[self.vmctx, zero]);
-                self.restore_state(block);
-                self.push_call_results(&sig.results);
+                self.finish_wasm_call(block, &sig.results);
             }
 
             Operator::Drop => {
