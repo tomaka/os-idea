@@ -28,6 +28,11 @@ git -C "$DEST" checkout -q FETCH_HEAD
 
 git -C "$DEST" apply "$SCRIPT_DIR/servo.patch"
 
+# Gives the patched Servo access to the crates and interfaces of Redshirt, such as
+# `kernel-bindings` and `interfaces/tcp.cddl`.
+mkdir -p "$DEST/third_party/redshirt"
+ln -s "$(cd "$SCRIPT_DIR/../.." && pwd)" "$DEST/third_party/redshirt/root"
+
 REGISTRY_SRC="${CARGO_HOME:-$HOME/.cargo}/registry/src"
 for crate_patch in "$SCRIPT_DIR"/crates/*.patch; do
     crate_and_version="$(basename "$crate_patch" .patch)"

@@ -55,7 +55,9 @@ Make the changes in the prepared copy of Servo, then regenerate the patch files 
 `wasm-programs` directory. For Servo:
 
 ```sh
+git -C target/servo add --intent-to-add components third_party/redshirt/include
 git -C target/servo diff $(cat servo/COMMIT) -- . ':(exclude)Cargo.lock' \
+    ':(exclude)third_party/redshirt/root' \
     $(for p in servo/crates/*.patch; do echo ":(exclude)third_party/redshirt/$(basename $p .patch | sed -E 's/-[0-9][0-9.]*(-[0-9]+)?$//')"; done) \
     > servo/servo.patch
 ```

@@ -256,6 +256,20 @@ index 86567f6bb..cc4cdd16a 100644
      not(target_os = "android"),
      not(target_env = "ohos")
  ))]
+diff --git a/components/net/Cargo.toml b/components/net/Cargo.toml
+index 682e20187..4c9d237e0 100644
+--- a/components/net/Cargo.toml
++++ b/components/net/Cargo.toml
+@@ -115,3 +115,9 @@ workspace = true
+ [[test]]
+ name = "main"
+ path = "tests/main.rs"
++
++# Redshirt: connections are opened through the `tcp` and `udp` interfaces. See `redshirt_tcp.rs`.
++[target.'cfg(target_os = "wasi")'.dependencies]
++futures = { workspace = true, features = ["executor"] }
++interface-bindings = { path = "../../third_party/redshirt/root/interface-bindings" }
++kernel-bindings = { path = "../../third_party/redshirt/root/kernel-bindings" }
 diff --git a/components/net/connector.rs b/components/net/connector.rs
 index 5de63d30a..340ee7282 100644
 --- a/components/net/connector.rs
@@ -371,10 +385,10 @@ index c5ca178e8..083872da8 100644
  pub mod http_loader;
 diff --git a/components/net/redshirt_tcp.rs b/components/net/redshirt_tcp.rs
 new file mode 100644
-index 000000000..b4ab3fc12
+index 000000000..535a1fd1d
 --- /dev/null
 +++ b/components/net/redshirt_tcp.rs
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,428 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -382,31 +396,364 @@ index 000000000..b4ab3fc12
 +//! TCP connections on Redshirt.
 +//!
 +//! WASI has no way to open a connection, so on Redshirt the connections are opened through the
-+//! `tcp` interface instead of `tokio::net::TcpStream`. Each connection is exposed to the rest of
-+//! the networking code as one end of an in-memory byte pipe, whose other end is connected to the
-+//! `tcp` interface.
++//! `tcp` interface instead of `tokio::net::TcpStream`, and domain names are resolved by sending DNS
++//! queries through the `udp` interface.
++//!
++//! Each connection is exposed to the rest of the networking code as one end of an in-memory byte
++//! pipe. Two threads move the data between the other end of the pipe and the `tcp` interface, as
++//! waiting for a response of the interface blocks the thread that waits.
 +
 +use std::io;
++use std::net::{IpAddr, Ipv4Addr};
 +use std::pin::Pin;
++use std::sync::{Arc, Mutex};
 +use std::task::{Context, Poll};
 +
 +use hyper_util::client::legacy::connect::{Connected, Connection};
 +use hyper_util::rt::TokioIo;
-+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
++use kernel_bindings::RequestId;
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
++
++mod bindings {
++    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/tcp.cddl");
++    interface_bindings::interface_bindings!("../../third_party/redshirt/root/interfaces/udp.cddl");
++}
++
++use bindings::{tcp, udp};
++
++/// DNS resolvers, which are queried in turn.
++// TODO: obtain the resolvers from the system instead.
++const DNS_RESOLVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
++
++/// Size of the in-memory pipe, in each direction.
++const PIPE_SIZE: usize = 64 * 1024;
 +
 +/// An open TCP connection.
 +pub struct TcpStream {
 +    inner: TokioIo<DuplexStream>,
 +}
 +
-+/// Opens a TCP connection to the given host and port.
++/// Resolves the host and opens a TCP connection to it.
 +pub async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
-+    // TODO: resolve `host` and open the connection through Redshirt's `tcp` interface.
-+    let _ = (host, port);
-+    Err(io::Error::new(
-+        io::ErrorKind::Unsupported,
-+        "opening connections isn't implemented on Redshirt yet",
-+    ))
++    let host = host.to_owned();
++    let (sender, receiver) = tokio::sync::oneshot::channel();
++    std::thread::spawn(move || {
++        let _ = sender.send(resolve(&host).and_then(|address| open(address, port)));
++    });
++    let connection = receiver
++        .await
++        .map_err(|_| io::Error::other("the connection thread has panicked"))??;
++
++    let (ours, theirs) = tokio::io::duplex(PIPE_SIZE);
++    let (mut from_servo, mut to_servo) = tokio::io::split(theirs);
++    let closer = Arc::new(Closer(connection));
++
++    // Moves the data that the remote sends to the pipe.
++    // TODO: if the networking code drops the connection while the remote doesn't send anything,
++    // this thread and the connection remain until the remote closes it.
++    let receive_closer = closer.clone();
++    std::thread::spawn(move || {
++        let _closer = receive_closer;
++        loop {
++            let id = RequestId::allocate();
++            tcp::emit_receive_request_with_id(
++                id.get(),
++                &tcp::ReceiveRequest {
++                    tag: (),
++                    connection: tcp::Connection(connection),
++                },
++            );
++            let Ok(response) = kernel_bindings::next_response(id.get()) else {
++                return;
++            };
++            match tcp::ReceiveResponse::decode(&response) {
++                Ok(tcp::ReceiveResponse::Received(received)) => {
++                    if futures::executor::block_on(to_servo.write_all(received.data)).is_err() {
++                        // The networking code has dropped the connection.
++                        return;
++                    }
++                },
++                Ok(tcp::ReceiveResponse::EndOfData(_)) => {
++                    let _ = futures::executor::block_on(to_servo.shutdown());
++                    return;
++                },
++                _ => return,
++            }
++        }
++    });
++
++    // Moves the data of the pipe to the remote.
++    std::thread::spawn(move || {
++        let _closer = closer;
++        let mut buffer = vec![0; PIPE_SIZE];
++        loop {
++            let Ok(length) = futures::executor::block_on(from_servo.read(&mut buffer)) else {
++                return;
++            };
++            if length == 0 {
++                tcp::emit_finish_sending_notification(&tcp::FinishSendingNotification {
++                    tag: (),
++                    connection: tcp::Connection(connection),
++                });
++                return;
++            }
++            let id = RequestId::allocate();
++            tcp::emit_send_request_with_id(
++                id.get(),
++                &tcp::SendRequest {
++                    tag: (),
++                    connection: tcp::Connection(connection),
++                    data: &buffer[..length],
++                },
++            );
++            let Ok(response) = kernel_bindings::next_response(id.get()) else {
++                return;
++            };
++            if !matches!(
++                tcp::SendResponse::decode(&response),
++                Ok(tcp::SendResponse::Sent(_))
++            ) {
++                return;
++            }
++        }
++    });
++
++    Ok(TcpStream {
++        inner: TokioIo::new(ours),
++    })
++}
++
++/// Closes the connection when dropped, which happens once both threads of the connection have
++/// ended.
++struct Closer(u64);
++
++impl Drop for Closer {
++    fn drop(&mut self) {
++        tcp::emit_close_notification(&tcp::CloseNotification {
++            tag: (),
++            connection: tcp::Connection(self.0),
++        });
++    }
++}
++
++/// Opens a TCP connection, and returns its identifier.
++fn open(address: IpAddr, port: u16) -> io::Result<u64> {
++    let remote_address = match address {
++        IpAddr::V4(address) => {
++            tcp::ConnectRequestRemoteAddress::Ipv4Address(tcp::Ipv4Address(address.octets()))
++        },
++        IpAddr::V6(address) => {
++            tcp::ConnectRequestRemoteAddress::Ipv6Address(tcp::Ipv6Address(address.octets()))
++        },
++    };
++    let id = RequestId::allocate();
++    tcp::emit_connect_request_with_id(
++        id.get(),
++        &tcp::ConnectRequest {
++            tag: (),
++            remote_address,
++            remote_port: u64::from(port),
++        },
++    );
++    let response = kernel_bindings::next_response(id.get())
++        .map_err(|_| io::Error::other("the handler of the `tcp` interface has terminated"))?;
++    match tcp::ConnectResponse::decode(&response) {
++        Ok(tcp::ConnectResponse::Connected(connected)) => Ok(connected.connection.0),
++        Ok(tcp::ConnectResponse::ConnectFailure(failure)) => Err(match failure.reason {
++            tcp::ConnectFailureReason::ConnectionRefused(_) => {
++                io::Error::from(io::ErrorKind::ConnectionRefused)
++            },
++            tcp::ConnectFailureReason::Unreachable(_) => {
++                io::Error::from(io::ErrorKind::HostUnreachable)
++            },
++            tcp::ConnectFailureReason::TimedOut(_) => io::Error::from(io::ErrorKind::TimedOut),
++            tcp::ConnectFailureReason::OtherFailure(_) => {
++                io::Error::other("failed to open the connection")
++            },
++        }),
++        Err(_) => Err(io::Error::other("invalid response of the `tcp` interface")),
++    }
++}
++
++/// UDP port bound for a DNS query.
++struct DnsPort {
++    local_port: u64,
++    /// `true` once the port has been unbound. The port must only be unbound once, as the program
++    /// might bind it again afterwards.
++    unbound: Mutex<bool>,
++}
++
++impl DnsPort {
++    /// Unbinds the port, unless it has already been done. This interrupts the wait for a datagram
++    /// on this port.
++    fn unbind(&self) {
++        let mut unbound = self.unbound.lock().unwrap_or_else(|err| err.into_inner());
++        if !*unbound {
++            *unbound = true;
++            udp::emit_unbind_notification(&udp::UnbindNotification {
++                tag: (),
++                local_port: self.local_port,
++            });
++        }
++    }
++}
++
++/// Returns the address of a host, which is either an IP address or a domain name.
++// TODO: remember the addresses for the duration that the resolver indicates.
++fn resolve(host: &str) -> io::Result<IpAddr> {
++    // IPv6 addresses are between brackets in URLs.
++    let literal = host
++        .strip_prefix('[')
++        .and_then(|host| host.strip_suffix(']'))
++        .unwrap_or(host);
++    if let Ok(address) = literal.parse::<IpAddr>() {
++        return Ok(address);
++    }
++    if host.eq_ignore_ascii_case("localhost") {
++        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
++    }
++
++    let not_found = || io::Error::new(io::ErrorKind::NotFound, format!("failed to resolve {host}"));
++    for (attempt, resolver) in DNS_RESOLVERS.iter().cycle().take(6).enumerate() {
++        let query_id = 0x5a3c ^ u16::try_from(attempt).unwrap_or(0);
++        let query = encode_dns_query(query_id, host).ok_or_else(not_found)?;
++
++        let id = RequestId::allocate();
++        udp::emit_bind_any_request_with_id(id.get(), &udp::BindAnyRequest { tag: () });
++        let response = kernel_bindings::next_response(id.get())
++            .map_err(|_| io::Error::other("the handler of the `udp` interface has terminated"))?;
++        let Ok(udp::BindAnyResponse::BoundAny(bound)) = udp::BindAnyResponse::decode(&response)
++        else {
++            return Err(io::Error::other("no UDP port available"));
++        };
++        let port = Arc::new(DnsPort {
++            local_port: bound.local_port,
++            unbound: Mutex::new(false),
++        });
++
++        udp::emit_udp_ipv4_message(&udp::UdpIpv4Message {
++            tag: (),
++            local_port: port.local_port,
++            remote_address: resolver.octets(),
++            remote_port: 53,
++            payload: &query,
++        });
++
++        let timeout_port = port.clone();
++        std::thread::spawn(move || {
++            std::thread::sleep(std::time::Duration::from_secs(2));
++            timeout_port.unbind();
++        });
++
++        let answer = loop {
++            let id = RequestId::allocate();
++            udp::emit_next_incoming_on_port_request_with_id(
++                id.get(),
++                &udp::NextIncomingOnPortRequest {
++                    tag: (),
++                    local_port: port.local_port,
++                },
++            );
++            let Ok(response) = kernel_bindings::next_response(id.get()) else {
++                break None;
++            };
++            match udp::NextIncomingOnPortResponse::decode(&response) {
++                Ok(udp::NextIncomingOnPortResponse::UdpIpv4Message(message)) => {
++                    match decode_dns_answer(message.payload) {
++                        Some((answer_id, address)) if answer_id == query_id => break Some(address),
++                        _ => continue,
++                    }
++                },
++                Ok(udp::NextIncomingOnPortResponse::UdpIpv6Message(_)) => continue,
++                // The port has been unbound after the timeout.
++                _ => break None,
++            }
++        };
++        port.unbind();
++        match answer {
++            Some(Some(address)) => return Ok(IpAddr::V4(address)),
++            // The resolver has answered that the domain doesn't exist.
++            Some(None) => return Err(not_found()),
++            None => continue,
++        }
++    }
++    Err(not_found())
++}
++
++/// Encodes a recursive query for the `A` records of `domain`.
++///
++/// Returns `None` if `domain` isn't a valid domain name.
++fn encode_dns_query(query_id: u16, domain: &str) -> Option<Vec<u8>> {
++    let mut query = Vec::with_capacity(domain.len() + 18);
++    query.extend_from_slice(&query_id.to_be_bytes());
++    query.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
++    let domain = domain.strip_suffix('.').unwrap_or(domain);
++    if domain.len() > 253 {
++        return None;
++    }
++    for label in domain.split('.') {
++        let len = u8::try_from(label.len())
++            .ok()
++            .filter(|len| (1..=63).contains(len))?;
++        query.push(len);
++        query.extend_from_slice(label.as_bytes());
++    }
++    query.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
++    Some(query)
++}
++
++/// Decodes the answer of a DNS resolver, and returns the identifier of the query and the address
++/// found, if any.
++///
++/// Returns `None` if it isn't an answer.
++fn decode_dns_answer(message: &[u8]) -> Option<(u16, Option<Ipv4Addr>)> {
++    let header = message.first_chunk::<12>()?;
++    if header[2] & 0xf8 != 0x80 {
++        return None;
++    }
++    let query_id = u16::from_be_bytes([header[0], header[1]]);
++    // Error reported by the resolver, for example if the domain doesn't exist.
++    if header[3] & 0x0f != 0 {
++        return Some((query_id, None));
++    }
++
++    // The header is followed with the questions, which consist in a name, a type, and a class.
++    let mut offset = 12;
++    for _ in 0..u16::from_be_bytes([header[4], header[5]]) {
++        offset = skip_dns_name(message, offset)? + 4;
++    }
++    // The questions are followed with the records, which consist in a name, a type, a class, a
++    // time to live, and data preceded with its length.
++    for _ in 0..u16::from_be_bytes([header[6], header[7]]) {
++        offset = skip_dns_name(message, offset)?;
++        let &[type0, type1, class0, class1, _, _, _, _, length0, length1] =
++            message.get(offset..)?.first_chunk::<10>()?;
++        let data = message
++            .get(offset + 10..)?
++            .get(..usize::from(u16::from_be_bytes([length0, length1])))?;
++        if [type0, type1, class0, class1] == [0, 1, 0, 1] {
++            if let Ok(octets) = <[u8; 4]>::try_from(data) {
++                return Some((query_id, Some(Ipv4Addr::from(octets))));
++            }
++        }
++        offset += 10 + data.len();
++    }
++    Some((query_id, None))
++}
++
++/// Returns the offset of what follows the domain name found at `offset`. The returned offset can
++/// be out of bounds.
++///
++/// Returns `None` if the name is truncated.
++fn skip_dns_name(message: &[u8], mut offset: usize) -> Option<usize> {
++    loop {
++        match *message.get(offset)? {
++            0 => return Some(offset + 1),
++            // Pointer to the rest of the name, on two bytes.
++            len if len >= 0xc0 => return Some(offset + 2),
++            len => offset += 1 + usize::from(len),
++        }
++    }
 +}
 +
 +impl hyper::rt::Read for TcpStream {
