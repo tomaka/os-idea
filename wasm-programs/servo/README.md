@@ -40,6 +40,8 @@ Requirements:
 - A clang for the host machine, version 19 or more recent, in `PATH`. SpiderMonkey's build system
   uses it to compile its tools.
 
+From the `wasm-programs` directory:
+
 ```sh
 servo/prepare.sh                   # Clones and patches Servo into `target/servo`.
 source servo/env.sh                # Sets the C and C++ compilers and their flags.
@@ -49,7 +51,8 @@ cargo check -p servo --target wasm32-wasip1-threads --no-default-features --feat
 
 ## Updating the patches
 
-Make the changes in the prepared copy of Servo, then regenerate the patch files. For Servo:
+Make the changes in the prepared copy of Servo, then regenerate the patch files from the
+`wasm-programs` directory. For Servo:
 
 ```sh
 git -C target/servo diff $(cat servo/COMMIT) -- . ':(exclude)Cargo.lock' \

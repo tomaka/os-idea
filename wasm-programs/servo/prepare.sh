@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Prepares a copy of Servo that compiles for the `wasm32-wasip1-threads` target, used by Redshirt.
 #
-# Usage: servo/prepare.sh [destination]
+# Usage, from the `wasm-programs` directory: servo/prepare.sh [destination]
 #
 # Clones Servo at the commit found in `servo/COMMIT` into the destination (by default
-# `target/servo`), applies `servo/servo.patch`, then copies each crate that has a patch in
-# `servo/crates` from the Cargo registry into `third_party/redshirt` and applies its patch.
+# `wasm-programs/target/servo`), applies `servo/servo.patch`, then copies each crate that has a
+# patch in `servo/crates` from the Cargo registry into `third_party/redshirt` and applies its
+# patch.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

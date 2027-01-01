@@ -1,6 +1,6 @@
 # Environment variables needed to compile Servo for `wasm32-wasip1-threads`.
 #
-# Usage: source servo/env.sh
+# Usage, from the `wasm-programs` directory: source servo/env.sh
 #
 # `WASI_SDK_PATH` must point to a wasi-sdk (version 29 or more recent), whose sysroot contains
 # `wasm32-wasip1-threads`, including libc++.
