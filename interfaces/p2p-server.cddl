@@ -1,5 +1,8 @@
-; Runs nodes of the peer-to-peer network. The program that handles this interface doesn't run any
-; node by itself, and can run multiple nodes at the same time.
+; Runs a node of the peer-to-peer network. The program that handles this interface doesn't run any
+; node by itself, and runs at most one node at a time.
+;
+; The node is identified towards the rest of the network by the public key of the machine, as returned
+; by the `machine-id` interface. This is why there can't be multiple ones.
 ;
 ; Every message and every response starts with a tag that identifies its type. Tags are unique
 ; across the whole interface.
@@ -13,15 +16,12 @@ message =
     blob-provide-stop
 
 ; Starts a node. The node runs until the sender of the request terminates, after which it is shut
-; down, and its UDP port and private key can be used again.
+; down, and another node can be started.
 ;
 ; The handler of this interface can announce the public key and the UDP port of the node on the local
 ; network, and connect the node to the ones that it finds there.
 start-node-request = [
     tag: 0,
-    ; Ed25519 private key that identifies the node towards the rest of the network. Must not be
-    ; shared with anyone else than the handler of this interface.
-    private-key: bytes .size 32,
     ; UDP port that the node must listen on, for both IPv4 and IPv6.
     udp-listening-port: 1..65535,
     ; Nodes to contact in order to discover the rest of the network, in no particular order. Can be
@@ -43,7 +43,7 @@ ipv4-address = bytes .size 4
 ipv6-address = bytes .size 16
 
 ; No node has been started, unless the response is `node-started`.
-start-node-response = node-started / udp-port-occupied / private-key-already-used
+start-node-response = node-started / udp-port-occupied / node-already-running
 
 ; The node is running, and is listening on the UDP port. This doesn't mean that it has managed to
 ; contact any other node.
@@ -51,21 +51,21 @@ node-started = [
     tag: 1,
 ]
 
-; The UDP port is already in use, by another node or by another program.
+; The UDP port is already in use by another program.
 udp-port-occupied = [
     tag: 2,
 ]
 
-; The handler of this interface already runs a node that has this private key.
-private-key-already-used = [
+; The handler of this interface already runs a node, or is already starting one.
+node-already-running = [
     tag: 3,
 ]
 
 ; Starts downloading the blob that has the given hash from the nodes of the network that provide it.
 ; The content of the blob is then obtained with `blob-download-next-request`.
 ;
-; The blob is downloaded through all the nodes that the handler of this interface runs, no matter
-; which programs have started them.
+; The blob is downloaded through the node that the handler of this interface runs, no matter which
+; program has started it.
 ;
 ; There is no timeout, and not finding any provider isn't a failure. The request isn't answered
 ; until the start of the blob has been downloaded, which might never happen. In particular, if no
@@ -127,8 +127,8 @@ blob-download-stop = [
     download-id: uint,
 ]
 
-; Provides a blob to the other nodes of the network, through all the nodes that the handler of this
-; interface runs, including the ones that are started later.
+; Provides a blob to the other nodes of the network, through the node that the handler of this
+; interface runs, including if it is started later.
 ;
 ; Blobs are reference counted. Each `blob-provide-start` adds a reference to the blob, that belongs
 ; to the sender. The blob is provided for as long as at least one program has a reference to it.

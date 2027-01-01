@@ -2,7 +2,7 @@
 
 use super::{
     BlobHash, Config, ConnectionKind, DownloadId, Event, Node, NodeAddress, NodeId, Output,
-    is_address_shareable,
+    SignatureId, is_address_shareable,
     message::{self, Nodes, Provider, Request},
     providers::ProviderStore,
     routing_table::{RoutingTable, distance},
@@ -51,6 +51,8 @@ fn fuzz_network() {
         provided: BTreeSet<usize>,
         /// Downloads in progress.
         downloads: BTreeMap<DownloadId, TestDownload>,
+        /// Messages that the node has asked to sign, by time when the signature is ready.
+        signatures: BTreeMap<(Duration, SignatureId), Vec<u8>>,
     }
 
     struct TestDownload {
@@ -284,7 +286,7 @@ fn fuzz_network() {
                 node: Node::new(
                     now,
                     Config {
-                        private_key: machine.private_key,
+                        public_key: node_addresses[index].id.0,
                         randomness_seed,
                         network_id: [5; 32],
                         bootstrap_nodes: if local_discovery {
@@ -301,6 +303,7 @@ fn fuzz_network() {
                 wake_up: None,
                 provided: BTreeSet::new(),
                 downloads: BTreeMap::new(),
+                signatures: BTreeMap::new(),
             });
             started.push(index);
             dirty.insert(index);
@@ -335,6 +338,21 @@ fn fuzz_network() {
                             .set_download_window(*id, position..download.window_end);
                         dirty.insert(index);
                     }
+                }
+                while let Some(entry) = running
+                    .signatures
+                    .first_entry()
+                    .filter(|entry| entry.key().0 <= now)
+                {
+                    let ((_, id), message) = entry.remove_entry();
+                    let signature = ed25519_dalek::Signer::sign(
+                        &ed25519_dalek::SigningKey::from_bytes(&machine.private_key),
+                        &message,
+                    );
+                    running
+                        .node
+                        .inject_signature(now, id, &signature.to_bytes());
+                    dirty.insert(index);
                 }
             }
             if let Some(running) = &machine.running
@@ -426,6 +444,13 @@ fn fuzz_network() {
                                 ),
                             );
                         }
+                    }
+                    Output::Sign { id, message } => {
+                        let delay =
+                            [0, 1_000, 20_000][usize::try_from(rng.next_u32() % 3).unwrap()];
+                        running
+                            .signatures
+                            .insert((now + Duration::from_micros(delay), id), message);
                     }
                     Output::Idle { wake_up } => {
                         assert!(wake_up.is_none_or(|wake_up| wake_up > now));
@@ -574,6 +599,7 @@ fn fuzz_network() {
                             .downloads
                             .values()
                             .filter_map(|download| download.resume)
+                            .chain(running.signatures.keys().next().map(|(time, _)| *time))
                             .chain(running.wake_up)
                     }),
             )
@@ -605,7 +631,7 @@ fn fuzz_network() {
     }) {
         match running.node.poll(now) {
             Output::Event(event) => outputs.push_back(event),
-            Output::SendDatagram(_) => {}
+            Output::SendDatagram(_) | Output::Sign { .. } => {}
             Output::Idle { .. } => panic!(),
         }
     }
@@ -691,7 +717,7 @@ fn fuzz_rogue_remotes() {
             let node = Node::new(
                 now,
                 Config {
-                    private_key: private_keys[index],
+                    public_key: ids[index].0,
                     randomness_seed,
                     network_id,
                     bootstrap_nodes: ids
@@ -717,7 +743,7 @@ fn fuzz_rogue_remotes() {
             rng.fill_bytes(&mut randomness_seed);
             Rogue {
                 endpoint: p2p_lib_quic::Endpoint::new(p2p_lib_quic::Config {
-                    private_key: private_keys[index],
+                    public_key: ids[index].0,
                     randomness_seed,
                     protocols: vec![protocol.clone()],
                     accept_incoming: true,
@@ -926,6 +952,13 @@ fn fuzz_rogue_remotes() {
                             num_downloaded += 1;
                         }
                     }
+                    Output::Sign { id, message } => {
+                        let signature = ed25519_dalek::Signer::sign(
+                            &ed25519_dalek::SigningKey::from_bytes(&private_keys[index]),
+                            &message,
+                        );
+                        node.inject_signature(now, id, &signature.to_bytes());
+                    }
                     Output::Idle { wake_up: time } => {
                         assert!(time.is_none_or(|time| time > now));
                         *wake_up = time;
@@ -942,6 +975,18 @@ fn fuzz_rogue_remotes() {
             loop {
                 while let Some(event) = rogue.endpoint.next_event() {
                     match event {
+                        p2p_lib_quic::Event::SignatureNeeded {
+                            connection,
+                            message,
+                        } => {
+                            let signature = ed25519_dalek::Signer::sign(
+                                &ed25519_dalek::SigningKey::from_bytes(&rogue.private_key),
+                                &message,
+                            );
+                            rogue
+                                .endpoint
+                                .inject_signature(now, connection, &signature.to_bytes());
+                        }
                         p2p_lib_quic::Event::Connected { connection, .. } => {
                             rogue.connections.insert(connection, BTreeSet::new());
                         }

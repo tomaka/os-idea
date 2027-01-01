@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-/// Parses a list of private keys of peer-to-peer servers, in the same order as in the document.
+/// Parses a list of private keys of machines, in the same order as in the document.
 ///
 /// Each line contains a key, as 64 lowercase hexadecimal digits. Empty lines and lines that start
 /// with `#` are ignored.

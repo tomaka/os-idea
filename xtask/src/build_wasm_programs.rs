@@ -1,4 +1,4 @@
-use crate::{cargo, disk_image};
+use crate::{cargo, disk_image, p2p_private_keys};
 use std::{fs, path::Path, path::PathBuf, process};
 
 /// Builds the Wasm programs of the `wasm-programs` workspace, and returns the hash of each
@@ -11,6 +11,9 @@ use std::{fs, path::Path, path::PathBuf, process};
 /// returned paths and hashes are the ones of the rewritten binaries, which are written to the
 /// `target/redshirt` directory of the workspace.
 ///
+/// `machine_private_key` is the Ed25519 private key that identifies the machine. It is embedded in the
+/// `machine-id` program, whose binary must thus be kept secret.
+///
 /// # Panic
 ///
 /// Panics if the build fails, if reading a resulting binary fails, if rewriting it fails, or
@@ -18,6 +21,7 @@ use std::{fs, path::Path, path::PathBuf, process};
 pub fn build_wasm_programs_unordered(
     multi: &indicatif::MultiProgress,
     project_root: &Path,
+    machine_private_key: &[u8; 32],
 ) -> Vec<([u8; 32], PathBuf)> {
     let workspace_dir = project_root.join("wasm-programs");
     let bar = multi.add(indicatif::ProgressBar::new_spinner());
@@ -65,6 +69,7 @@ pub fn build_wasm_programs_unordered(
         .to_le_bytes()
         .map(|byte| format!("{byte:02x}"))
         .concat();
+    let machine_private_key = p2p_private_keys::format_key(machine_private_key);
     // TODO: list the members of the workspace instead of hardcoding them?
     // `legacy-files-to-persistent-storage` isn't in the list, as its arguments contain the public key of
     // a user, which isn't known here.
@@ -74,6 +79,7 @@ pub fn build_wasm_programs_unordered(
         "doom",
         "filesystem-coordinator",
         "http3-test",
+        "machine-id",
         "p2p-bin",
         "personal-data-access-granting",
         "tcp-denied",
@@ -106,6 +112,8 @@ pub fn build_wasm_programs_unordered(
         } else if program_name == "cache-prefix-wrapper" {
             // `init` is its only user, and stores the programs that it has compiled.
             vec![program_name, "compilation-artifact-"]
+        } else if program_name == "machine-id" {
+            vec![program_name, &*machine_private_key]
         } else if program_name == "compositor" {
             core::iter::once(program_name)
                 .chain(menu.iter().map(String::as_str))

@@ -37,6 +37,7 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/cache.cd
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/files-disks.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cddl");
+interface_bindings::interface_bindings_definitions_only!("../interfaces/machine-id.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
@@ -48,8 +49,8 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/vulkan.c
 /// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs, for the given
 /// target.
 ///
-/// `p2p_private_key` is the Ed25519 private key of the peer-to-peer server, and `p2p_udp_port` the
-/// UDP port that it listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
+/// `machine_private_key` is the Ed25519 private key that identifies the machine, notably towards the
+/// peer-to-peer network, and `p2p_udp_port` the UDP port that the peer-to-peer server listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
 /// contacts, and can contain the server itself. `include_graphical` indicates whether to include the
 /// `blitz-browser`, `compositor`, and `doom` programs, which are useless on a server.
 /// Building the same code twice with the same parameters gives the same outputs.
@@ -62,7 +63,7 @@ pub fn build(
     multi: &indicatif::MultiProgress,
     project_root: &Path,
     target: Target,
-    p2p_private_key: [u8; 32],
+    machine_private_key: [u8; 32],
     p2p_udp_port: NonZero<u16>,
     bootstrap_nodes: &[bootstrap_nodes::BootstrapNode],
     include_graphical: bool,
@@ -87,7 +88,11 @@ pub fn build(
         firmware,
     } = build_init_gpu_helper::build_init_gpu_helper(multi, project_root, target).unwrap();
     overall.inc(1);
-    let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
+    let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(
+        multi,
+        project_root,
+        &machine_private_key,
+    );
     if !include_graphical {
         wasm_programs.retain(|(_, path)| {
             path.file_stem() != Some(OsStr::new("blitz-browser"))
@@ -99,7 +104,6 @@ pub fn build(
 
     let p2p_server_starter_wasm =
         p2p_server_starter::build_p2p_server_starter(&p2p_server_starter::Config {
-            private_key: p2p_private_key,
             udp_listening_port: p2p_udp_port,
             bootstrap_nodes: bootstrap_nodes
                 .iter()
@@ -171,10 +175,13 @@ pub fn build(
             ][..],
             &[][..],
         ),
+        ("machine-id", &[][..], &[][..]),
         (
             "p2p-bin",
             &[random::HASH, realtime_clock::HASH, timer::HASH, udp::HASH][..],
-            &[][..],
+            // No other program must have access to `machine-id`, as it makes it possible to
+            // impersonate the machine.
+            &[(machine_id::HASH, "machine-id")][..],
         ),
         (
             "p2p-server-starter",

@@ -545,6 +545,16 @@ struct TransportError {
     reason: &'static str,
 }
 
+impl From<tls::Alert> for TransportError {
+    fn from(alert: tls::Alert) -> Self {
+        TransportError {
+            code: 0x100 + u64::from(alert.0),
+            frame_type: 0x06,
+            reason: "TLS handshake failure",
+        }
+    }
+}
+
 /// See [`Connection::process_frames`].
 struct FramesSummary {
     /// `true` if the packet must be acknowledged.
@@ -585,7 +595,7 @@ impl Connection {
         let mut parameters = Vec::new();
         local_transport_parameters(config, local_cid, None).encode(&mut parameters);
         let mut tls = tls::Handshake::new_client(
-            &config.private_key,
+            config.public_key,
             expected_public_key,
             config.protocols.clone(),
             parameters,
@@ -662,7 +672,7 @@ impl Connection {
         )
         .encode(&mut parameters);
         let tls = tls::Handshake::new_server(
-            &config.private_key,
+            config.public_key,
             config.protocols.clone(),
             parameters,
             <[u8; 32]>::try_from(hello_random).unwrap_or_else(|_| unreachable!()),
@@ -932,7 +942,32 @@ impl Connection {
             full_size: data.len() >= 1200,
             data,
         };
-        if let Err(error) = self.process_datagrams(now, datagram) {
+        let outcome = self.process_datagrams(now, VecDeque::from([datagram]));
+        self.finish_processing(now, outcome);
+    }
+
+    /// Continues the handshake after an [`Event::SignatureNeeded`] has been generated. `signature`
+    /// is the signature of the message that it contains.
+    ///
+    /// Has no effect if the connection isn't waiting for a signature.
+    pub fn inject_signature(&mut self, now: Duration, signature: &[u8; 64]) {
+        self.last_now = now;
+        if !matches!(self.state, State::Handshaking) {
+            return;
+        }
+        let outcome = self
+            .tls
+            .inject_signature(signature)
+            .map_err(TransportError::from)
+            .and_then(|()| self.process_tls_progress(now))
+            .and_then(|datagrams| self.process_datagrams(now, VecDeque::from(datagrams)));
+        self.finish_processing(now, outcome);
+    }
+
+    /// Must be called with the outcome of [`Connection::process_datagrams`]. Starts closing the
+    /// connection if it is an error.
+    fn finish_processing(&mut self, now: Duration, outcome: Result<(), TransportError>) {
+        if let Err(error) = outcome {
             self.events.push_back(Event::ConnectionClosed {
                 connection: self.id,
                 reason: CloseReason::LocalError {
@@ -949,15 +984,13 @@ impl Connection {
         self.update_recovery_status(now);
     }
 
-    /// Processes the given datagram, then the packets that had been set aside in
+    /// Processes the given datagrams, then the packets that had been set aside in
     /// [`Connection::undecryptable`] and that can now be decrypted.
     fn process_datagrams(
         &mut self,
         now: Duration,
-        datagram: ReceivedDatagram,
+        mut queue: VecDeque<ReceivedDatagram>,
     ) -> Result<(), TransportError> {
-        let mut queue = VecDeque::from([datagram]);
-
         while let Some(mut datagram) = queue.pop_front() {
             let mut offset = 0;
             let mut first_dcid = None::<Cid>;
@@ -1355,138 +1388,153 @@ impl Connection {
                 }
                 let mut messages = alloc::vec![0; readable];
                 space.crypto_recv.read(&mut messages);
-                self.tls
-                    .inject(level, &messages)
-                    .map_err(|alert| TransportError {
-                        code: 0x100 + u64::from(alert.0),
-                        frame_type: 0x06,
-                        reason: "TLS handshake failure",
-                    })?;
-                for (space, level) in self
-                    .spaces
-                    .iter_mut()
-                    .zip([Level::Initial, Level::Handshake])
-                {
-                    let output = core::mem::take(self.tls.output(level));
-                    space.crypto_send.write(&output);
-                }
-
-                if let Some(parameters) = self.tls.take_peer_transport_parameters() {
-                    let parameters =
-                        transport_parameters::decode(&parameters).ok_or(TransportError {
-                            code: 0x08,
-                            frame_type: 0,
-                            reason: "malformed transport parameters",
-                        })?;
-                    let remote_cid = Some(self.remote_cids[0].cid);
-                    let valid = if self.is_client {
-                        parameters.original_destination_connection_id == Some(self.original_dcid)
-                            && parameters.initial_source_connection_id == remote_cid
-                            && parameters.retry_source_connection_id == self.retry_scid
-                    } else {
-                        parameters.original_destination_connection_id.is_none()
-                            && parameters.initial_source_connection_id == remote_cid
-                            && parameters.retry_source_connection_id.is_none()
-                            && parameters.stateless_reset_token.is_none()
-                            && parameters.preferred_address.is_none()
-                    };
-                    if !valid {
-                        return Err(TransportError {
-                            code: 0x08,
-                            frame_type: 0,
-                            reason: "invalid transport parameters",
-                        });
-                    }
-                    if let Some(token) = parameters.stateless_reset_token {
-                        self.remote_cids[0].reset_token = Some(token);
-                        self.routing_events
-                            .push_back(RoutingEvent::ResetTokenAdded(token));
-                    }
-                    self.remote_max_data = parameters.initial_max_data;
-                    self.remote_max_streams = [
-                        parameters.initial_max_streams_bidi,
-                        parameters.initial_max_streams_uni,
-                    ];
-                    self.recovery
-                        .set_max_ack_delay(Duration::from_millis(parameters.max_ack_delay));
-                    self.remote_parameters = parameters;
-                }
-
-                if let Some(secrets) = self.tls.take_handshake_secrets() {
-                    let (tx, rx) = if self.is_client {
-                        (&secrets.client, &secrets.server)
-                    } else {
-                        (&secrets.server, &secrets.client)
-                    };
-                    self.handshake_keys = Some(KeyPair {
-                        tx: Keys {
-                            packet: PacketKey::new(secrets.suite, tx),
-                            header: HeaderKey::new(secrets.suite, tx),
-                        },
-                        rx: Keys {
-                            packet: PacketKey::new(secrets.suite, rx),
-                            header: HeaderKey::new(secrets.suite, rx),
-                        },
-                    });
-                    queue.extend(self.undecryptable.drain(..));
-                }
-
-                if let Some(secrets) = self.tls.take_application_secrets() {
-                    let (tx, rx) = if self.is_client {
-                        (&secrets.client, &secrets.server)
-                    } else {
-                        (&secrets.server, &secrets.client)
-                    };
-                    let mut next_tx_secret = [0; 32];
-                    crypto::hkdf_expand_label(tx, b"quic ku", &[], &mut next_tx_secret);
-                    let mut next_rx = [0; 32];
-                    crypto::hkdf_expand_label(rx, b"quic ku", &[], &mut next_rx);
-                    let mut next_rx_secret = [0; 32];
-                    crypto::hkdf_expand_label(&next_rx, b"quic ku", &[], &mut next_rx_secret);
-                    self.application_keys = Some(ApplicationKeys {
-                        suite: secrets.suite,
-                        tx_header: HeaderKey::new(secrets.suite, tx),
-                        rx_header: HeaderKey::new(secrets.suite, rx),
-                        tx: PacketKey::new(secrets.suite, tx),
-                        rx: PacketKey::new(secrets.suite, rx),
-                        next_rx: PacketKey::new(secrets.suite, &next_rx),
-                        previous_rx: None,
-                        previous_rx_discard: None,
-                        next_tx_secret,
-                        next_rx_secret,
-                        key_phase: false,
-                        rx_first_packet_number: None,
-                        tx_first_packet_number: None,
-                        phase_acknowledged: false,
-                        update_requested: false,
-                        num_sent: 0,
-                        num_invalid: 0,
-                    });
-                }
-
-                if let (State::Handshaking, Some(remote_public_key)) =
-                    (&self.state, self.tls.peer_public_key())
-                {
-                    // The handshake has just finished.
-                    self.events.push_back(Event::Connected {
-                        connection: self.id,
-                        incoming: !self.is_client,
-                        remote_public_key: *remote_public_key,
-                    });
-                    self.state = State::Established;
-                    if !self.is_client {
-                        // The client has necessarily finished the handshake as well.
-                        self.handshake_confirmed = true;
-                        self.handshake_done_pending = true;
-                        self.discard_keys(now, Level::Handshake);
-                    }
-                    self.issue_cids();
-                    queue.extend(self.undecryptable.drain(..));
-                }
+                self.tls.inject(level, &messages)?;
+                queue.extend(self.process_tls_progress(now)?);
             }
         }
 
         Ok(())
+    }
+
+    /// Must be called after the TLS handshake has progressed. Updates the connection accordingly.
+    ///
+    /// Returns the packets that had been set aside in [`Connection::undecryptable`] and that must
+    /// now be processed again.
+    fn process_tls_progress(
+        &mut self,
+        now: Duration,
+    ) -> Result<Vec<ReceivedDatagram>, TransportError> {
+        let mut decryptable = Vec::new();
+
+        for (space, level) in self
+            .spaces
+            .iter_mut()
+            .zip([Level::Initial, Level::Handshake])
+        {
+            let output = core::mem::take(self.tls.output(level));
+            space.crypto_send.write(&output);
+        }
+
+        if let Some(message) = self.tls.take_message_to_sign() {
+            self.events.push_back(Event::SignatureNeeded {
+                connection: self.id,
+                message,
+            });
+        }
+
+        if let Some(parameters) = self.tls.take_peer_transport_parameters() {
+            let parameters = transport_parameters::decode(&parameters).ok_or(TransportError {
+                code: 0x08,
+                frame_type: 0,
+                reason: "malformed transport parameters",
+            })?;
+            let remote_cid = Some(self.remote_cids[0].cid);
+            let valid = if self.is_client {
+                parameters.original_destination_connection_id == Some(self.original_dcid)
+                    && parameters.initial_source_connection_id == remote_cid
+                    && parameters.retry_source_connection_id == self.retry_scid
+            } else {
+                parameters.original_destination_connection_id.is_none()
+                    && parameters.initial_source_connection_id == remote_cid
+                    && parameters.retry_source_connection_id.is_none()
+                    && parameters.stateless_reset_token.is_none()
+                    && parameters.preferred_address.is_none()
+            };
+            if !valid {
+                return Err(TransportError {
+                    code: 0x08,
+                    frame_type: 0,
+                    reason: "invalid transport parameters",
+                });
+            }
+            if let Some(token) = parameters.stateless_reset_token {
+                self.remote_cids[0].reset_token = Some(token);
+                self.routing_events
+                    .push_back(RoutingEvent::ResetTokenAdded(token));
+            }
+            self.remote_max_data = parameters.initial_max_data;
+            self.remote_max_streams = [
+                parameters.initial_max_streams_bidi,
+                parameters.initial_max_streams_uni,
+            ];
+            self.recovery
+                .set_max_ack_delay(Duration::from_millis(parameters.max_ack_delay));
+            self.remote_parameters = parameters;
+        }
+
+        if let Some(secrets) = self.tls.take_handshake_secrets() {
+            let (tx, rx) = if self.is_client {
+                (&secrets.client, &secrets.server)
+            } else {
+                (&secrets.server, &secrets.client)
+            };
+            self.handshake_keys = Some(KeyPair {
+                tx: Keys {
+                    packet: PacketKey::new(secrets.suite, tx),
+                    header: HeaderKey::new(secrets.suite, tx),
+                },
+                rx: Keys {
+                    packet: PacketKey::new(secrets.suite, rx),
+                    header: HeaderKey::new(secrets.suite, rx),
+                },
+            });
+            decryptable.append(&mut self.undecryptable);
+        }
+
+        if let Some(secrets) = self.tls.take_application_secrets() {
+            let (tx, rx) = if self.is_client {
+                (&secrets.client, &secrets.server)
+            } else {
+                (&secrets.server, &secrets.client)
+            };
+            let mut next_tx_secret = [0; 32];
+            crypto::hkdf_expand_label(tx, b"quic ku", &[], &mut next_tx_secret);
+            let mut next_rx = [0; 32];
+            crypto::hkdf_expand_label(rx, b"quic ku", &[], &mut next_rx);
+            let mut next_rx_secret = [0; 32];
+            crypto::hkdf_expand_label(&next_rx, b"quic ku", &[], &mut next_rx_secret);
+            self.application_keys = Some(ApplicationKeys {
+                suite: secrets.suite,
+                tx_header: HeaderKey::new(secrets.suite, tx),
+                rx_header: HeaderKey::new(secrets.suite, rx),
+                tx: PacketKey::new(secrets.suite, tx),
+                rx: PacketKey::new(secrets.suite, rx),
+                next_rx: PacketKey::new(secrets.suite, &next_rx),
+                previous_rx: None,
+                previous_rx_discard: None,
+                next_tx_secret,
+                next_rx_secret,
+                key_phase: false,
+                rx_first_packet_number: None,
+                tx_first_packet_number: None,
+                phase_acknowledged: false,
+                update_requested: false,
+                num_sent: 0,
+                num_invalid: 0,
+            });
+        }
+
+        if let (State::Handshaking, Some(remote_public_key)) =
+            (&self.state, self.tls.peer_public_key())
+        {
+            // The handshake has just finished.
+            self.events.push_back(Event::Connected {
+                connection: self.id,
+                incoming: !self.is_client,
+                remote_public_key: *remote_public_key,
+            });
+            self.state = State::Established;
+            if !self.is_client {
+                // The client has necessarily finished the handshake as well.
+                self.handshake_confirmed = true;
+                self.handshake_done_pending = true;
+                self.discard_keys(now, Level::Handshake);
+            }
+            self.issue_cids();
+            decryptable.append(&mut self.undecryptable);
+        }
+
+        Ok(decryptable)
     }
 
     /// Processes the frames found in the payload of a packet.

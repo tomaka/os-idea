@@ -36,7 +36,8 @@ enum Command {
         #[arg(long, value_enum)]
         target: Target,
         /// Path to a file created by `generate-p2p-private-key`, which must contain only one key.
-        /// This is the private key of the peer-to-peer server. If not provided, a random key is
+        /// This is the private key of the machine, which notably identifies it towards the
+        /// peer-to-peer network. If not provided, a random key is
         /// generated, and the disk image is different every time it is built.
         #[arg(long)]
         p2p_private_key_path: Option<PathBuf>,
@@ -58,7 +59,8 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Gpu::Framebuffer)]
         gpu: Gpu,
         /// Path to a file created by `generate-p2p-private-key`, which must contain only one key.
-        /// This is the private key of the peer-to-peer server. If not provided, a random key is
+        /// This is the private key of the machine, which notably identifies it towards the
+        /// peer-to-peer network. If not provided, a random key is
         /// generated.
         #[arg(long)]
         p2p_private_key_path: Option<PathBuf>,
@@ -72,8 +74,8 @@ enum Command {
         /// and the `project_id` of the Scaleway project to use.
         #[arg(long)]
         scaleway_credentials_path: PathBuf,
-        /// Path to a file created by `generate-p2p-private-key`, containing the private key of the
-        /// peer-to-peer server of each node, in any order. The keys that don't correspond to any
+        /// Path to a file created by `generate-p2p-private-key`, containing the private key of each
+        /// node, in any order. The keys that don't correspond to any
         /// node are ignored.
         #[arg(long)]
         p2p_private_keys_path: PathBuf,
@@ -92,7 +94,7 @@ enum Command {
         #[arg(long)]
         scaleway_credentials_path: PathBuf,
     },
-    /// Generates a private key for the peer-to-peer server, adds it at the end of a file, and prints
+    /// Generates a private key that identifies a machine, adds it at the end of a file, and prints
     /// the corresponding public key.
     GenerateP2pPrivateKey {
         /// Path of the file. Created if it doesn't exist. Contains one key per line, as 64 lowercase
@@ -354,8 +356,8 @@ fn main() {
         _ => None,
     };
 
-    // For each image to build, the private key of the peer-to-peer server, the UDP port that it
-    // listens on, the fixed IPv6 address of the machine, if any, and the path where to write the
+    // For each image to build, the private key of the machine, the UDP port that the
+    // peer-to-peer server listens on, the fixed IPv6 address of the machine, if any, and the path where to write the
     // image.
     let images = match &cli.command {
         Command::Build {
@@ -745,7 +747,7 @@ fn run_deployment(
     println!("Done.");
 }
 
-/// Reads a file containing private keys of peer-to-peer servers. If it can't be read or if its content is invalid,
+/// Reads a file containing private keys of machines. If it can't be read or if its content is invalid,
 /// prints an error and exits the current process.
 fn read_p2p_private_keys(path: &Path) -> Vec<[u8; 32]> {
     fs::read_to_string(path)

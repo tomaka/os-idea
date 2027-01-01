@@ -26,13 +26,8 @@ fn fuzz() {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
-        let mut private_key = [0; 32];
-        for (index, byte) in private_key.iter_mut().enumerate() {
-            *byte = rng.to_le_bytes()[index % 8].wrapping_mul(u8::try_from(index).unwrap());
-        }
         let [port0, port1, num, ..] = rng.to_be_bytes();
         let config = Config {
-            private_key,
             udp_listening_port: NonZero::new(u16::from_le_bytes([port0, port1]))
                 .unwrap_or(NonZero::<u16>::MAX),
             // From time to time, the request takes more than one page of memory.
@@ -66,7 +61,7 @@ fn fuzz() {
                 .encode_into(|bytes| response.extend_from_slice(bytes)),
             1 => p2p_server::UdpPortOccupied { tag: () }
                 .encode_into(|bytes| response.extend_from_slice(bytes)),
-            2 => p2p_server::PrivateKeyAlreadyUsed { tag: () }
+            2 => p2p_server::NodeAlreadyRunning { tag: () }
                 .encode_into(|bytes| response.extend_from_slice(bytes)),
             // Doesn't fit in the buffer of the program.
             3 => response = vec![0x81; 1000],
@@ -164,7 +159,6 @@ fn fuzz() {
         let state = store.data();
         assert!(state.delivered);
         let request = p2p_server::StartNodeRequest::decode(&state.requests[0].1).unwrap();
-        assert_eq!(request.private_key, config.private_key);
         assert_eq!(
             request.udp_listening_port,
             u64::from(config.udp_listening_port.get())
