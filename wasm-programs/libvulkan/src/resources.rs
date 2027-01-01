@@ -25,7 +25,7 @@ pub struct Resource {
     /// Identifier of the buffer or image in the interface.
     pub id: u64,
     /// Returned by `vkGet*MemoryRequirements`.
-    requirements: vk::MemoryRequirements,
+    pub requirements: vk::MemoryRequirements,
 }
 
 /// Converts a `VkFormat` to the interface. Returns `None` if the interface doesn't know it.
@@ -54,7 +54,7 @@ pub fn interface_layout(layout: vk::ImageLayout) -> vulkan::ImageLayout {
 /// # Safety
 ///
 /// If `sharing_mode` is `VK_SHARING_MODE_CONCURRENT`, `families` must point to `count` items.
-unsafe fn concurrent_families(
+pub unsafe fn concurrent_families(
     sharing_mode: vk::SharingMode,
     count: u32,
     families: *const u32,

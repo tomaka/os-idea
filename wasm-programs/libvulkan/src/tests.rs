@@ -6,7 +6,7 @@
 
 #![cfg(test)]
 
-use crate::{commands, device, instance, pipelines, proc_addr, resources, sync};
+use crate::{commands, device, instance, pipelines, proc_addr, resources, sync, wsi};
 use alloc::{vec, vec::Vec};
 use ash::vk;
 use core::ptr;
@@ -58,7 +58,10 @@ fn random_operations() {
     // SAFETY: the parameters are valid.
     check!(unsafe {
         create_instance(
-            &vk::InstanceCreateInfo::default(),
+            &vk::InstanceCreateInfo::default().enabled_extension_names(&[
+                ash::khr::surface::NAME.as_ptr(),
+                ash::khr::display::NAME.as_ptr(),
+            ]),
             ptr::null(),
             &mut instance_handle,
         )
@@ -168,7 +171,10 @@ fn random_operations() {
         .0;
 
     let mut device_handle = vk::Device::null();
-    let extension_names = [ash::khr::dynamic_rendering::NAME.as_ptr()];
+    let extension_names = [
+        ash::khr::dynamic_rendering::NAME.as_ptr(),
+        ash::khr::swapchain::NAME.as_ptr(),
+    ];
     // SAFETY: the parameters are valid.
     check!(unsafe {
         device::vkCreateDevice(
@@ -749,6 +755,293 @@ fn random_operations() {
             resources::vkDestroyBuffer(device_handle, buffer, ptr::null());
             device::vkFreeMemory(device_handle, memory, ptr::null());
         }
+    }
+
+    // Shows images of random colors on the only display, and checks what the helper shows.
+    let (display_width, display_height) = crate::transport::TEST_DISPLAY_SIZE;
+    let mut display_properties = vk::DisplayPropertiesKHR::default();
+    count = 1;
+    // SAFETY: the parameters are valid.
+    check!(unsafe {
+        wsi::vkGetPhysicalDeviceDisplayPropertiesKHR(
+            physical_device,
+            &mut count,
+            &mut display_properties,
+        )
+    });
+    assert_eq!(count, 1);
+    // SAFETY: the name is a valid string.
+    assert_eq!(
+        unsafe { core::ffi::CStr::from_ptr(display_properties.display_name) },
+        c"test"
+    );
+    let mut mode = vk::DisplayModePropertiesKHR::default();
+    count = 1;
+    // SAFETY: the parameters are valid.
+    check!(unsafe {
+        wsi::vkGetDisplayModePropertiesKHR(
+            physical_device,
+            display_properties.display,
+            &mut count,
+            &mut mode,
+        )
+    });
+    let extent = vk::Extent2D {
+        width: display_width,
+        height: display_height,
+    };
+    assert!(mode.parameters.visible_region == extent);
+    let mut surface = vk::SurfaceKHR::null();
+    // SAFETY: the parameters are valid.
+    check!(unsafe {
+        wsi::vkCreateDisplayPlaneSurfaceKHR(
+            instance_handle,
+            &vk::DisplaySurfaceCreateInfoKHR::default()
+                .display_mode(mode.display_mode)
+                .image_extent(extent),
+            ptr::null(),
+            &mut surface,
+        )
+    });
+    let mut supported = vk::FALSE;
+    // SAFETY: the parameters are valid.
+    check!(unsafe {
+        wsi::vkGetPhysicalDeviceSurfaceSupportKHR(
+            physical_device,
+            family_index,
+            surface,
+            &mut supported,
+        )
+    });
+    assert_eq!(supported, vk::TRUE);
+    let mut capabilities = vk::SurfaceCapabilitiesKHR::default();
+    // SAFETY: the parameters are valid.
+    check!(unsafe {
+        wsi::vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, &mut capabilities)
+    });
+    assert!(capabilities.current_extent == extent);
+    assert!(
+        capabilities
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::TRANSFER_DST)
+    );
+    let mut formats = [vk::SurfaceFormatKHR::default(); 16];
+    count = 16;
+    // SAFETY: the parameters are valid.
+    let result = unsafe {
+        wsi::vkGetPhysicalDeviceSurfaceFormatsKHR(
+            physical_device,
+            surface,
+            &mut count,
+            formats.as_mut_ptr(),
+        )
+    };
+    assert!(result == vk::Result::SUCCESS || result == vk::Result::INCOMPLETE);
+    // The color is checked byte by byte, which is only possible with a `UNORM` format.
+    let Some(format) = formats[..crate::util::usize_from_u32(count)]
+        .iter()
+        .map(|format| format.format)
+        .find(|format| {
+            *format == vk::Format::B8G8R8A8_UNORM || *format == vk::Format::R8G8B8A8_UNORM
+        })
+    else {
+        panic!("no UNORM format")
+    };
+    let mut swapchain = vk::SwapchainKHR::null();
+    // SAFETY: the parameters are valid.
+    check!(unsafe {
+        wsi::vkCreateSwapchainKHR(
+            device_handle,
+            &vk::SwapchainCreateInfoKHR::default()
+                .surface(surface)
+                .min_image_count(capabilities.min_image_count)
+                .image_format(format)
+                .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
+                .image_extent(extent)
+                .image_array_layers(1)
+                .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
+                .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
+                .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                .present_mode(vk::PresentModeKHR::FIFO)
+                .clipped(true),
+            ptr::null(),
+            &mut swapchain,
+        )
+    });
+    let mut image_count = 0;
+    // SAFETY: the parameters are valid.
+    check!(unsafe {
+        wsi::vkGetSwapchainImagesKHR(device_handle, swapchain, &mut image_count, ptr::null_mut())
+    });
+    assert!(image_count >= capabilities.min_image_count);
+    let mut images = vec![vk::Image::null(); crate::util::usize_from_u32(image_count)];
+    // SAFETY: the parameters are valid.
+    check!(unsafe {
+        wsi::vkGetSwapchainImagesKHR(
+            device_handle,
+            swapchain,
+            &mut image_count,
+            images.as_mut_ptr(),
+        )
+    });
+    let mut rendered = vk::Semaphore::null();
+    // SAFETY: the parameters are valid.
+    check!(unsafe {
+        sync::vkCreateSemaphore(
+            device_handle,
+            &vk::SemaphoreCreateInfo::default(),
+            ptr::null(),
+            &mut rendered,
+        )
+    });
+    let _ = crate::transport::take_presented_frames();
+    for _ in 0..8 {
+        let color = rand::random::<[u8; 3]>();
+        let mut image_index = 0;
+        // SAFETY: the parameters are valid.
+        check!(unsafe {
+            wsi::vkAcquireNextImageKHR(
+                device_handle,
+                swapchain,
+                u64::MAX,
+                vk::Semaphore::null(),
+                fence,
+                &mut image_index,
+            )
+        });
+        // SAFETY: the parameters are valid.
+        check!(unsafe { sync::vkWaitForFences(device_handle, 1, &fence, vk::TRUE, u64::MAX) });
+        // SAFETY: the parameters are valid.
+        check!(unsafe { sync::vkResetFences(device_handle, 1, &fence) });
+
+        let image = images[crate::util::usize_from_u32(image_index)];
+        let color_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let mut command_buffer = vk::CommandBuffer::null();
+        // SAFETY: the parameters are valid.
+        check!(unsafe {
+            commands::vkAllocateCommandBuffers(
+                device_handle,
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+                &mut command_buffer,
+            )
+        });
+        // SAFETY: the parameters are valid.
+        unsafe {
+            check!(commands::vkBeginCommandBuffer(
+                command_buffer,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            ));
+            commands::vkCmdPipelineBarrier(
+                command_buffer,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &vk::ImageMemoryBarrier::default()
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(color_range),
+            );
+            commands::vkCmdClearColorImage(
+                command_buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &vk::ClearColorValue {
+                    float32: [
+                        f32::from(color[0]) / 255.0,
+                        f32::from(color[1]) / 255.0,
+                        f32::from(color[2]) / 255.0,
+                        1.0,
+                    ],
+                },
+                1,
+                &color_range,
+            );
+            commands::vkCmdPipelineBarrier(
+                command_buffer,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                1,
+                &vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(color_range),
+            );
+            check!(commands::vkEndCommandBuffer(command_buffer));
+            check!(sync::vkQueueSubmit(
+                queue,
+                1,
+                &vk::SubmitInfo::default()
+                    .command_buffers(&[command_buffer])
+                    .signal_semaphores(&[rendered]),
+                vk::Fence::null(),
+            ));
+        }
+        let mut present_result = vk::Result::ERROR_UNKNOWN;
+        // SAFETY: the parameters are valid.
+        check!(unsafe {
+            wsi::vkQueuePresentKHR(
+                queue,
+                &vk::PresentInfoKHR::default()
+                    .wait_semaphores(&[rendered])
+                    .swapchains(&[swapchain])
+                    .image_indices(&[image_index])
+                    .results(core::slice::from_mut(&mut present_result)),
+            )
+        });
+        assert_eq!(present_result, vk::Result::SUCCESS);
+
+        // The helper shows the image asynchronously. Its messages are processed while waiting
+        // for responses.
+        let mut frames = Vec::new();
+        for _ in 0..10_000 {
+            frames.extend(crate::transport::take_presented_frames());
+            if !frames.is_empty() {
+                break;
+            }
+            // SAFETY: the parameters are valid.
+            check!(unsafe { sync::vkQueueWaitIdle(queue) });
+        }
+        assert_eq!(frames.len(), 1);
+        // The buffers are in the `DRM_FORMAT_XRGB8888` format, in little endian.
+        assert!(
+            frames[0]
+                .chunks(4)
+                .all(|pixel| pixel[..3] == [color[2], color[1], color[0]])
+        );
+
+        // SAFETY: the command buffer isn't used anymore.
+        unsafe { commands::vkFreeCommandBuffers(device_handle, command_pool, 1, &command_buffer) };
+    }
+    // SAFETY: the objects aren't used anymore.
+    unsafe {
+        sync::vkDestroySemaphore(device_handle, rendered, ptr::null());
+        wsi::vkDestroySwapchainKHR(device_handle, swapchain, ptr::null());
+        wsi::vkDestroySurfaceKHR(instance_handle, surface, ptr::null());
     }
 
     // SAFETY: the objects aren't used anymore.

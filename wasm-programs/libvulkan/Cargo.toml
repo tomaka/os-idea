@@ -19,3 +19,4 @@ kernel-bindings = { path = "../../kernel-bindings" }
 [dev-dependencies]
 naga = { version = "31.0.1", default-features = false, features = ["spv-out", "wgsl-in"] }
 rand = "0.10.3"
+rustix = { version = "1.1.7", default-features = false, features = ["fs", "net", "std"] }

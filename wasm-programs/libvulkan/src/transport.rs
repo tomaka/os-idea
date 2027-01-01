@@ -79,7 +79,7 @@ pub fn destroy(object: u64) {
 pub(crate) use request;
 
 #[cfg(test)]
-pub use helper::connect_to_helper;
+pub use helper::{TEST_DISPLAY_SIZE, connect_to_helper, take_presented_frames};
 
 /// Communication with an `init-gpu-helper` process, in tests.
 #[cfg(test)]
@@ -87,8 +87,9 @@ mod helper {
     use alloc::vec::Vec;
     use ash::vk;
     use std::{
+        fs::File,
         io::{Read as _, Write as _},
-        os::unix::net::UnixStream,
+        os::unix::{fs::FileExt as _, net::UnixStream},
         process,
         sync::Mutex,
     };
@@ -99,8 +100,23 @@ mod helper {
         );
     }
 
+    /// Width and height of the only display that the helper has.
+    pub const TEST_DISPLAY_SIZE: (u32, u32) = (40, 24);
+
     /// Socket connected to the helper, or `None` if [`connect_to_helper`] hasn't been called.
     static HELPER: Mutex<Option<UnixStream>> = Mutex::new(None);
+
+    /// Windows that the helper has created: identifier, and buffers shared with the helper.
+    static WINDOWS: Mutex<Vec<(u32, Vec<File>)>> = Mutex::new(Vec::new());
+
+    /// Content of the buffers that the helper has presented, in the `DRM_FORMAT_XRGB8888` format,
+    /// without padding between the rows, that [`take_presented_frames`] hasn't returned yet.
+    static PRESENTED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+    /// Returns the images that the helper has presented since the last call, in order.
+    pub fn take_presented_frames() -> Vec<Vec<u8>> {
+        core::mem::take(&mut *PRESENTED.lock().unwrap_or_else(|err| err.into_inner()))
+    }
 
     /// Compiles `init-gpu-helper`, starts it with the given Vulkan driver, and sends the messages
     /// of the tests to it. Does nothing if the helper is already started.
@@ -160,7 +176,14 @@ mod helper {
         let mut message = Vec::new();
         protocol::protocol::Displays {
             tag: (),
-            displays: Vec::new(),
+            displays: vec![protocol::protocol::Display {
+                name: "test",
+                physical_width: 0,
+                physical_height: 0,
+                width: TEST_DISPLAY_SIZE.0,
+                height: TEST_DISPLAY_SIZE.1,
+                refresh_rate: 60_000,
+            }],
         }
         .encode_into(|bytes| message.extend_from_slice(bytes));
         send(&socket, &message);
@@ -199,6 +222,96 @@ mod helper {
             if let Ok(response) = protocol::protocol::Response::decode(&received) {
                 assert_eq!(response.id, id);
                 return Ok(Vec::from(response.message));
+            } else if let Ok(protocol::protocol::CreateWindow {
+                tag: (),
+                window,
+                display,
+                buffer_count,
+            }) = protocol::protocol::CreateWindow::decode(&received)
+            {
+                assert_eq!(display, 0);
+                let (width, height) = TEST_DISPLAY_SIZE;
+                let buffers = (0..buffer_count)
+                    .map(|_| {
+                        let fd =
+                            rustix::fs::memfd_create("buffer", rustix::fs::MemfdFlags::CLOEXEC)
+                                .unwrap_or_else(|err| panic!("memfd_create failed: {err}"));
+                        rustix::fs::ftruncate(&fd, u64::from(width * 4 * height))
+                            .unwrap_or_else(|err| panic!("ftruncate failed: {err}"));
+                        File::from(fd)
+                    })
+                    .collect::<Vec<_>>();
+                let mut encoded = Vec::new();
+                protocol::protocol::WindowCreated {
+                    tag: (),
+                    window,
+                    pitch: width * 4,
+                }
+                .encode_into(|bytes| encoded.extend_from_slice(bytes));
+                // The file descriptors must be sent at the same time as the start of the message.
+                let Ok(length) = u64::try_from(encoded.len()) else {
+                    unreachable!()
+                };
+                let mut bytes = Vec::from(length.to_le_bytes());
+                bytes.extend_from_slice(&encoded);
+                let fds = buffers
+                    .iter()
+                    .map(std::os::fd::AsFd::as_fd)
+                    .collect::<Vec<_>>();
+                let mut space =
+                    vec![core::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(8))];
+                let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+                assert!(control.push(rustix::net::SendAncillaryMessage::ScmRights(&fds)));
+                let sent = rustix::net::sendmsg(
+                    socket,
+                    &[std::io::IoSlice::new(&bytes)],
+                    &mut control,
+                    rustix::net::SendFlags::empty(),
+                )
+                .unwrap_or_else(|err| panic!("failed to send to init-gpu-helper: {err}"));
+                (&*socket)
+                    .write_all(&bytes[sent..])
+                    .unwrap_or_else(|err| panic!("failed to send to init-gpu-helper: {err}"));
+                WINDOWS
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push((window, buffers));
+            } else if let Ok(protocol::protocol::Present {
+                tag: (),
+                window,
+                buffer,
+            }) = protocol::protocol::Present::decode(&received)
+            {
+                let windows = WINDOWS.lock().unwrap_or_else(|err| err.into_inner());
+                let Some((_, buffers)) = windows.iter().find(|(id, _)| *id == window) else {
+                    panic!("present on an unknown window")
+                };
+                let (width, height) = TEST_DISPLAY_SIZE;
+                let mut frame = vec![0; crate::util::usize_from_u32(width * 4 * height)];
+                buffers[crate::util::usize_from_u32(buffer)]
+                    .read_exact_at(&mut frame, 0)
+                    .unwrap_or_else(|err| panic!("failed to read a buffer: {err}"));
+                PRESENTED
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(frame);
+                // The buffer is considered as no longer shown immediately, so that the helper
+                // can reuse it.
+                let mut encoded = Vec::new();
+                protocol::protocol::BufferReleased {
+                    tag: (),
+                    window,
+                    buffer,
+                }
+                .encode_into(|bytes| encoded.extend_from_slice(bytes));
+                send(socket, &encoded);
+            } else if let Ok(protocol::protocol::DestroyWindow { tag: (), window }) =
+                protocol::protocol::DestroyWindow::decode(&received)
+            {
+                WINDOWS
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .retain(|(id, _)| *id != window);
             }
         }
     }

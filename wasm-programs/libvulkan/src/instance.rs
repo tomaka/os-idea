@@ -20,6 +20,23 @@ pub struct Instance {
     physical_devices: Vec<vk::PhysicalDevice>,
 }
 
+/// Returns the physical devices of an instance, in the order of preference.
+///
+/// # Safety
+///
+/// The instance must be valid, and must not be destroyed during the lifetime `'a`.
+pub unsafe fn physical_devices<'a>(
+    instance: vk::Instance,
+) -> impl Iterator<Item = &'a PhysicalDevice> {
+    // SAFETY: guaranteed by the caller.
+    let instance = unsafe { handles::get::<Instance, _>(instance) };
+    instance
+        .physical_devices
+        .iter()
+        // SAFETY: the physical devices belong to the instance.
+        .map(|physical_device| unsafe { handles::get::<PhysicalDevice, _>(*physical_device) })
+}
+
 /// Object designated by a `VkPhysicalDevice`.
 pub struct PhysicalDevice {
     /// Index of the physical device in the list of the interface.
@@ -31,6 +48,8 @@ pub struct PhysicalDevice {
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     /// Properties of the formats that have already been asked for, by value of `VkFormat`.
     format_properties: Mutex<hashbrown::HashMap<i32, vk::FormatProperties, fnv::FnvBuildHasher>>,
+    /// Displays connected to the physical device, which never change.
+    pub displays: Vec<crate::wsi::Display>,
 }
 
 /// Optional features of a physical device or of a device.
@@ -203,10 +222,18 @@ const API_VERSION: u32 = vk::API_VERSION_1_1;
 pub const DEVICE_EXTENSIONS: &[(&CStr, Option<&str>)] = &[
     (ash::khr::dynamic_rendering::NAME, None),
     (ash::khr::image_format_list::NAME, None),
+    (ash::khr::swapchain::NAME, None),
     (
         ash::ext::provoking_vertex::NAME,
         Some("provokingVertexLast"),
     ),
+];
+
+/// Instance extensions that the library implements.
+pub const INSTANCE_EXTENSIONS: &[&CStr] = &[
+    ash::khr::display::NAME,
+    ash::khr::get_surface_capabilities2::NAME,
+    ash::khr::surface::NAME,
 ];
 
 /// Writes a list of items to the output of a Vulkan function that enumerates something.
@@ -274,9 +301,17 @@ pub unsafe extern "system" fn vkEnumerateInstanceExtensionProperties(
     if !layer_name.is_null() {
         return vk::Result::ERROR_LAYER_NOT_PRESENT;
     }
-    // TODO: support `VK_KHR_surface` once there are surfaces
+    let extensions = INSTANCE_EXTENSIONS
+        .iter()
+        .map(|name| {
+            vk::ExtensionProperties::default()
+                .extension_name(name)
+                .unwrap_or_else(|_| unreachable!())
+                .spec_version(1)
+        })
+        .collect::<Vec<_>>();
     // SAFETY: guaranteed by the caller.
-    unsafe { enumerate(&[], count, properties) }
+    unsafe { enumerate(&extensions, count, properties) }
 }
 
 #[unsafe(no_mangle)]
@@ -299,8 +334,19 @@ pub unsafe extern "system" fn vkCreateInstance(
     if create_info.enabled_layer_count != 0 {
         return vk::Result::ERROR_LAYER_NOT_PRESENT;
     }
-    if create_info.enabled_extension_count != 0 {
-        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+    // SAFETY: guaranteed by the caller.
+    let extensions = unsafe {
+        crate::pipelines::slice(
+            create_info.pp_enabled_extension_names,
+            create_info.enabled_extension_count,
+        )
+    };
+    for extension in extensions {
+        // SAFETY: guaranteed by the caller.
+        let extension = unsafe { CStr::from_ptr(*extension) };
+        if !INSTANCE_EXTENSIONS.contains(&extension) {
+            return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+        }
     }
     let result = request!(
         vulkan::EnumeratePhysicalDevicesRequest { tag: () },
@@ -563,6 +609,7 @@ fn physical_device(index: u32, properties: vulkan::PhysicalDeviceProperties) -> 
             .collect::<Vec<_>>(),
         memory_properties,
         format_properties: Mutex::new(hashbrown::HashMap::default()),
+        displays: crate::wsi::displays(index),
     }
 }
 

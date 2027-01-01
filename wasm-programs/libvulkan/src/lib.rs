@@ -8,16 +8,20 @@
 //!
 //! # Supported API
 //!
-//! The library implements Vulkan 1.1, and the device extensions `VK_KHR_dynamic_rendering`,
-//! `VK_KHR_image_format_list`, and, if the GPU supports it, `VK_EXT_provoking_vertex`. The
-//! differences with a regular driver come from the `vulkan` interface:
+//! The library implements Vulkan 1.1, the instance extensions `VK_KHR_display`,
+//! `VK_KHR_get_surface_capabilities2`, and `VK_KHR_surface`, and the device extensions
+//! `VK_KHR_dynamic_rendering`, `VK_KHR_image_format_list`, `VK_KHR_swapchain`, and, if the GPU
+//! supports it, `VK_EXT_provoking_vertex`. The differences with a regular driver come from the
+//! `vulkan` interface:
 //!
 //! - No memory type is host-coherent. Mapping memory gives access to a copy of the memory that
 //!   lives in the memory of the program. `vkFlushMappedMemoryRanges` sends the modified data, and
 //!   `vkInvalidateMappedMemoryRanges` retrieves the content of the memory.
 //! - Render passes and framebuffers aren't supported. Programs must use dynamic rendering instead.
 //! - Events never block. Waiting for events is a pipeline barrier.
-//! - There is no surface and no swapchain yet.
+//! - Surfaces can only be created from a display, with `vkCreateDisplayPlaneSurfaceKHR`. Each
+//!   display has a single plane, and the images of a swapchain always cover the entire display.
+//!   The only present mode is `VK_PRESENT_MODE_FIFO_KHR`.
 //!
 //! The Vulkan functions assume that the program follows the rules of the specification called
 //! "valid usage". Violating them leads to unpredictable consequences, including crashes.
