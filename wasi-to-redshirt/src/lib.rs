@@ -109,7 +109,9 @@
 //!
 //! There are some differences with the filesystem of a typical operating system:
 //!
-//! - All the dates are 0, and trying to modify them returns `ENOTSUP`.
+//! - Only the modification dates of what the vaults contain are available. They are converted from TAI
+//!   to UTC like the realtime clock. All the other dates are 0, and trying to modify a date returns
+//!   `ENOTSUP`.
 //! - Creating a link returns `ENOTSUP`.
 //! - While a file of a vault is open for writing, removing it, renaming it, or opening it for writing
 //!   from a different program returns `EBUSY`. This isn't the case for `/tmp`.
@@ -1777,7 +1779,8 @@ pub fn rewrite(
                 .call(read_uint_function);
             if is_realtime {
                 // Convert the TAI time into the UTC time that WASI expects, by subtracting the
-                // offset between TAI and UTC, which is 37 seconds.
+                // offset between TAI and UTC, which is 37 seconds. `wasi-filesystem` does the same for
+                // the modification dates.
                 // TODO: this is only correct as long as no new leap second is announced
                 instructions
                     .local_tee(1)

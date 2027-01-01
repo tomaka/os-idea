@@ -25,12 +25,13 @@ pub trait Filesystem {
     /// Removes a file or an empty directory.
     fn remove(&mut self, path: &[&str]) -> Result<(), Error>;
 
-    /// Returns the names and sizes in bytes of all the files that a directory contains, in no
-    /// particular order.
-    fn list_files_unordered(&mut self, path: &[&str]) -> Result<Vec<(String, u64)>, Error>;
+    /// Returns the names of all the files that a directory contains, and information about them, in
+    /// no particular order.
+    fn list_files_unordered(&mut self, path: &[&str])
+    -> Result<Vec<(String, FileMetadata)>, Error>;
 
-    /// Returns the size of a file in bytes.
-    fn file_size(&mut self, path: &[&str]) -> Result<u64, Error>;
+    /// Returns information about a file.
+    fn file_metadata(&mut self, path: &[&str]) -> Result<FileMetadata, Error>;
 
     /// Returns `len` bytes of a file starting at `offset`. The returned data is only shorter if the
     /// end of the file has been reached. `len` must not be more than 16 MiB.
@@ -45,6 +46,16 @@ pub trait Filesystem {
 
     /// Waits until all the previous modifications are physically written.
     fn flush(&mut self) -> Result<(), Error>;
+}
+
+/// Information about a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMetadata {
+    /// In bytes.
+    pub size: u64,
+    /// When the content has been modified for the last time, in nanoseconds since 1970-01-01
+    /// 00:00:00 TAI. 0 if it isn't known.
+    pub modified: u64,
 }
 
 /// Error returned by the functions of [`Filesystem`].
@@ -144,7 +155,10 @@ impl Filesystem for FilesDisks {
         next_outcome()
     }
 
-    fn list_files_unordered(&mut self, path: &[&str]) -> Result<Vec<(String, u64)>, Error> {
+    fn list_files_unordered(
+        &mut self,
+        path: &[&str],
+    ) -> Result<Vec<(String, FileMetadata)>, Error> {
         files_disks::emit_list_directory_request_with_id(
             0,
             &files_disks::ListDirectoryRequest {
@@ -158,7 +172,13 @@ impl Filesystem for FilesDisks {
                 .entries
                 .into_iter()
                 .filter_map(|entry| match entry.metadata.kind {
-                    files_disks::EntryKind::File(file) => Some((entry.name.to_owned(), file.size)),
+                    files_disks::EntryKind::File(file) => Some((
+                        entry.name.to_owned(),
+                        FileMetadata {
+                            size: file.size,
+                            modified: entry.metadata.modified,
+                        },
+                    )),
                     _ => None,
                 })
                 .collect::<Vec<_>>()),
@@ -170,7 +190,7 @@ impl Filesystem for FilesDisks {
         }
     }
 
-    fn file_size(&mut self, path: &[&str]) -> Result<u64, Error> {
+    fn file_metadata(&mut self, path: &[&str]) -> Result<FileMetadata, Error> {
         files_disks::emit_get_metadata_request_with_id(
             0,
             &files_disks::GetMetadataRequest {
@@ -182,8 +202,12 @@ impl Filesystem for FilesDisks {
         match files_disks::GetMetadataResponse::decode(&next_response()) {
             Ok(files_disks::GetMetadataResponse::Metadata(files_disks::Metadata {
                 kind: files_disks::EntryKind::File(file),
+                modified,
                 ..
-            })) => Ok(file.size),
+            })) => Ok(FileMetadata {
+                size: file.size,
+                modified,
+            }),
             Ok(files_disks::GetMetadataResponse::Metadata(_)) => Err(Error::Other),
             Ok(files_disks::GetMetadataResponse::Failure(failure)) => {
                 Err(to_error(&failure.reason))

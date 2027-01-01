@@ -35,6 +35,7 @@ interface_bindings::interface_bindings_definitions_only!(
     "../../interfaces/persistent-storage.cddl"
 );
 interface_bindings::interface_bindings!("../../interfaces/random.cddl");
+interface_bindings::interface_bindings!("../../interfaces/realtime-clock.cddl");
 interface_bindings::interface_bindings!("../../interfaces/timer.cddl");
 
 use alloc::{format, string::String, vec::Vec};
@@ -229,7 +230,7 @@ fn main() {
                         })
                 } else if let Ok(request) = persistent_storage::OpenWriterRequest::decode(content) {
                     vaults
-                        .open_writer(&user, request.vault.0, &request.path.0)
+                        .open_writer(&user, request.vault.0, &request.path.0, realtime_now())
                         .map(|vaults::OpenedWriter { writer, size }| {
                             persistent_storage::WriterOpened {
                                 tag: (),
@@ -244,9 +245,14 @@ fn main() {
                     } else if let Ok(request) =
                         persistent_storage::CreateDirectoryRequest::decode(content)
                     {
-                        vaults.create_directory(&user, request.vault.0, &request.path.0)
+                        vaults.create_directory(
+                            &user,
+                            request.vault.0,
+                            &request.path.0,
+                            realtime_now(),
+                        )
                     } else if let Ok(request) = persistent_storage::RemoveRequest::decode(content) {
-                        vaults.remove(&user, request.vault.0, &request.path.0)
+                        vaults.remove(&user, request.vault.0, &request.path.0, realtime_now())
                     } else if let Ok(request) = persistent_storage::RenameRequest::decode(content) {
                         vaults.rename(
                             &user,
@@ -254,6 +260,7 @@ fn main() {
                             &request.old_path.0,
                             &request.new_path.0,
                             request.replace,
+                            realtime_now(),
                         )
                     } else if let Ok(request) = persistent_storage::WriteRequest::decode(content) {
                         vaults.write(&user, request.writer.0, request.offset, request.data)
@@ -342,6 +349,22 @@ fn monotonic_now() -> u64 {
     let Ok(Ok(response)) = kernel_bindings::next_response(0)
         .as_deref()
         .map(timer::MonotonicNowResponse::decode)
+    else {
+        // The system never terminates and always sends valid responses.
+        unreachable!()
+    };
+    response.nanoseconds
+}
+
+/// Returns the current date, in nanoseconds since 1970-01-01 00:00:00 TAI.
+fn realtime_now() -> u64 {
+    realtime_clock::emit_realtime_now_request_with_id(
+        0,
+        &realtime_clock::RealtimeNowRequest { tag: () },
+    );
+    let Ok(Ok(response)) = kernel_bindings::next_response(0)
+        .as_deref()
+        .map(realtime_clock::RealtimeNowResponse::decode)
     else {
         // The system never terminates and always sends valid responses.
         unreachable!()

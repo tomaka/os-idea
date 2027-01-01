@@ -2348,6 +2348,20 @@ fn execute_filesystem_fuzz() {
     /// Content of a vault. `None` for directories. Doesn't contain the root.
     type Files = BTreeMap<Vec<String>, Option<Vec<u8>>>;
 
+    /// Modification date that the fake handler returns for the given path within a vault. Is 0, which
+    /// means that it isn't known, for some of the paths.
+    fn modification_date(path: &[String]) -> u64 {
+        let hash = path.iter().flat_map(|name| name.bytes()).fold(
+            u64::try_from(path.len()).unwrap_or_else(|_| panic!()),
+            |hash, byte| hash.wrapping_mul(31).wrapping_add(u64::from(byte)) % 1_000_000_007,
+        );
+        if hash.is_multiple_of(4) {
+            0
+        } else {
+            1_700_000_000_000_000_000 + hash
+        }
+    }
+
     /// State of the fake handlers of the interfaces.
     #[derive(Default)]
     struct Handler {
@@ -2432,11 +2446,15 @@ fn execute_filesystem_fuzz() {
                     persistent_storage::File {
                         tag: (),
                         size: u64::try_from(content.len()).unwrap_or_else(|_| panic!()),
+                        modified: persistent_storage::Date(modification_date(&path)),
                     }
                     .encode_into(|bytes| out.extend_from_slice(bytes));
                 } else {
-                    persistent_storage::Directory { tag: () }
-                        .encode_into(|bytes| out.extend_from_slice(bytes));
+                    persistent_storage::Directory {
+                        tag: (),
+                        modified: persistent_storage::Date(modification_date(&path)),
+                    }
+                    .encode_into(|bytes| out.extend_from_slice(bytes));
                 }
                 return Ok(out);
             } else if let Ok(request) = persistent_storage::ListDirectoryRequest::decode(request) {
@@ -2457,10 +2475,14 @@ fn execute_filesystem_fuzz() {
                                 persistent_storage::EntryKind::File(persistent_storage::File {
                                     tag: (),
                                     size: u64::try_from(content.len()).unwrap_or_else(|_| panic!()),
+                                    modified: persistent_storage::Date(modification_date(entry)),
                                 })
                             }
                             None => persistent_storage::EntryKind::Directory(
-                                persistent_storage::Directory { tag: () },
+                                persistent_storage::Directory {
+                                    tag: (),
+                                    modified: persistent_storage::Date(modification_date(entry)),
+                                },
                             ),
                         },
                     })
@@ -3684,25 +3706,25 @@ fn execute_filesystem_fuzz() {
                             Ok(Node::File(_)) if slash => Err(NOTDIR),
                             node => node,
                         };
-                        (node.map(|node| (node, unstable)), actual)
+                        (node.map(|node| (node, names, unstable)), actual)
                     } else {
                         let fd = random_fd!();
                         let actual = call!("fd_filestat_get", (fd, OUT));
                         let node = match model.descriptors.get(&fd) {
                             None => Err(BADF),
                             Some(Descriptor::TemporaryFile { content, .. }) => {
-                                Ok(Node::File(content.clone()))
+                                Ok((Node::File(content.clone()), Vec::new(), false))
                             }
                             Some(
                                 Descriptor::Directory(path) | Descriptor::VaultFile { path, .. },
                             ) => {
                                 let path = path.clone();
-                                model.get(&path)
+                                model.get(&path).map(|node| (node, path, false))
                             }
                         };
-                        (node.map(|node| (node, false)), actual)
+                        (node, actual)
                     };
-                    let expected = node.map(|(node, unstable)| {
+                    let expected = node.map(|(node, path, unstable)| {
                         let (kind, size) = match node {
                             Node::File(content) => (4, content.borrow().len()),
                             Node::Directory => (3, 0),
@@ -3712,6 +3734,20 @@ fn execute_filesystem_fuzz() {
                         assert_eq!(
                             read_u64!(OUT + if unstable { 24 } else { 32 }),
                             u64::try_from(size).unwrap_or_else(|_| panic!())
+                        );
+                        // Only what the vaults contain has a date, which is converted from TAI to UTC.
+                        let modified = if path.len() > 3 && path[0] == "persistent-storage" {
+                            modification_date(&path[3..]).saturating_sub(37_000_000_000)
+                        } else {
+                            0
+                        };
+                        if modified != 0 {
+                            *num_successes.entry("date").or_default() += 1;
+                        }
+                        let dates = OUT + if unstable { 32 } else { 40 };
+                        assert_eq!(
+                            [0, 8, 16].map(|offset| read_u64!(dates + offset)),
+                            [0, modified, 0]
                         );
                     });
                     ("metadata", expected, actual)
@@ -3972,6 +4008,7 @@ fn execute_filesystem_fuzz() {
         "set_size",
         "seek",
         "metadata",
+        "date",
         "create_directory",
         "remove",
         "rename",

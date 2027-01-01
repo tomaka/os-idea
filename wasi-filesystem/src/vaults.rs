@@ -32,10 +32,13 @@ struct Writer {
     users: usize,
 }
 
-/// What is found at a path. Contains the size if it is a file.
-pub enum Entry {
-    File(u64),
-    Directory,
+/// What is found at a path.
+pub struct Entry {
+    /// Size of the file, or `None` for directories.
+    pub file_size: Option<u64>,
+    /// When it has been modified for the last time, in nanoseconds since 1970-01-01 00:00:00 TAI. 0
+    /// if it isn't known.
+    pub modified: u64,
 }
 
 impl Vaults {
@@ -142,15 +145,6 @@ impl Vaults {
 
     /// Returns what is found at the given path.
     pub fn entry(&mut self, vault: [&str; 2], path: &[&str]) -> Result<Entry, Errno> {
-        // This avoids sending a request every time that the size of a file being written is asked for.
-        if let Some(writer) = self
-            .writers
-            .values()
-            .find(|writer| writer.vault == vault && writer.path == path)
-        {
-            return Ok(Entry::File(writer.size));
-        }
-
         let response = self.request(vault, |vault| {
             persistent_storage::emit_get_entry_request_with_id(
                 0,
@@ -162,8 +156,14 @@ impl Vaults {
             );
         })?;
         match persistent_storage::GetEntryResponse::decode(&response) {
-            Ok(persistent_storage::GetEntryResponse::File(file)) => Ok(Entry::File(file.size)),
-            Ok(persistent_storage::GetEntryResponse::Directory(_)) => Ok(Entry::Directory),
+            Ok(persistent_storage::GetEntryResponse::File(file)) => Ok(Entry {
+                file_size: Some(file.size),
+                modified: file.modified.0,
+            }),
+            Ok(persistent_storage::GetEntryResponse::Directory(directory)) => Ok(Entry {
+                file_size: None,
+                modified: directory.modified.0,
+            }),
             _ => Err(Errno::IO),
         }
     }
@@ -399,20 +399,17 @@ impl Vaults {
             }
             Err(reason) => {
                 // A part of the data might have been written, in which case the size is now unknown.
-                // Asking for it requires removing the writer from the list.
-                let Some(mut writer) = self.writers.remove(&id) else {
-                    unreachable!()
-                };
-                let vault_id = self.unlocked.get(&writer.vault).copied();
-                let path = writer.path.iter().map(String::as_str).collect::<Vec<_>>();
-                let [user, message] = &writer.vault;
-                let entry = self.entry([user, message], &path);
-                // If the vault has been closed in the meantime, the writer no longer exists.
-                if vault_id.is_some() && self.unlocked.get(&writer.vault).copied() == vault_id {
-                    if let Ok(Entry::File(size)) = entry {
-                        writer.size = size;
-                    }
-                    self.writers.insert(id, writer);
+                let [user, message] = writer.vault.clone();
+                let path = writer.path.clone();
+                let path = path.iter().map(String::as_str).collect::<Vec<_>>();
+                // If the vault has been closed in the meantime, the writer is no longer in the list.
+                if let Ok(Entry {
+                    file_size: Some(size),
+                    ..
+                }) = self.entry([&user, &message], &path)
+                    && let Some(writer) = self.writers.get_mut(&id)
+                {
+                    writer.size = size;
                 }
                 Err(failure_to_errno(reason))
             }

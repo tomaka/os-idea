@@ -5,7 +5,7 @@
 use crate::{
     Errno, personal_data,
     temporary::{self, Node},
-    vaults::{Entry, Vaults},
+    vaults::Vaults,
 };
 use alloc::{
     borrow::ToOwned as _,
@@ -92,6 +92,10 @@ pub struct Metadata {
     pub is_directory: bool,
     /// Size of the file, or 0 for directories.
     pub size: u64,
+    /// When it has been modified for the last time, in nanoseconds since 1970-01-01 00:00:00 TAI. 0
+    /// if it isn't known, which is always the case outside of the vaults.
+    // TODO: provide the dates of `/tmp`
+    pub modified: u64,
 }
 
 /// See [`Filesystem::descriptor_status`].
@@ -241,6 +245,7 @@ impl Filesystem {
             inode: path_inode(path),
             is_directory: true,
             size: 0,
+            modified: 0,
         };
 
         match path {
@@ -290,10 +295,10 @@ impl Filesystem {
                 }
             }
             ["persistent-storage", user, vault, path @ ..] => {
-                if let Entry::File(size) = self.vaults.entry([user, vault], path)? {
-                    metadata.is_directory = false;
-                    metadata.size = size;
-                }
+                let entry = self.vaults.entry([user, vault], path)?;
+                metadata.is_directory = entry.file_size.is_none();
+                metadata.size = entry.file_size.unwrap_or(0);
+                metadata.modified = entry.modified;
             }
             _ => return Err(Errno::NOENT),
         }
@@ -477,6 +482,7 @@ impl Filesystem {
                 inode: file.id,
                 is_directory: false,
                 size: u64::try_from(file.content.len()).unwrap_or_else(|_| unreachable!()),
+                modified: 0,
             });
         }
         let path = descriptor.path.clone();
@@ -618,15 +624,19 @@ impl Filesystem {
 
     /// Changes the position of a descriptor, and returns the new position.
     pub fn seek(&mut self, fd: u32, offset: i64, from: SeekFrom) -> Result<u64, Errno> {
-        let current = match &self.descriptor(fd)?.kind {
+        let (current, writer) = match &self.descriptor(fd)?.kind {
             DescriptorKind::Directory { .. } => return Err(Errno::ISDIR),
-            DescriptorKind::TemporaryFile { position, .. }
-            | DescriptorKind::VaultFile { position, .. } => *position,
+            DescriptorKind::TemporaryFile { position, .. } => (*position, None),
+            DescriptorKind::VaultFile { position, writer } => (*position, *writer),
         };
         let origin = match from {
             SeekFrom::Start => 0,
             SeekFrom::Current => current,
-            SeekFrom::End => self.descriptor_metadata(fd)?.size,
+            // This avoids sending a request if the file is being written.
+            SeekFrom::End => match writer.map(|writer| self.vaults.writer_file_size(writer)) {
+                Some(Ok(size)) => size,
+                _ => self.descriptor_metadata(fd)?.size,
+            },
         };
         // The position must fit in an `i64`, as this is how programs represent it.
         let new_position = origin

@@ -54,8 +54,15 @@ fn read_path(address: u32, len: u32) -> Result<String, Errno> {
 /// Writes a `filestat` in the memory of the program. If `unstable` is `true`, uses the layout of
 /// WASI preview 0.
 fn write_metadata(address: u32, metadata: &Metadata, unstable: bool) {
-    // The dates are always 0, and there is always one link.
-    // TODO: provide the modification dates; `persistent-storage` doesn't have them at the moment
+    // The dates of the last access and of the last status change are always 0, as they aren't known,
+    // and there is always one link.
+    // Convert the TAI time into the UTC time that WASI expects, by subtracting the offset between TAI
+    // and UTC. This must be the same offset as the one that `wasi-to-redshirt` uses for the clock.
+    // TODO: this is only correct as long as no new leap second is announced
+    let modified = metadata
+        .modified
+        .saturating_sub(37_000_000_000)
+        .to_le_bytes();
     let mut buffer = [0; 64];
     buffer[0..8].copy_from_slice(&metadata.device.to_le_bytes());
     buffer[8..16].copy_from_slice(&metadata.inode.to_le_bytes());
@@ -63,10 +70,12 @@ fn write_metadata(address: u32, metadata: &Metadata, unstable: bool) {
     let len = if unstable {
         buffer[20..24].copy_from_slice(&1u32.to_le_bytes());
         buffer[24..32].copy_from_slice(&metadata.size.to_le_bytes());
+        buffer[40..48].copy_from_slice(&modified);
         56
     } else {
         buffer[24..32].copy_from_slice(&1u64.to_le_bytes());
         buffer[32..40].copy_from_slice(&metadata.size.to_le_bytes());
+        buffer[48..56].copy_from_slice(&modified);
         64
     };
     program_memory::write(address, &buffer[..len]);

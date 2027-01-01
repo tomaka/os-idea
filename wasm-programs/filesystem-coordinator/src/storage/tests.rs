@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use super::Storage;
-use crate::filesystem::{Error, Filesystem};
+use crate::filesystem::{Error, FileMetadata, Filesystem};
 use alloc::{
     collections::BTreeMap,
     format,
@@ -158,10 +158,13 @@ fn fuzz() {
         }
 
         // The operations below aren't used by the cache.
-        fn list_files_unordered(&mut self, _: &[&str]) -> Result<Vec<(String, u64)>, Error> {
+        fn list_files_unordered(
+            &mut self,
+            _: &[&str],
+        ) -> Result<Vec<(String, FileMetadata)>, Error> {
             unreachable!()
         }
-        fn file_size(&mut self, _: &[&str]) -> Result<u64, Error> {
+        fn file_metadata(&mut self, _: &[&str]) -> Result<FileMetadata, Error> {
             unreachable!()
         }
         fn read_file_part(&mut self, _: &[&str], _: u64, _: u64) -> Result<Vec<u8>, Error> {
@@ -362,10 +365,13 @@ fn eviction_order() {
         }
 
         // The operations below aren't used by the cache.
-        fn list_files_unordered(&mut self, _: &[&str]) -> Result<Vec<(String, u64)>, Error> {
+        fn list_files_unordered(
+            &mut self,
+            _: &[&str],
+        ) -> Result<Vec<(String, FileMetadata)>, Error> {
             unreachable!()
         }
-        fn file_size(&mut self, _: &[&str]) -> Result<u64, Error> {
+        fn file_metadata(&mut self, _: &[&str]) -> Result<FileMetadata, Error> {
             unreachable!()
         }
         fn read_file_part(&mut self, _: &[&str], _: u64, _: u64) -> Result<Vec<u8>, Error> {

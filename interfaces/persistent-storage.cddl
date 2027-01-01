@@ -275,11 +275,24 @@ file = [
     tag: 0x6d51284275156668,
     ; In bytes.
     size: uint,
+    ; When the file has been created, or its content or size modified, for the last time.
+    modified: date,
 ]
 
 directory = [
     tag: 0x3640fa3e17d843a1,
+    ; When the directory has been created, or something that it directly contains created, removed,
+    ; renamed, or replaced, for the last time. Modifying the content of a file doesn't count.
+    modified: date,
 ]
+
+; Date and time, as the number of nanoseconds since 1970-01-01 00:00:00 TAI. This is the same clock
+; as `realtime-now-request` of the `realtime-clock` interface. Is 0 if it isn't known.
+;
+; The precision can be as low as two seconds, in which case the date is rounded down. Changing the
+; name of something, or moving it, doesn't change its date. As the system clock can be adjusted, a
+; modification can have an earlier date than a previous one, or a date in the future.
+date = uint
 
 ; Asks for what is found at the given path.
 get-entry-request = [

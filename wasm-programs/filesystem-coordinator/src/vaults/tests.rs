@@ -2,9 +2,9 @@
 
 #![cfg(test)]
 
-use super::{UnlockVaultError, Vaults};
+use super::{UnlockVaultError, Vaults, decode_entry, encode_entry};
 use crate::{
-    filesystem::{Error, Filesystem},
+    filesystem::{Error, FileMetadata, Filesystem},
     persistent_storage::{self, EntryKind, FailureReason},
 };
 use alloc::{
@@ -27,6 +27,10 @@ fn fuzz() {
         entries: BTreeMap<String, Option<Vec<u8>>>,
         /// Value of `entries` the last time that it was flushed.
         flushed: BTreeMap<String, Option<Vec<u8>>>,
+        /// Modification date of each file that has ever existed.
+        modified: BTreeMap<String, u64>,
+        /// Current date.
+        now: u64,
         /// Total size of the files that the filesystem can contain, rounded up to 512 bytes each.
         capacity: usize,
         /// One operation out of this number fails. No failure if 0.
@@ -134,6 +138,8 @@ fn fuzz() {
                 if state.entries.contains_key(&path) {
                     return Err(Error::AlreadyExists);
                 }
+                let now = state.now;
+                state.modified.insert(path.clone(), now);
                 state.entries.insert(path, Some(Vec::new()));
                 if fails {
                     return Err(Error::Other);
@@ -157,7 +163,10 @@ fn fuzz() {
             removed.map(|_| ()).ok_or(Error::NotFound)
         }
 
-        fn list_files_unordered(&mut self, path: &[&str]) -> Result<Vec<(String, u64)>, Error> {
+        fn list_files_unordered(
+            &mut self,
+            path: &[&str],
+        ) -> Result<Vec<(String, FileMetadata)>, Error> {
             let mut state = self.0.borrow_mut();
             if state.start() != Ok(false) {
                 return Err(Error::Other);
@@ -170,17 +179,24 @@ fn fuzz() {
                 .entries
                 .iter()
                 .filter_map(|(path, content)| {
-                    let len = u64::try_from(content.as_ref()?.len()).unwrap();
-                    Some((String::from(path.strip_prefix(&prefix)?), len))
+                    let metadata = FileMetadata {
+                        size: u64::try_from(content.as_ref()?.len()).unwrap(),
+                        modified: state.modified[path],
+                    };
+                    Some((String::from(path.strip_prefix(&prefix)?), metadata))
                 })
                 .collect::<Vec<_>>())
         }
 
-        fn file_size(&mut self, path: &[&str]) -> Result<u64, Error> {
+        fn file_metadata(&mut self, path: &[&str]) -> Result<FileMetadata, Error> {
             // Never fails, as the size returned by the interface would otherwise be wrong.
             let state = self.0.borrow();
-            let content = state.entries.get(&path.join("/")).ok_or(Error::NotFound)?;
-            Ok(u64::try_from(content.as_ref().unwrap().len()).unwrap())
+            let path = path.join("/");
+            let content = state.entries.get(&path).ok_or(Error::NotFound)?;
+            Ok(FileMetadata {
+                size: u64::try_from(content.as_ref().unwrap().len()).unwrap(),
+                modified: state.modified[&path],
+            })
         }
 
         fn read_file_part(
@@ -218,6 +234,10 @@ fn fuzz() {
                 Some(content)
             };
             state.entries.insert(path.clone(), write(data));
+            if !data.is_empty() {
+                let now = state.now;
+                state.modified.insert(path.clone(), now);
+            }
             if fails {
                 let len = usize::try_from(state.random()).unwrap() % (data.len() + 1);
                 state.entries.insert(path, write(&data[..len]));
@@ -234,9 +254,12 @@ fn fuzz() {
             let mut state = self.0.borrow_mut();
             let fails = state.start()?;
             let path = path.join("/");
+            // Makes it possible to borrow the fields separately.
+            let state = &mut *state;
             let Some(Some(content)) = state.entries.get_mut(&path) else {
                 return Err(Error::NotFound);
             };
+            state.modified.insert(path.clone(), state.now);
             let old = content.clone();
             content.resize(usize::try_from(size).unwrap(), 0);
             if fails {
@@ -265,6 +288,8 @@ fn fuzz() {
         tree: Tree,
         /// Content of all the files that have ever existed.
         contents: BTreeMap<u64, Vec<u8>>,
+        /// Modification date of everything in `tree`.
+        dates: BTreeMap<Vec<&'static str>, u64>,
         /// All the trees that can be found after a loss of power.
         possible_trees: Vec<Tree>,
         /// Files that have been created or modified since the last flush.
@@ -343,6 +368,8 @@ fn fuzz() {
         let state = Rc::new(RefCell::new(State {
             entries: BTreeMap::from([(String::from("dir"), None)]),
             flushed: BTreeMap::from([(String::from("dir"), None)]),
+            modified: BTreeMap::new(),
+            now: 0,
             capacity: if is_full { 12_000 } else { usize::MAX },
             failure_rate,
             rng: 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(iteration + 1),
@@ -356,6 +383,7 @@ fn fuzz() {
         let mut models = [(); 3].map(|()| Model {
             tree: BTreeMap::from([(vec![], None)]),
             contents: BTreeMap::new(),
+            dates: BTreeMap::from([(vec![], 0)]),
             possible_trees: vec![BTreeMap::from([(vec![], None)])],
             modified: BTreeSet::new(),
             with_writer: BTreeSet::new(),
@@ -368,6 +396,9 @@ fn fuzz() {
         let mut writers = Vec::<([u8; 32], u64, u64, usize, Vec<&'static str>)>::new();
 
         for step in 0..400u64 {
+            // Different for each operation.
+            let now = step + 1;
+            state.borrow_mut().now = now;
             let random = || usize::try_from(state.borrow_mut().random()).unwrap();
             let random_path = || {
                 if random().is_multiple_of(60) {
@@ -516,6 +547,14 @@ fn fuzz() {
                         model.contents.insert(*file, content.clone());
                     }
                 }
+                model.dates = BTreeMap::new();
+                for path in model.tree.keys() {
+                    let (EntryKind::File(persistent_storage::File { modified, .. })
+                    | EntryKind::Directory(persistent_storage::Directory { modified, .. })) =
+                        vaults.entry(&user, handle, path).unwrap();
+                    assert!(modified.0 < now);
+                    model.dates.insert(path.clone(), modified.0);
+                }
                 if state.borrow().entries != state.borrow().flushed {
                     // No power loss.
                     model.modified.extend(model.tree.values().flatten());
@@ -532,6 +571,7 @@ fn fuzz() {
             let (user, handle, index) = handles[handle_index];
             let model = &mut models[index];
             let mut new_tree = model.tree.clone();
+            let mut new_dates = model.dates.clone();
             let parent_failure = path
                 .split_last()
                 .and_then(|(_, parent)| directory_failure(&model.tree, parent));
@@ -570,9 +610,11 @@ fn fuzz() {
                         Err(already_exists.clone())
                     } else {
                         new_tree.insert(path.clone(), None);
+                        new_dates.insert(path.clone(), now);
+                        new_dates.insert(path[..path.len() - 1].to_vec(), now);
                         Ok(())
                     };
-                    let outcome = vaults.create_directory(&user, handle, &path);
+                    let outcome = vaults.create_directory(&user, handle, &path, now);
                     ("create", outcome, expected)
                 }
                 26..=35 => {
@@ -592,9 +634,11 @@ fn fuzz() {
                         Err(not_empty.clone())
                     } else {
                         new_tree.remove(&path);
+                        new_dates.remove(&path);
+                        new_dates.insert(path[..path.len() - 1].to_vec(), now);
                         Ok(())
                     };
-                    ("remove", vaults.remove(&user, handle, &path), expected)
+                    ("remove", vaults.remove(&user, handle, &path, now), expected)
                 }
                 36..=55 => {
                     let replace = random().is_multiple_of(2);
@@ -645,17 +689,24 @@ fn fuzz() {
                                     .collect::<Vec<_>>();
                                 for (p, _) in &moved {
                                     new_tree.remove(p);
+                                    new_dates.remove(p);
                                 }
                                 for (p, file) in moved {
                                     let mut new = other_path.clone();
                                     new.extend_from_slice(&p[path.len()..]);
+                                    new_dates.insert(new.clone(), model.dates[&p]);
                                     new_tree.insert(new, file);
+                                }
+                                if path != other_path {
+                                    for path in [&path, &other_path] {
+                                        new_dates.insert(path[..path.len() - 1].to_vec(), now);
+                                    }
                                 }
                                 Ok(())
                             }
                         }
                     };
-                    let outcome = vaults.rename(&user, handle, &path, &other_path, replace);
+                    let outcome = vaults.rename(&user, handle, &path, &other_path, replace, now);
                     ("rename", outcome, expected)
                 }
                 56..=70 => {
@@ -675,6 +726,8 @@ fn fuzz() {
                             }
                             None => {
                                 new_tree.insert(path.clone(), Some(next_file));
+                                new_dates.insert(path.clone(), now);
+                                new_dates.insert(path[..path.len() - 1].to_vec(), now);
                                 model.contents.insert(next_file, Vec::new());
                                 model.modified.insert(next_file);
                                 next_file += 1;
@@ -682,7 +735,7 @@ fn fuzz() {
                             }
                         }
                     };
-                    let outcome = vaults.open_writer(&user, handle, &path).map(|opened| {
+                    let outcome = vaults.open_writer(&user, handle, &path, now).map(|opened| {
                         assert_eq!(opened.size, size);
                         assert!(model.with_writer.insert(path.clone()));
                         writers.push((user, opened.writer, handle, index, path.clone()));
@@ -704,6 +757,7 @@ fn fuzz() {
                     };
                     let mut expected = model.contents[file].clone();
                     let offset = random() % 2000;
+                    let mut date = now;
                     let outcome = if random().is_multiple_of(3) {
                         expected.resize(offset, 0);
                         vaults.resize(&user, writer, u64::try_from(offset).unwrap())
@@ -717,6 +771,8 @@ fn fuzz() {
                         if !data.is_empty() {
                             expected.resize(expected.len().max(offset + data.len()), 0);
                             expected[offset..][..data.len()].copy_from_slice(&data);
+                        } else {
+                            date = model.dates[&path];
                         }
                         vaults.write(&user, writer, u64::try_from(offset).unwrap(), &data)
                     };
@@ -731,7 +787,14 @@ fn fuzz() {
                             .read_file(&user, handle, &path, 0, 16 * 1024 * 1024)
                             .unwrap();
                         state.borrow_mut().failure_rate = failure_rate;
+                        // The file might have been modified.
+                        let Ok(EntryKind::File(entry)) = vaults.entry(&user, handle, &path) else {
+                            panic!()
+                        };
+                        date = entry.modified.0;
+                        assert!(date == now || date == model.dates[&path]);
                     }
+                    model.dates.insert(path, date);
                     *num_per_outcome
                         .entry(format!("write {outcome:?}"))
                         .or_default() += 1;
@@ -745,7 +808,17 @@ fn fuzz() {
                         .map(|entries| {
                             entries
                                 .iter()
-                                .map(|entry| String::from(entry.name))
+                                .map(|entry| {
+                                    let (EntryKind::File(persistent_storage::File {
+                                        modified,
+                                        ..
+                                    })
+                                    | EntryKind::Directory(persistent_storage::Directory {
+                                        modified,
+                                        ..
+                                    })) = &entry.kind;
+                                    (String::from(entry.name), modified.0)
+                                })
                                 .collect::<Vec<_>>()
                         });
                     let offset = random() % 3000;
@@ -773,14 +846,19 @@ fn fuzz() {
                                 assert_eq!(content, Err(not_found.clone()));
                             }
                             Some(None) => {
-                                assert!(matches!(entry, Ok(EntryKind::Directory(_))));
+                                let Ok(EntryKind::Directory(entry)) = entry else {
+                                    panic!()
+                                };
+                                assert_eq!(entry.modified.0, model.dates[&path]);
                                 let expected = model
                                     .tree
                                     .keys()
                                     .filter(|other| {
                                         other.len() == path.len() + 1 && other.starts_with(&path)
                                     })
-                                    .map(|other| String::from(other[path.len()]))
+                                    .map(|other| {
+                                        (String::from(other[path.len()]), model.dates[other])
+                                    })
                                     .collect::<Vec<_>>();
                                 assert_eq!(list, Ok(expected));
                                 assert_eq!(content, Err(not_a_file.clone()));
@@ -791,6 +869,7 @@ fn fuzz() {
                                     panic!()
                                 };
                                 assert_eq!(entry.size, u64::try_from(expected.len()).unwrap());
+                                assert_eq!(entry.modified.0, model.dates[&path]);
                                 assert_eq!(list, Err(not_a_directory.clone()));
                                 let start = expected.len().min(offset);
                                 let end = expected.len().min(offset + len);
@@ -817,6 +896,9 @@ fn fuzz() {
                         || (failure_rate != 0 && *err == other_failure),
                     "{name} has failed with {err:?}"
                 );
+            }
+            if outcome.is_ok() {
+                model.dates = new_dates;
             }
             if new_tree != model.tree {
                 // Even in case of failure, the modification can be found after a loss of power.
@@ -856,7 +938,7 @@ fn fuzz() {
                                 .contains_key(&format!("{prefix}{number}"))
                         );
                     }
-                    super::Entry::Directory(children) => stack.extend(children.values()),
+                    super::Entry::Directory { children, .. } => stack.extend(children.values()),
                 }
             }
             assert_eq!(
@@ -936,10 +1018,13 @@ fn unlocking_and_depth() {
         fn remove(&mut self, _: &[&str]) -> Result<(), Error> {
             Ok(())
         }
-        fn list_files_unordered(&mut self, _: &[&str]) -> Result<Vec<(String, u64)>, Error> {
+        fn list_files_unordered(
+            &mut self,
+            _: &[&str],
+        ) -> Result<Vec<(String, FileMetadata)>, Error> {
             Ok(Vec::new())
         }
-        fn file_size(&mut self, _: &[&str]) -> Result<u64, Error> {
+        fn file_metadata(&mut self, _: &[&str]) -> Result<FileMetadata, Error> {
             unreachable!()
         }
         fn read_file_part(&mut self, _: &[&str], _: u64, _: u64) -> Result<Vec<u8>, Error> {
@@ -1158,7 +1243,7 @@ fn unlocking_and_depth() {
     for len in 1..=16 {
         for name in ["a", "b"] {
             vaults
-                .create_directory(&[0; 32], vault, &vec![name; len])
+                .create_directory(&[0; 32], vault, &vec![name; len], 0)
                 .unwrap();
         }
     }
@@ -1166,17 +1251,77 @@ fn unlocking_and_depth() {
     destination.push("a");
     // The first move below would put the most deeply nested directory at a depth of 33, and the second
     // one at a depth of 32.
-    vaults.create_directory(&[0; 32], vault, &["c"]).unwrap();
+    vaults.create_directory(&[0; 32], vault, &["c"], 0).unwrap();
     vaults
-        .rename(&[0; 32], vault, &["a"], &["c", "a"], false)
+        .rename(&[0; 32], vault, &["a"], &["c", "a"], false, 0)
         .unwrap();
     assert_eq!(
-        vaults.rename(&[0; 32], vault, &["c"], &destination, false),
+        vaults.rename(&[0; 32], vault, &["c"], &destination, false, 0),
         Err(FailureReason::InvalidPath(
             persistent_storage::InvalidPath { tag: () }
         ))
     );
     vaults
-        .rename(&[0; 32], vault, &["c", "a"], &destination, false)
+        .rename(&[0; 32], vault, &["c", "a"], &destination, false, 0)
         .unwrap();
+}
+
+/// Checks that the vaults written before modification dates were introduced can still be read.
+#[test]
+fn tree_without_dates() {
+    /// Same as [`encode_entry`], with the old format.
+    fn encode(entry: &[(&str, Option<u64>)], out: &mut Vec<u8>) {
+        out.push(1);
+        out.extend_from_slice(&u64::try_from(entry.len()).unwrap().to_le_bytes());
+        for (name, file) in entry {
+            out.extend_from_slice(&u64::try_from(name.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            match file {
+                Some(number) => {
+                    out.push(0);
+                    out.extend_from_slice(&number.to_le_bytes());
+                }
+                None => encode(&[("foo", Some(7))], out),
+            }
+        }
+    }
+
+    let mut old = Vec::new();
+    encode(
+        &[("dir", None), ("file", Some(3)), ("lost", Some(9))],
+        &mut old,
+    );
+    let metadata = [(3, 30), (7, 70)]
+        .map(|(number, modified)| (number, FileMetadata { size: 5, modified }))
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+
+    // Decode the old format, then encode what has been found with the current one, and decode it.
+    let mut encoded = old;
+    for _ in 0..2 {
+        let mut next_file = 0;
+        let mut data = &*encoded;
+        let mut root = decode_entry(&mut data, &mut metadata.clone(), &mut next_file)
+            .unwrap()
+            .unwrap();
+        assert!(data.is_empty());
+        assert_eq!(next_file, if encoded[0] == 1 { 10 } else { 8 });
+        assert_eq!(root.children().unwrap().len(), 2);
+        for (path, number, date) in [(&["file"][..], 3, 30), (&["dir", "foo"], 7, 70)] {
+            assert!(matches!(
+                root.descendant(path),
+                Ok(super::Entry::File { number: n, size: 5, modified: Some(d), .. })
+                    if (*n, *d) == (number, date)
+            ));
+        }
+        for path in [&[][..], &["dir"]] {
+            assert!(matches!(
+                root.descendant(path),
+                Ok(super::Entry::Directory { modified: 0, .. })
+            ));
+        }
+        encoded = Vec::new();
+        encode_entry(&root, &mut encoded);
+        assert_eq!(encoded[0], 2);
+    }
 }

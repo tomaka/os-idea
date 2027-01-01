@@ -14,6 +14,9 @@
 //! - Two files named `index-0` and `index-1`, that contain the tree of directories, and the number
 //!   of each file. See [`encode_entry`].
 //!
+//! The modification date of a file is the one that the filesystem provides. The ones of directories are
+//! in the index.
+//!
 //! Every modification of the tree writes the entire new index to one of the two index files. The
 //! most recent valid one is used when unlocking the vault. As the previous index is always physically
 //! written before starting to overwrite the one before it, there is a valid index no matter when the
@@ -25,7 +28,7 @@
 // other ones from storing anything
 
 use crate::{
-    filesystem::{Error, Filesystem},
+    filesystem::{Error, FileMetadata, Filesystem},
     persistent_storage::{self, FailureReason},
 };
 use alloc::{
@@ -127,10 +130,18 @@ enum Entry {
         number: u64,
         /// In bytes.
         size: u64,
+        /// See [`FileMetadata::modified`]. `None` if the file has been modified since the last time that
+        /// the filesystem has been asked for it.
+        modified: Option<u64>,
         has_writer: bool,
     },
-    /// The keys are the names.
-    Directory(BTreeMap<String, Entry>),
+    Directory {
+        /// The keys are the names.
+        children: BTreeMap<String, Entry>,
+        /// When `children` has been modified for the last time, not including the content of the
+        /// children. Same format as [`FileMetadata::modified`].
+        modified: u64,
+    },
 }
 
 /// Returned by [`Vaults::unlock_vault`] and [`Vaults::finish_unlock_vault`].
@@ -407,20 +418,20 @@ impl<TFs: Filesystem> Vaults<TFs> {
         vault: u64,
         path: &[&str],
     ) -> Result<Vec<persistent_storage::DirectoryEntry<'_>>, FailureReason> {
-        let (vault, _) = self.vault(public_key, vault)?;
+        let (vault, filesystem) = self.vault(public_key, vault)?;
         check_path(path)?;
-        let Entry::Directory(entries) = vault.root.descendant(path)? else {
-            return Err(FailureReason::NotADirectory(
-                persistent_storage::NotADirectory { tag: () },
-            ));
-        };
-        Ok(entries
-            .iter()
-            .map(|(name, entry)| persistent_storage::DirectoryEntry {
-                name,
-                kind: entry.kind(),
+        vault
+            .root
+            .descendant(path)?
+            .children()?
+            .iter_mut()
+            .map(|(name, entry)| {
+                Ok(persistent_storage::DirectoryEntry {
+                    name,
+                    kind: entry.kind(&vault.directory, filesystem)?,
+                })
             })
-            .collect::<Vec<_>>())
+            .collect::<Result<Vec<_>, _>>()
     }
 
     /// Returns what is found at the given path.
@@ -430,17 +441,23 @@ impl<TFs: Filesystem> Vaults<TFs> {
         vault: u64,
         path: &[&str],
     ) -> Result<persistent_storage::EntryKind, FailureReason> {
-        let (vault, _) = self.vault(public_key, vault)?;
+        let (vault, filesystem) = self.vault(public_key, vault)?;
         check_path(path)?;
-        Ok(vault.root.descendant(path)?.kind())
+        vault
+            .root
+            .descendant(path)?
+            .kind(&vault.directory, filesystem)
     }
 
     /// Creates an empty directory.
+    ///
+    /// `now` is the current date, in nanoseconds since 1970-01-01 00:00:00 TAI.
     pub fn create_directory(
         &mut self,
         public_key: &[u8; 32],
         vault: u64,
         path: &[&str],
+        now: u64,
     ) -> Result<(), FailureReason> {
         let (vault, filesystem) = self.vault(public_key, vault)?;
         check_path(path)?;
@@ -450,22 +467,31 @@ impl<TFs: Filesystem> Vaults<TFs> {
                 persistent_storage::AlreadyExists { tag: () },
             ));
         };
-        let siblings = root.descendant(parent)?.children()?;
+        let siblings = root.descendant(parent)?.modify_children(now)?;
         if siblings.contains_key(*name) {
             return Err(FailureReason::AlreadyExists(
                 persistent_storage::AlreadyExists { tag: () },
             ));
         }
-        siblings.insert((*name).to_owned(), Entry::Directory(BTreeMap::new()));
+        siblings.insert(
+            (*name).to_owned(),
+            Entry::Directory {
+                children: BTreeMap::new(),
+                modified: now,
+            },
+        );
         vault.set_root(filesystem, root)
     }
 
     /// Removes a file or an empty directory.
+    ///
+    /// `now` is the current date, in nanoseconds since 1970-01-01 00:00:00 TAI.
     pub fn remove(
         &mut self,
         public_key: &[u8; 32],
         vault: u64,
         path: &[&str],
+        now: u64,
     ) -> Result<(), FailureReason> {
         let (vault, filesystem) = self.vault(public_key, vault)?;
         check_path(path)?;
@@ -475,7 +501,7 @@ impl<TFs: Filesystem> Vaults<TFs> {
                 persistent_storage::InvalidPath { tag: () },
             ));
         };
-        let removed = root.descendant(parent)?.children()?.remove(*name);
+        let removed = root.descendant(parent)?.modify_children(now)?.remove(*name);
         let obsolete_file = match removed {
             None => {
                 return Err(FailureReason::NotFound(persistent_storage::NotFound {
@@ -489,13 +515,13 @@ impl<TFs: Filesystem> Vaults<TFs> {
                     tag: (),
                 }));
             }
-            Some(Entry::Directory(content)) if !content.is_empty() => {
+            Some(Entry::Directory { children, .. }) if !children.is_empty() => {
                 return Err(FailureReason::DirectoryNotEmpty(
                     persistent_storage::DirectoryNotEmpty { tag: () },
                 ));
             }
             Some(Entry::File { number, .. }) => Some(number),
-            Some(Entry::Directory(_)) => None,
+            Some(Entry::Directory { .. }) => None,
         };
         vault.set_root(filesystem, root)?;
         vault.obsolete_files.extend(obsolete_file);
@@ -504,6 +530,8 @@ impl<TFs: Filesystem> Vaults<TFs> {
 
     /// Moves a file or directory. If `replace` is `false`, fails if there is already something at the
     /// new path.
+    ///
+    /// `now` is the current date, in nanoseconds since 1970-01-01 00:00:00 TAI.
     pub fn rename(
         &mut self,
         public_key: &[u8; 32],
@@ -511,6 +539,7 @@ impl<TFs: Filesystem> Vaults<TFs> {
         old_path: &[&str],
         new_path: &[&str],
         replace: bool,
+        now: u64,
     ) -> Result<(), FailureReason> {
         let (vault, filesystem) = self.vault(public_key, vault)?;
         check_path(old_path)?;
@@ -528,7 +557,7 @@ impl<TFs: Filesystem> Vaults<TFs> {
                 tag: (),
             }));
         }
-        if matches!(moved, Entry::Directory(_))
+        if matches!(moved, Entry::Directory { .. })
             && new_path.len() > old_path.len()
             && new_path.starts_with(old_path)
         {
@@ -554,17 +583,17 @@ impl<TFs: Filesystem> Vaults<TFs> {
             // Nothing to do.
             Some(_) if old_path == new_path => return Ok(()),
             Some(replaced) => match (&moved, replaced) {
-                (Entry::File { .. }, Entry::Directory(_)) => {
+                (Entry::File { .. }, Entry::Directory { .. }) => {
                     return Err(FailureReason::NotAFile(persistent_storage::NotAFile {
                         tag: (),
                     }));
                 }
-                (Entry::Directory(_), Entry::File { .. }) => {
+                (Entry::Directory { .. }, Entry::File { .. }) => {
                     return Err(FailureReason::NotADirectory(
                         persistent_storage::NotADirectory { tag: () },
                     ));
                 }
-                (_, Entry::Directory(content)) if !content.is_empty() => {
+                (_, Entry::Directory { children, .. }) if !children.is_empty() => {
                     return Err(FailureReason::DirectoryNotEmpty(
                         persistent_storage::DirectoryNotEmpty { tag: () },
                     ));
@@ -579,15 +608,17 @@ impl<TFs: Filesystem> Vaults<TFs> {
                         tag: (),
                     }));
                 }
-                (_, Entry::Directory(_)) => None,
+                (_, Entry::Directory { .. }) => None,
                 (_, Entry::File { number, .. }) => Some(*number),
             },
         };
 
         let mut root = vault.root.clone();
-        root.descendant(old_parent)?.children()?.remove(*old_name);
+        root.descendant(old_parent)?
+            .modify_children(now)?
+            .remove(*old_name);
         root.descendant(new_parent)?
-            .children()?
+            .modify_children(now)?
             .insert((*new_name).to_owned(), moved);
         vault.set_root(filesystem, root)?;
         vault.obsolete_files.extend(obsolete_file);
@@ -618,11 +649,14 @@ impl<TFs: Filesystem> Vaults<TFs> {
     }
 
     /// Opens a writer, and creates the file if it doesn't exist.
+    ///
+    /// `now` is the current date, in nanoseconds since 1970-01-01 00:00:00 TAI.
     pub fn open_writer(
         &mut self,
         public_key: &[u8; 32],
         vault_id: u64,
         path: &[&str],
+        now: u64,
     ) -> Result<OpenedWriter, FailureReason> {
         let (vault, filesystem) = self.vault(public_key, vault_id)?;
         check_path(path)?;
@@ -633,7 +667,7 @@ impl<TFs: Filesystem> Vaults<TFs> {
         };
         let siblings = vault.root.descendant(parent)?.children()?;
         let size = match siblings.get_mut(*name) {
-            Some(Entry::Directory(_)) => {
+            Some(Entry::Directory { .. }) => {
                 return Err(FailureReason::NotAFile(persistent_storage::NotAFile {
                     tag: (),
                 }));
@@ -660,11 +694,12 @@ impl<TFs: Filesystem> Vaults<TFs> {
                     .create_file(&vault.file_path(&number.to_string()), &[])
                     .map_err(to_failure)?;
                 let mut root = vault.root.clone();
-                root.descendant(parent)?.children()?.insert(
+                root.descendant(parent)?.modify_children(now)?.insert(
                     (*name).to_owned(),
                     Entry::File {
                         number,
                         size: 0,
+                        modified: None,
                         has_writer: true,
                     },
                 );
@@ -787,11 +822,13 @@ impl<TFs: Filesystem> Vaults<TFs> {
             Ok(size) => *size,
             // The operation might have been partially done.
             Err(_) => filesystem
-                .file_size(&vault.file_path(&name))
-                .unwrap_or(old_size),
+                .file_metadata(&vault.file_path(&name))
+                .map_or(old_size, |metadata| metadata.size),
         };
-        if let Ok(Entry::File { size, .. }) = vault.root.descendant(&path) {
+        if let Ok(Entry::File { size, modified, .. }) = vault.root.descendant(&path) {
             *size = new_size;
+            // Only asked for when it is necessary, as most programs write a file in many small parts.
+            *modified = None;
         }
         outcome.map(|_| ()).map_err(to_failure)
     }
@@ -841,12 +878,12 @@ impl Vault {
             Err(_) => return Err(LoadError),
         };
 
-        // Size of each of the files that contain the content of the files of the vault.
-        let mut sizes = files
+        // Information about each of the files that contain the content of the files of the vault.
+        let mut metadata = files
             .iter()
-            .filter_map(|(name, size)| Some((name.parse::<u64>().ok()?, *size)))
+            .filter_map(|(name, metadata)| Some((name.parse::<u64>().ok()?, metadata.clone())))
             .collect::<BTreeMap<_, _>>();
-        let mut next_file = sizes
+        let mut next_file = metadata
             .last_key_value()
             .map_or(0, |(number, _)| number.saturating_add(1));
 
@@ -855,7 +892,8 @@ impl Vault {
         let mut newest = None::<(u64, bool, Vec<u8>)>;
         for index in [false, true] {
             let name = index_name(index);
-            let Some((_, size)) = files.iter().find(|(file, _)| file == name) else {
+            let Some((_, FileMetadata { size, .. })) = files.iter().find(|(file, _)| file == name)
+            else {
                 continue;
             };
             num_index_files += 1;
@@ -874,8 +912,8 @@ impl Vault {
         let (root, current_index, version) = match newest {
             Some((version, index, tree)) => {
                 let mut tree = &*tree;
-                let Some(Some(root @ Entry::Directory(_))) =
-                    decode_entry(&mut tree, &mut sizes, &mut next_file)
+                let Some(Some(root @ Entry::Directory { .. })) =
+                    decode_entry(&mut tree, &mut metadata, &mut next_file)
                 else {
                     return Err(LoadError);
                 };
@@ -883,7 +921,14 @@ impl Vault {
             }
             // The second index is only created once the first one is physically written. If it doesn't
             // exist, the machine has lost power before anything has been stored in the vault.
-            None if num_index_files < 2 => (Entry::Directory(BTreeMap::new()), None, 0),
+            None if num_index_files < 2 => (
+                Entry::Directory {
+                    children: BTreeMap::new(),
+                    modified: 0,
+                },
+                None,
+                0,
+            ),
             None => return Err(LoadError),
         };
 
@@ -898,7 +943,7 @@ impl Vault {
             is_other_index_invalid: false,
             // Only contains the files that aren't in the tree, as the other ones have been removed when
             // decoding the tree.
-            obsolete_files: sizes.into_keys().collect::<Vec<_>>(),
+            obsolete_files: metadata.into_keys().collect::<Vec<_>>(),
             directory,
         })
     }
@@ -1008,26 +1053,64 @@ impl Entry {
     /// Returns the content of the directory, or an error if this is a file.
     fn children(&mut self) -> Result<&mut BTreeMap<String, Entry>, FailureReason> {
         match self {
-            Entry::Directory(children) => Ok(children),
+            Entry::Directory { children, .. } => Ok(children),
             Entry::File { .. } => Err(FailureReason::NotADirectory(
                 persistent_storage::NotADirectory { tag: () },
             )),
         }
     }
 
-    /// Returns the representation of this entry in the interface.
-    fn kind(&self) -> persistent_storage::EntryKind {
-        match self {
-            Entry::File { size, .. } => {
+    /// Same as [`Entry::children`], but also changes the modification date of the directory to `now`.
+    fn modify_children(&mut self, now: u64) -> Result<&mut BTreeMap<String, Entry>, FailureReason> {
+        if let Entry::Directory { modified, .. } = self {
+            *modified = now;
+        }
+        self.children()
+    }
+
+    /// Returns the representation of this entry in the interface. `directory` is the value of
+    /// [`Vault::directory`].
+    fn kind(
+        &mut self,
+        directory: &[String],
+        filesystem: &mut impl Filesystem,
+    ) -> Result<persistent_storage::EntryKind, FailureReason> {
+        Ok(match self {
+            Entry::File {
+                number,
+                size,
+                modified,
+                ..
+            } => {
+                let date = match *modified {
+                    Some(date) => date,
+                    None => {
+                        let name = number.to_string();
+                        let path = directory
+                            .iter()
+                            .map(String::as_str)
+                            .chain([&*name])
+                            .collect::<Vec<_>>();
+                        filesystem
+                            .file_metadata(&path)
+                            .map_err(to_failure)?
+                            .modified
+                    }
+                };
+                *modified = Some(date);
                 persistent_storage::EntryKind::File(persistent_storage::File {
                     tag: (),
                     size: *size,
+                    modified: persistent_storage::Date(date),
                 })
             }
-            Entry::Directory(_) => {
-                persistent_storage::EntryKind::Directory(persistent_storage::Directory { tag: () })
+            Entry::Directory { modified, .. } => {
+                persistent_storage::EntryKind::Directory(persistent_storage::Directory {
+                    tag: (),
+                    modified: persistent_storage::Date(*modified),
+                })
             }
-        }
+        })
     }
 
     /// Returns `true` if this is a file that has a writer, or a directory that directly or indirectly
@@ -1035,7 +1118,7 @@ impl Entry {
     fn has_writer(&self) -> bool {
         match self {
             Entry::File { has_writer, .. } => *has_writer,
-            Entry::Directory(children) => children.values().any(Entry::has_writer),
+            Entry::Directory { children, .. } => children.values().any(Entry::has_writer),
         }
     }
 
@@ -1043,7 +1126,7 @@ impl Entry {
     fn height(&self) -> usize {
         match self {
             Entry::File { .. } => 1,
-            Entry::Directory(children) => {
+            Entry::Directory { children, .. } => {
                 1 + children.values().map(Entry::height).max().unwrap_or(0)
             }
         }
@@ -1072,17 +1155,21 @@ fn decode_index(content: &[u8]) -> Option<(u64, &[u8])> {
 
 /// Appends the encoding of an entry to `out`.
 ///
-/// A file is encoded as a 0 followed with its number. A directory is encoded as a 1 followed with its
-/// number of entries, then for each entry the length of its name, its name, and its encoding. All the
-/// numbers are little endian and, except for the first byte, 64 bits.
+/// A file is encoded as a 0 followed with its number. A directory is encoded as a 2 followed with its
+/// modification date and its number of entries, then for each entry the length of its name, its name,
+/// and its encoding. All the numbers are little endian and, except for the first byte, 64 bits.
+///
+/// The vaults that were written before modification dates were introduced contain directories that are
+/// encoded as a 1 rather than a 2, without any date.
 fn encode_entry(entry: &Entry, out: &mut Vec<u8>) {
     match entry {
         Entry::File { number, .. } => {
             out.push(0);
             out.extend_from_slice(&number.to_le_bytes());
         }
-        Entry::Directory(children) => {
-            out.push(1);
+        Entry::Directory { children, modified } => {
+            out.push(2);
+            out.extend_from_slice(&modified.to_le_bytes());
             let len = u64::try_from(children.len()).unwrap_or_else(|_| unreachable!());
             out.extend_from_slice(&len.to_le_bytes());
             for (name, child) in children {
@@ -1098,13 +1185,13 @@ fn encode_entry(entry: &Entry, out: &mut Vec<u8>) {
 /// Decodes an entry found at the start of `data`, and removes it from `data`. Returns `None` if it is
 /// invalid. See [`encode_entry`].
 ///
-/// The files of the tree are removed from `sizes`, which contains the size of each existing file.
+/// The files of the tree are removed from `metadata`, which contains all the existing files.
 /// Returns `Some(None)` for the ones that don't exist, and leaves them out of their directory. This
 /// happens if the machine has lost power just after having created a file. `next_file` is increased if
 /// necessary.
 fn decode_entry(
     data: &mut &[u8],
-    sizes: &mut BTreeMap<u64, u64>,
+    metadata: &mut BTreeMap<u64, FileMetadata>,
     next_file: &mut u64,
 ) -> Option<Option<Entry>> {
     let (kind, rest) = data.split_first()?;
@@ -1114,25 +1201,33 @@ fn decode_entry(
     match kind {
         0 => {
             *next_file = (*next_file).max(number.checked_add(1)?);
-            Some(sizes.remove(&number).map(|size| Entry::File {
+            Some(metadata.remove(&number).map(|metadata| Entry::File {
                 number,
-                size,
+                size: metadata.size,
+                modified: Some(metadata.modified),
                 has_writer: false,
             }))
         }
-        1 => {
+        1 | 2 => {
+            let (modified, num_children) = if *kind == 1 {
+                (0, number)
+            } else {
+                let (num_children, rest) = data.split_first_chunk::<8>()?;
+                *data = rest;
+                (number, u64::from_le_bytes(*num_children))
+            };
             let mut children = BTreeMap::new();
-            for _ in 0..number {
+            for _ in 0..num_children {
                 let (len, rest) = data.split_first_chunk::<8>()?;
                 let (name, rest) =
                     rest.split_at_checked(usize::try_from(u64::from_le_bytes(*len)).ok()?)?;
                 *data = rest;
                 let name = core::str::from_utf8(name).ok()?;
-                if let Some(child) = decode_entry(data, sizes, next_file)? {
+                if let Some(child) = decode_entry(data, metadata, next_file)? {
                     children.insert(name.to_owned(), child);
                 }
             }
-            Some(Some(Entry::Directory(children)))
+            Some(Some(Entry::Directory { children, modified }))
         }
         _ => None,
     }
