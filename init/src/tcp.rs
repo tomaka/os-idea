@@ -1,17 +1,19 @@
 //! Native implementation of the `tcp` interface.
 //!
-//! Each connection corresponds to a non-blocking IPv6 TCP socket, which also connects to IPv4
-//! addresses by using IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`).
+//! Each connection, and each port that a program listens on, corresponds to a non-blocking IPv6 TCP
+//! socket, which also supports IPv4 addresses by using IPv4-mapped IPv6 addresses
+//! (`::ffff:a.b.c.d`).
 //!
 //! Data is only read from a socket when a program is waiting for some. Until then, it stays in the
 //! receive buffer of the socket, and the kernel slows down the remote when that buffer is full. This
 //! guarantees that a program that doesn't read its data can't make `init` use an unbounded amount
-//! of memory.
+//! of memory. Similarly, connections are only accepted when a program is waiting for one, and the
+//! number of sockets of each program is limited, so that remotes can't make `init` run out of file
+//! descriptors.
 //!
 //! The [`Tcp`] struct doesn't interact with the executor. The user is expected to pass to it the
 //! events of the `tcp` interface, to send the responses that it returns, and to call
 //! [`Tcp::on_ready`] when one of the sockets returned by [`Tcp::sockets_to_poll_unordered`] is ready.
-// TODO: limit the number of connections that each program can open
 
 use alloc::{
     boxed::Box,
@@ -33,6 +35,8 @@ pub struct Tcp {
     users: hashbrown::HashMap<[u8; 32], User, fnv::FnvBuildHasher>,
     /// Buffer that data is read into.
     receive_buffer: Box<[u8]>,
+    /// Maximum number of sockets of each user.
+    max_sockets_per_user: usize,
 }
 
 /// User of the interface.
@@ -42,6 +46,16 @@ struct User {
     connections: BTreeMap<u64, Connection>,
     /// Key in [`User::connections`] of the next connection.
     next_connection_id: u64,
+    /// Ports that the user is listening on. The key is the port number.
+    listeners: BTreeMap<u16, Listener>,
+}
+
+/// See [`User::listeners`].
+struct Listener {
+    socket: OwnedFd,
+    /// Identifiers of the `accept-request`s that haven't been answered yet, from the oldest to the
+    /// newest.
+    accept_requests: VecDeque<u32>,
 }
 
 /// See [`User::connections`].
@@ -85,17 +99,26 @@ pub struct SocketToPoll {
     pub writable: bool,
 }
 
-/// Identifies a connection among all the users.
+/// Identifies a socket among all the users.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
-    /// Public key of the user that has opened the connection.
+    /// Public key of the user that the socket belongs to.
     user: [u8; 32],
+    socket: SourceSocket,
+}
+
+/// See [`Source::socket`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceSocket {
     /// Key in [`User::connections`].
-    connection_id: u64,
+    Connection(u64),
+    /// Key in [`User::listeners`].
+    Listener(u16),
 }
 
 /// Mirror of the `sockaddr_in6` structure of the Linux kernel.
 #[repr(C)]
+#[derive(Default)]
 struct SockAddrIn6 {
     /// Always `AF_INET6`.
     family: u16,
@@ -129,15 +152,19 @@ pub struct InvalidMessage;
 
 impl Tcp {
     /// Initializes a new [`Tcp`] with no user.
-    pub fn new() -> Self {
+    ///
+    /// `max_sockets_per_user` is the maximum number of connections that are open, plus the number of
+    /// ports that are listened on, for each user.
+    pub fn new(max_sockets_per_user: usize) -> Self {
         Tcp {
             users: hashbrown::HashMap::default(),
             receive_buffer: vec![0; 65536].into_boxed_slice(),
+            max_sockets_per_user,
         }
     }
 
     /// Must be called when a user of the interface is destroyed. Closes all the connections of this
-    /// user and forgets about its requests.
+    /// user, stops listening on its ports, and forgets about its requests.
     pub fn user_terminated(&mut self, user: &[u8; 32]) {
         self.users.remove(user);
     }
@@ -153,6 +180,8 @@ impl Tcp {
         message: &[u8],
     ) -> Result<Option<Vec<u8>>, InvalidMessage> {
         let user = self.users.entry(sender).or_default();
+        let has_max_sockets =
+            user.connections.len() + user.listeners.len() >= self.max_sockets_per_user;
         let mut response = Vec::new();
 
         if let Ok(tcp::ConnectRequest {
@@ -177,38 +206,12 @@ impl Tcp {
                 },
                 scope_id: 0,
             };
-            // SAFETY: creating a socket doesn't affect the memory of this program.
-            let socket = unsafe {
-                syscalls::syscall!(
-                    syscalls::Sysno::socket,
-                    usize::from(AF_INET6),
-                    1usize | 0o4000 | 0o2000000, // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
-                    0usize
-                )
+            let socket = if has_max_sockets {
+                Err(syscalls::Errno::EMFILE)
+            } else {
+                open_socket(false)
             }
-            .and_then(|fd| {
-                let fd = i32::try_from(fd).unwrap_or_else(|_| unreachable!());
-                // SAFETY: `fd` is a newly-created file descriptor that nothing else owns.
-                let socket = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
-                for (level, option, value) in [
-                    // Allow IPv4 addresses as well.
-                    (41usize, 26usize, 0i32), // IPPROTO_IPV6, IPV6_V6ONLY
-                    // Programs are expected to send entire messages at once. Delaying the small ones
-                    // would only make everything slower.
-                    (6, 1, 1), // IPPROTO_TCP, TCP_NODELAY
-                ] {
-                    // SAFETY: `value` is a valid buffer of the given length.
-                    unsafe {
-                        syscalls::syscall!(
-                            syscalls::Sysno::setsockopt,
-                            socket.as_raw_fd(),
-                            level,
-                            option,
-                            &raw const value,
-                            size_of::<i32>()
-                        )
-                    }?;
-                }
+            .and_then(|socket| {
                 // SAFETY: `remote` is a valid buffer of the given length.
                 match unsafe {
                     syscalls::syscall!(
@@ -244,6 +247,96 @@ impl Tcp {
                 })
                 .encode_into(|bytes| response.extend_from_slice(bytes)),
             }
+        } else if let Ok(tcp::ListenRequest {
+            tag: (),
+            local_port,
+        }) = tcp::ListenRequest::decode(message)
+        {
+            let mut local = SockAddrIn6 {
+                family: AF_INET6,
+                port: u16::try_from(local_port)
+                    .unwrap_or_else(|_| unreachable!())
+                    .to_be_bytes(),
+                // All the addresses of the machine.
+                ..SockAddrIn6::default()
+            };
+            let mut local_len = size_of::<SockAddrIn6>();
+            // Otherwise, it wouldn't be possible to listen again on a port shortly after having
+            // closed connections that were using it. This doesn't make it possible for multiple
+            // sockets to listen on the same port.
+            let socket = if has_max_sockets {
+                Err(syscalls::Errno::EMFILE)
+            } else {
+                open_socket(true)
+            }
+            .and_then(|socket| {
+                // SAFETY: `local` is a valid buffer of the given length.
+                unsafe {
+                    syscalls::syscall!(
+                        syscalls::Sysno::bind,
+                        socket.as_raw_fd(),
+                        &raw const local,
+                        size_of::<SockAddrIn6>()
+                    )
+                }?;
+                // SAFETY: `listen` doesn't access the memory of this program.
+                unsafe {
+                    syscalls::syscall!(
+                        syscalls::Sysno::listen,
+                        socket.as_raw_fd(),
+                        // Maximum number of connections that wait for being accepted. This is also the
+                        // default limit of the kernel.
+                        4096usize
+                    )
+                }?;
+                // SAFETY: `local` and `local_len` are valid writable buffers of the given lengths.
+                unsafe {
+                    syscalls::syscall!(
+                        syscalls::Sysno::getsockname,
+                        socket.as_raw_fd(),
+                        &raw mut local,
+                        &raw mut local_len
+                    )
+                }?;
+                Ok(socket)
+            });
+            match socket {
+                Ok(socket) => {
+                    let local_port = u16::from_be_bytes(local.port);
+                    user.listeners.insert(
+                        local_port,
+                        Listener {
+                            socket,
+                            accept_requests: VecDeque::new(),
+                        },
+                    );
+                    tcp::ListenResponse::Listening(tcp::Listening {
+                        tag: (),
+                        local_port: u64::from(local_port),
+                    })
+                }
+                Err(err) => tcp::ListenResponse::ListenFailure(tcp::ListenFailure {
+                    tag: (),
+                    reason: if err == syscalls::Errno::EADDRINUSE {
+                        tcp::ListenFailureReason::PortInUse(tcp::PortInUse { tag: () })
+                    } else {
+                        println!("Failed to listen on a TCP port: {err}");
+                        tcp::ListenFailureReason::OtherFailure(tcp::OtherFailure { tag: () })
+                    },
+                }),
+            }
+            .encode_into(|bytes| response.extend_from_slice(bytes));
+        } else if let Ok(tcp::AcceptRequest {
+            tag: (),
+            local_port,
+        }) = tcp::AcceptRequest::decode(message)
+        {
+            let local_port = u16::try_from(local_port).unwrap_or_else(|_| unreachable!());
+            if let Some(listener) = user.listeners.get_mut(&local_port) {
+                listener.accept_requests.push_back(id);
+                return Ok(None);
+            }
+            tcp::NotListening { tag: () }.encode_into(|bytes| response.extend_from_slice(bytes));
         } else if let Ok(tcp::ReceiveRequest {
             tag: (),
             connection: tcp::Connection(connection_id),
@@ -351,53 +444,162 @@ impl Tcp {
                     message: response.clone(),
                 })
                 .collect::<Vec<_>>())
+        } else if let Ok(tcp::StopListeningNotification {
+            tag: (),
+            local_port,
+        }) = tcp::StopListeningNotification::decode(message)
+        {
+            let local_port = u16::try_from(local_port).unwrap_or_else(|_| unreachable!());
+            let mut response = Vec::new();
+            tcp::NotListening { tag: () }.encode_into(|bytes| response.extend_from_slice(bytes));
+            Ok(user
+                .listeners
+                .remove(&local_port)
+                .into_iter()
+                .flat_map(|listener| listener.accept_requests)
+                .map(|id| Response {
+                    requester: sender,
+                    id,
+                    message: response.clone(),
+                })
+                .collect::<Vec<_>>())
         } else {
             Err(InvalidMessage)
         }
     }
 
     /// Returns the sockets that must be polled, in no particular order. This only includes the
-    /// connections that a request is waiting for.
+    /// sockets that a request is waiting for.
     pub fn sockets_to_poll_unordered(&self) -> impl Iterator<Item = SocketToPoll> {
-        self.users
-            .iter()
-            .flat_map(|(user, User { connections, .. })| {
-                connections
-                    .iter()
-                    .filter_map(|(connection_id, connection)| {
-                        let readable = !connection.receive_requests.is_empty();
-                        let writable =
-                            connection.connecting.is_some() || !connection.send_requests.is_empty();
-                        (readable || writable).then(|| SocketToPoll {
-                            source: Source {
-                                user: *user,
-                                connection_id: *connection_id,
-                            },
-                            fd: connection.socket.as_raw_fd(),
-                            readable,
-                            writable,
-                        })
+        self.users.iter().flat_map(|(user_key, user)| {
+            let connections = user
+                .connections
+                .iter()
+                .filter_map(|(connection_id, connection)| {
+                    let readable = !connection.receive_requests.is_empty();
+                    let writable =
+                        connection.connecting.is_some() || !connection.send_requests.is_empty();
+                    (readable || writable).then(|| SocketToPoll {
+                        source: Source {
+                            user: *user_key,
+                            socket: SourceSocket::Connection(*connection_id),
+                        },
+                        fd: connection.socket.as_raw_fd(),
+                        readable,
+                        writable,
                     })
-            })
+                });
+            let can_accept =
+                user.connections.len() + user.listeners.len() < self.max_sockets_per_user;
+            let listeners = user
+                .listeners
+                .iter()
+                .filter(move |(_, listener)| can_accept && !listener.accept_requests.is_empty())
+                .map(|(local_port, listener)| SocketToPoll {
+                    source: Source {
+                        user: *user_key,
+                        socket: SourceSocket::Listener(*local_port),
+                    },
+                    fd: listener.socket.as_raw_fd(),
+                    readable: true,
+                    writable: false,
+                });
+            connections.chain(listeners)
+        })
     }
 
-    /// Makes as much progress as possible on the requests of the given connection, and returns the
+    /// Makes as much progress as possible on the requests of the given socket, and returns the
     /// responses to the ones that are finished. The responses to the `receive-request`s are ordered,
-    /// and so are the responses to the `send-request`s.
+    /// and so are the responses to the `send-request`s and to the `accept-request`s.
     ///
     /// Must be called when a socket returned by [`Tcp::sockets_to_poll_unordered`] is ready or has
-    /// encountered an error, but can also be called at any time. Does nothing if the connection
-    /// doesn't exist anymore.
+    /// encountered an error, but can also be called at any time. Does nothing if the socket doesn't
+    /// exist anymore.
     pub fn on_ready(&mut self, source: &Source) -> Vec<Response> {
         let mut responses = Vec::new();
-        let Some(connections) = self
-            .users
-            .get_mut(&source.user)
-            .map(|user| &mut user.connections)
-        else {
+        let Some(user) = self.users.get_mut(&source.user) else {
             return responses;
         };
-        let Some(connection) = connections.get_mut(&source.connection_id) else {
+
+        let connection_id = match source.socket {
+            SourceSocket::Connection(connection_id) => connection_id,
+            SourceSocket::Listener(local_port) => {
+                let num_listeners = user.listeners.len();
+                let Some(listener) = user.listeners.get_mut(&local_port) else {
+                    return responses;
+                };
+                while user.connections.len() + num_listeners < self.max_sockets_per_user
+                    && let Some(id) = listener.accept_requests.front().copied()
+                {
+                    let mut remote = SockAddrIn6::default();
+                    let mut remote_len = size_of::<SockAddrIn6>();
+                    // SAFETY: `remote` and `remote_len` are valid writable buffers of the given
+                    // lengths.
+                    let socket = match unsafe {
+                        syscalls::syscall!(
+                            syscalls::Sysno::accept4,
+                            listener.socket.as_raw_fd(),
+                            &raw mut remote,
+                            &raw mut remote_len,
+                            0o4000usize | 0o2000000 // SOCK_NONBLOCK | SOCK_CLOEXEC
+                        )
+                    } {
+                        Ok(fd) => {
+                            let fd = i32::try_from(fd).unwrap_or_else(|_| unreachable!());
+                            // The options of the socket are inherited from the one that listens.
+                            // SAFETY: `fd` is a newly-created file descriptor that nothing else owns.
+                            unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) }
+                        }
+                        // `ECONNABORTED` means that the remote has already aborted the connection.
+                        Err(syscalls::Errno::EINTR | syscalls::Errno::ECONNABORTED) => continue,
+                        // TODO: if the machine has run out of memory or of file descriptors, the
+                        // socket is still ready, and the main loop never sleeps until this succeeds
+                        Err(_) => break,
+                    };
+
+                    let connection_id = user.next_connection_id;
+                    user.next_connection_id += 1;
+                    user.connections.insert(
+                        connection_id,
+                        Connection {
+                            socket,
+                            connecting: None,
+                            receive_requests: VecDeque::new(),
+                            send_requests: VecDeque::new(),
+                            finish_sending: false,
+                            failed: false,
+                        },
+                    );
+                    let mut message = Vec::new();
+                    tcp::AcceptResponse::Accepted(tcp::Accepted {
+                        tag: (),
+                        connection: tcp::Connection(connection_id),
+                        remote_address: match remote.address {
+                            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d] => {
+                                tcp::AcceptedRemoteAddress::Ipv4Address(tcp::Ipv4Address([
+                                    a, b, c, d,
+                                ]))
+                            }
+                            address => {
+                                tcp::AcceptedRemoteAddress::Ipv6Address(tcp::Ipv6Address(address))
+                            }
+                        },
+                        remote_port: u64::from(u16::from_be_bytes(remote.port)),
+                    })
+                    .encode_into(|bytes| message.extend_from_slice(bytes));
+                    responses.push(Response {
+                        requester: source.user,
+                        id,
+                        message,
+                    });
+                    listener.accept_requests.pop_front();
+                }
+                return responses;
+            }
+        };
+
+        let connections = &mut user.connections;
+        let Some(connection) = connections.get_mut(&connection_id) else {
             return responses;
         };
 
@@ -439,12 +641,12 @@ impl Tcp {
                     connection.connecting = None;
                     tcp::ConnectResponse::Connected(tcp::Connected {
                         tag: (),
-                        connection: tcp::Connection(source.connection_id),
+                        connection: tcp::Connection(connection_id),
                     })
                 }
                 Err(syscalls::Errno::ENOTCONN) => return responses,
                 Err(err) => {
-                    connections.remove(&source.connection_id);
+                    connections.remove(&connection_id);
                     tcp::ConnectResponse::ConnectFailure(tcp::ConnectFailure {
                         tag: (),
                         reason: connect_failure_reason(err),
@@ -558,10 +760,42 @@ impl Tcp {
     }
 }
 
-impl Default for Tcp {
-    fn default() -> Self {
-        Self::new()
+/// Creates a non-blocking socket that supports both IPv4 and IPv6. If `reuse_address` is `true`, the
+/// socket can be bound to a port that is still used by connections.
+fn open_socket(reuse_address: bool) -> Result<OwnedFd, syscalls::Errno> {
+    // SAFETY: creating a socket doesn't affect the memory of this program.
+    let fd = unsafe {
+        syscalls::syscall!(
+            syscalls::Sysno::socket,
+            usize::from(AF_INET6),
+            1usize | 0o4000 | 0o2000000, // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+            0usize
+        )
+    }?;
+    let fd = i32::try_from(fd).unwrap_or_else(|_| unreachable!());
+    // SAFETY: `fd` is a newly-created file descriptor that nothing else owns.
+    let socket = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+    for (level, option, value) in [
+        // Allow IPv4 addresses as well.
+        (41usize, 26usize, 0i32), // IPPROTO_IPV6, IPV6_V6ONLY
+        // Programs are expected to send entire messages at once. Delaying the small ones would only
+        // make everything slower.
+        (6, 1, 1),                        // IPPROTO_TCP, TCP_NODELAY
+        (1, 2, i32::from(reuse_address)), // SOL_SOCKET, SO_REUSEADDR
+    ] {
+        // SAFETY: `value` is a valid buffer of the given length.
+        unsafe {
+            syscalls::syscall!(
+                syscalls::Sysno::setsockopt,
+                socket.as_raw_fd(),
+                level,
+                option,
+                &raw const value,
+                size_of::<i32>()
+            )
+        }?;
     }
+    Ok(socket)
 }
 
 /// Converts an error returned by the kernel when opening a connection.
@@ -645,7 +879,17 @@ mod tests {
             lost: bool,
         }
 
-        let listeners = ["127.0.0.1:0", "[::1]:0"]
+        /// Port that is being listened on, as seen by the test.
+        #[derive(Default)]
+        struct ModelListener {
+            /// `accept-request`s that are waiting.
+            accept_requests: VecDeque<u32>,
+            /// Remotes that have opened a connection that hasn't been accepted yet.
+            peers: Vec<std::net::TcpStream>,
+        }
+
+        let max_sockets_per_user = 12;
+        let peer_listeners = ["127.0.0.1:0", "[::1]:0"]
             .map(|address| std::net::TcpListener::bind(address).unwrap_or_else(|_| panic!()));
         // Port that nothing listens on, as the listener is immediately destroyed.
         let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -653,14 +897,19 @@ mod tests {
             .unwrap_or_else(|_| panic!())
             .port();
 
-        let mut tcp = super::Tcp::new();
+        let mut tcp = super::Tcp::new(max_sockets_per_user);
         // Indexed by user and identifier of the connection.
         let mut model = BTreeMap::<([u8; 32], u64), ModelConnection>::new();
+        // Indexed by user and port.
+        let mut model_listeners = BTreeMap::<([u8; 32], u16), ModelListener>::new();
         // Number of each kind of outcome, in order to make sure that they are all tested.
         let mut num_received = 0u32;
         let mut num_sent = 0u32;
         let mut num_ends = 0u32;
         let mut num_lost = 0u32;
+        let mut num_accepted = 0u32;
+        let mut num_ports_in_use = 0u32;
+        let mut num_too_many_sockets = 0u32;
 
         // State of the xorshift random number generator.
         let mut rng = 0x2545_f491_4f6c_dd1du64;
@@ -681,7 +930,22 @@ mod tests {
                     connection_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (random >> 16)
                 })
                 .unwrap_or(u64::MAX);
-            let num_connections = model.len();
+            // Same for the port.
+            let local_port = model_listeners
+                .keys()
+                .filter(|(user, _)| *user == sender && (random >> 8) % 16 != 0)
+                .map(|(_, port)| *port)
+                .min_by_key(|port| {
+                    u64::from(*port).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (random >> 16)
+                })
+                .unwrap_or(closed_port);
+            let has_max_sockets = model
+                .keys()
+                .map(|(user, _)| user)
+                .chain(model_listeners.keys().map(|(user, _)| user))
+                .filter(|user| **user == sender)
+                .count()
+                >= max_sockets_per_user;
             let mut entry = model.get_mut(&(sender, connection_id));
             let size = usize::try_from(match (random >> 48) % 4 {
                 0 => 0,
@@ -695,11 +959,15 @@ mod tests {
                 0 => {
                     tcp.user_terminated(&sender);
                     model.retain(|(user, _), _| *user != sender);
+                    model_listeners.retain(|(user, _), _| *user != sender);
                 }
-                1..=4 if num_connections < 20 => {
+                1..=4 => {
                     let ipv4 = (random >> 50) % 2 == 0;
-                    let listener = &listeners[usize::from(!ipv4)];
-                    let refused = ipv4 && (random >> 51) % 4 == 0;
+                    let listener = &peer_listeners[usize::from(!ipv4)];
+                    // The port might have been chosen by a `listen-request`.
+                    let refused = ipv4
+                        && (random >> 51) % 4 == 0
+                        && !model_listeners.keys().any(|(_, port)| *port == closed_port);
                     let port = if refused {
                         closed_port
                     } else {
@@ -726,7 +994,12 @@ mod tests {
                             let Some(socket) = tcp.sockets_to_poll_unordered().find(|socket| {
                                 socket.source.user == sender
                                     && socket.writable
-                                    && !model.contains_key(&(sender, socket.source.connection_id))
+                                    && match socket.source.socket {
+                                        super::SourceSocket::Connection(connection_id) => {
+                                            !model.contains_key(&(sender, connection_id))
+                                        }
+                                        super::SourceSocket::Listener(_) => false,
+                                    }
                             }) else {
                                 panic!()
                             };
@@ -739,7 +1012,7 @@ mod tests {
                     };
                     match tcp::ConnectResponse::decode(&response) {
                         Ok(tcp::ConnectResponse::Connected(connected)) => {
-                            assert!(!refused);
+                            assert!(!refused && !has_max_sockets);
                             let (peer, _) = listener.accept().unwrap_or_else(|_| panic!());
                             peer.set_nonblocking(true).unwrap_or_else(|_| panic!());
                             let previous = model.insert(
@@ -756,6 +1029,13 @@ mod tests {
                                 },
                             );
                             assert!(previous.is_none());
+                        }
+                        Ok(tcp::ConnectResponse::ConnectFailure(failure)) if has_max_sockets => {
+                            assert!(matches!(
+                                failure.reason,
+                                tcp::ConnectFailureReason::OtherFailure(_)
+                            ));
+                            num_too_many_sockets += 1;
                         }
                         Ok(tcp::ConnectResponse::ConnectFailure(failure)) => {
                             assert!(refused);
@@ -893,21 +1173,184 @@ mod tests {
                         }
                     }
                 }
+                49 => {
+                    // Either any port, or one that is in use, possibly by another user.
+                    let port = model_listeners
+                        .keys()
+                        .map(|(_, port)| *port)
+                        .find(|_| (random >> 50) % 4 == 0)
+                        .unwrap_or(0);
+                    tcp::ListenRequest {
+                        tag: (),
+                        local_port: u64::from(port),
+                    }
+                    .encode_into(|bytes| message.extend_from_slice(bytes));
+                    let Ok(Some(response)) = tcp.request(sender, id, &message) else {
+                        panic!()
+                    };
+                    match tcp::ListenResponse::decode(&response) {
+                        Ok(tcp::ListenResponse::Listening(listening)) => {
+                            assert!(port == 0 && !has_max_sockets);
+                            let port = u16::try_from(listening.local_port)
+                                .unwrap_or_else(|_| unreachable!());
+                            let previous =
+                                model_listeners.insert((sender, port), ModelListener::default());
+                            assert!(previous.is_none());
+                        }
+                        Ok(tcp::ListenResponse::ListenFailure(failure)) => match failure.reason {
+                            tcp::ListenFailureReason::PortInUse(_) => {
+                                assert!(port != 0 && !has_max_sockets);
+                                num_ports_in_use += 1;
+                            }
+                            tcp::ListenFailureReason::OtherFailure(_) => {
+                                assert!(has_max_sockets);
+                                num_too_many_sockets += 1;
+                            }
+                        },
+                        Err(_) => panic!(),
+                    }
+                }
+                50 | 51 => {
+                    tcp::AcceptRequest {
+                        tag: (),
+                        local_port: u64::from(local_port),
+                    }
+                    .encode_into(|bytes| message.extend_from_slice(bytes));
+                    match (
+                        tcp.request(sender, id, &message),
+                        model_listeners.get_mut(&(sender, local_port)),
+                    ) {
+                        (Ok(None), Some(listener)) => listener.accept_requests.push_back(id),
+                        (Ok(Some(response)), None) => {
+                            assert!(tcp::NotListening::decode(&response).is_ok());
+                        }
+                        _ => panic!(),
+                    }
+                }
+                52 | 53 => {
+                    if let Some(listener) = model_listeners.get_mut(&(sender, local_port)) {
+                        let peer = if (random >> 50) % 2 == 0 {
+                            std::net::TcpStream::connect(("127.0.0.1", local_port))
+                        } else {
+                            std::net::TcpStream::connect(("::1", local_port))
+                        }
+                        .unwrap_or_else(|_| panic!());
+                        peer.set_nonblocking(true).unwrap_or_else(|_| panic!());
+                        listener.peers.push(peer);
+                    }
+                }
+                54 if (random >> 50) % 4 == 0 => {
+                    tcp::StopListeningNotification {
+                        tag: (),
+                        local_port: u64::from(local_port),
+                    }
+                    .encode_into(|bytes| message.extend_from_slice(bytes));
+                    let Ok(responses) = tcp.notification(sender, &message) else {
+                        panic!()
+                    };
+                    for response in &responses {
+                        assert_eq!(response.requester, sender);
+                        assert!(tcp::NotListening::decode(&response.message).is_ok());
+                    }
+                    let listener = model_listeners
+                        .remove(&(sender, local_port))
+                        .unwrap_or_default();
+                    assert!(
+                        responses
+                            .iter()
+                            .map(|response| response.id)
+                            .eq(listener.accept_requests)
+                    );
+                    assert!(
+                        local_port == closed_port
+                            || std::net::TcpStream::connect(("127.0.0.1", local_port)).is_err()
+                    );
+                }
                 _ => {
                     // Notify of all the sockets, including the ones that aren't ready.
                     let sockets = tcp.sockets_to_poll_unordered().collect::<Vec<_>>();
-                    assert_eq!(
-                        sockets.len(),
-                        model
-                            .values()
-                            .filter(|c| {
-                                !c.receive_requests.is_empty() || !c.send_requests.is_empty()
-                            })
-                            .count()
-                    );
+                    let num_connections = model
+                        .values()
+                        .filter(|c| !c.receive_requests.is_empty() || !c.send_requests.is_empty())
+                        .count();
+                    let num_listeners = model_listeners
+                        .iter()
+                        .filter(|((user, _), listener)| {
+                            let num_sockets = model
+                                .keys()
+                                .map(|(user, _)| user)
+                                .chain(model_listeners.keys().map(|(user, _)| user))
+                                .filter(|other| *other == user)
+                                .count();
+                            !listener.accept_requests.is_empty()
+                                && num_sockets < max_sockets_per_user
+                        })
+                        .count();
+                    assert_eq!(sockets.len(), num_connections + num_listeners);
                     for socket in sockets {
-                        let Some(connection) =
-                            model.get_mut(&(socket.source.user, socket.source.connection_id))
+                        let connection_id = match socket.source.socket {
+                            super::SourceSocket::Connection(connection_id) => connection_id,
+                            super::SourceSocket::Listener(port) => {
+                                let Some(listener) =
+                                    model_listeners.get_mut(&(socket.source.user, port))
+                                else {
+                                    panic!()
+                                };
+                                assert!(socket.readable && !socket.writable);
+                                for response in tcp.on_ready(&socket.source) {
+                                    assert_eq!(response.requester, socket.source.user);
+                                    assert_eq!(
+                                        listener.accept_requests.pop_front(),
+                                        Some(response.id)
+                                    );
+                                    let Ok(tcp::AcceptResponse::Accepted(accepted)) =
+                                        tcp::AcceptResponse::decode(&response.message)
+                                    else {
+                                        panic!()
+                                    };
+                                    let address = match accepted.remote_address {
+                                        tcp::AcceptedRemoteAddress::Ipv4Address(address) => {
+                                            core::net::IpAddr::from(address.0)
+                                        }
+                                        tcp::AcceptedRemoteAddress::Ipv6Address(address) => {
+                                            core::net::IpAddr::from(address.0)
+                                        }
+                                    };
+                                    let Some(peer) = listener.peers.iter().position(|peer| {
+                                        peer.local_addr().is_ok_and(|local| {
+                                            local.ip() == address
+                                                && u64::from(local.port()) == accepted.remote_port
+                                        })
+                                    }) else {
+                                        panic!()
+                                    };
+                                    let previous = model.insert(
+                                        (socket.source.user, accepted.connection.0),
+                                        ModelConnection {
+                                            peer: Some(listener.peers.remove(peer)),
+                                            receive_requests: VecDeque::new(),
+                                            send_requests: VecDeque::new(),
+                                            sent: (0, 0),
+                                            received: (0, 0),
+                                            finished: false,
+                                            peer_finished: false,
+                                            lost: false,
+                                        },
+                                    );
+                                    assert!(previous.is_none());
+                                    num_accepted += 1;
+                                }
+                                let num_sockets = model
+                                    .keys()
+                                    .map(|(user, _)| user)
+                                    .chain(model_listeners.keys().map(|(user, _)| user))
+                                    .filter(|user| **user == socket.source.user)
+                                    .count();
+                                assert!(num_sockets <= max_sockets_per_user);
+                                continue;
+                            }
+                        };
+                        let Some(connection) = model.get_mut(&(socket.source.user, connection_id))
                         else {
                             panic!()
                         };
@@ -973,7 +1416,7 @@ mod tests {
             {
                 let source = super::Source {
                     user: key.0,
-                    connection_id: key.1,
+                    socket: super::SourceSocket::Connection(key.1),
                 };
                 let deadline = std::time::Instant::now() + core::time::Duration::from_secs(20);
                 while !connection.send_requests.is_empty() || connection.sent.0 != connection.sent.1
@@ -1005,5 +1448,6 @@ mod tests {
         }
 
         assert!(num_received > 100 && num_sent > 100 && num_ends > 10 && num_lost > 10);
+        assert!(num_accepted > 20 && num_ports_in_use > 5 && num_too_many_sockets > 5);
     }
 }
