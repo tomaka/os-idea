@@ -66,6 +66,8 @@ pub fn build_wasm_programs_unordered(
         .map(|byte| format!("{byte:02x}"))
         .concat();
     // TODO: list the members of the workspace instead of hardcoding them?
+    // `legacy-files-to-persistent-storage` isn't in the list, as its arguments contain the public key of
+    // a user, which isn't known here.
     let programs = [
         "blitz-browser",
         "doom",

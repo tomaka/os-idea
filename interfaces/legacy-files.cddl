@@ -1,0 +1,370 @@
+; Gives access to files and directories, for the programs that weren't written for this system.
+;
+; Programs that have been ported from other operating systems expect a tree of directories shared with
+; other programs, files that can be used while they are being renamed or removed, and modification
+; dates. This interface provides these. The other programs should instead use an interface such as
+; `persistent-storage`, where the user gives access to one specific kind of data.
+;
+; The handler of this interface decides which files a program sees, and where they are stored. A
+; program doesn't know which user they belong to, and can't ask for other ones.
+;
+; Any number of programs can use this interface simultaneously. All the programs to which the handler
+; gives access to the same files immediately see each other's modifications. Each request is a single
+; operation: no other program can do something between its beginning and its end. Some of the requests,
+; such as `open-file-request` with `existing` equal to `fail`, can thus be used for synchronization.
+;
+; The requests of a program are processed in the order in which they are sent. If the files aren't
+; available yet, for example because the user must first log in, the requests are answered once they
+; are, which might never happen.
+;
+; Every message and every response starts with a tag that identifies its type. This tag is the
+; xxHash64, with a seed of 0, of its name in this document.
+
+message =
+    [ open-file-request, open-file-response ] /
+    close-file-notification /
+    [ read-request, read-response ] /
+    [ write-request, write-response ] /
+    [ resize-request, resize-response ] /
+    [ get-file-metadata-request, get-file-metadata-response ] /
+    [ set-file-date-request, set-file-date-response ] /
+    [ get-metadata-request, get-metadata-response ] /
+    [ set-date-request, set-date-response ] /
+    [ list-directory-request, list-directory-response ] /
+    [ create-directory-request, create-directory-response ] /
+    [ remove-file-request, remove-file-response ] /
+    [ remove-directory-request, remove-directory-response ] /
+    [ rename-request, rename-response ] /
+    [ flush-request, flush-response ]
+
+; Response to a request that has succeeded and that doesn't return anything.
+success = [
+    tag: 0x6d28ab33201fe964,
+]
+
+; Response to a request that has failed.
+failure = [
+    tag: 0x7808f6ccf4921d07,
+    reason: failure-reason,
+]
+
+failure-reason =
+    file-not-open /
+    not-found /
+    already-exists /
+    not-a-file /
+    not-a-directory /
+    directory-not-empty /
+    invalid-path /
+    no-space-left /
+    file-too-large /
+    access-refused /
+    other-failure
+
+; The file has been closed, or has never been opened by the sender of the request. The handler closes
+; all the files by itself if the place where they are stored is disconnected.
+file-not-open = [
+    tag: 0x55e011fb4b516e77,
+]
+
+; There is nothing at the given path, or one of its parent directories doesn't exist.
+not-found = [
+    tag: 0x8b2061de6b095911,
+]
+
+; There is already something at the given path.
+already-exists = [
+    tag: 0x23ee5ee4036caff0,
+]
+
+; The path designates a directory.
+not-a-file = [
+    tag: 0x2abc2f1886a2e9ba,
+]
+
+; The path, or one of its parents, designates a file.
+not-a-directory = [
+    tag: 0x9cca0df417d21764,
+]
+
+; The directory can't be removed or replaced, as it isn't empty.
+directory-not-empty = [
+    tag: 0xd518d4d5d87b94d2,
+]
+
+; The path doesn't respect the rules described in `path`, or can't be used for this request.
+invalid-path = [
+    tag: 0x17ecb881d0ff58fd,
+]
+
+no-space-left = [
+    tag: 0xfc102e09b0c46877,
+]
+
+; The handler doesn't support files of this size.
+file-too-large = [
+    tag: 0x8941aaba464822a2,
+]
+
+; The user has refused to give access to the files.
+access-refused = [
+    tag: 0x317051e8d472a483,
+]
+
+; Any other reason, for example a hardware failure.
+other-failure = [
+    tag: 0x241baeb393870ae3,
+]
+
+; Path of a file or directory. Contains the name of each of the parent directories, starting from the
+; root, then the name of the file or directory itself. Empty for the root directory, which always
+; exists and can't be removed or renamed.
+;
+; A name contains between 1 and 255 bytes, can't be `.` or `..`, and can't contain any `/` or null
+; character. Names are compared byte by byte, and two names that only differ by their casing are thus
+; different. There are no links.
+;
+; The handler can refuse paths that contain more than 32 names, and can reserve some names for its own
+; usage.
+path = [ * tstr ]
+
+; Date and time, as the number of nanoseconds since 1970-01-01 00:00:00 TAI. This is the same clock as
+; `realtime-now-request` of the `realtime-clock` interface. As the system clock can be adjusted, a
+; modification can have an earlier date than a previous one, or a date in the future.
+date = uint
+
+metadata = file-metadata / directory-metadata
+
+file-metadata = [
+    tag: 0xecfda614534f5a63,
+    ; In bytes.
+    size: uint,
+    ; When the file has been created, or its content or size modified, for the last time. Renaming a
+    ; file doesn't change its date. 0 if it isn't known.
+    modified: date,
+]
+
+directory-metadata = [
+    tag: 0x1560c578904904e1,
+    ; When the directory has been created, or something that it directly contains created, removed,
+    ; renamed, or replaced, for the last time. Renaming a directory doesn't change its date. 0 if it
+    ; isn't known.
+    modified: date,
+]
+
+
+; # Open files
+
+; Identifies an open file in the other messages. Only valid for the program that has opened it. Never
+; reused.
+;
+; It designates the file itself rather than its path. If any program renames, replaces, or removes the
+; file, it is still possible to read it and write to it. The content of a file that has been replaced or
+; removed is destroyed once no program has it open anymore.
+file = uint
+
+; Opens a file. The same file can be opened multiple times, by the same program or by different ones.
+open-file-request = [
+    tag: 0xdc8f07d7ee33f00a,
+    path: path,
+    ; What to do if there is already a file at this path. If it is a directory, the request fails with
+    ; `already-exists` if this is `fail`, or `not-a-file` otherwise.
+    existing: keep / truncate / fail,
+    ; What to do if there is nothing at this path. If `true`, an empty file is created, in which case
+    ; the parent directory must exist. If `false`, the request fails with `not-found`.
+    create: bool,
+]
+
+; Leave the content of the file untouched.
+keep = [
+    tag: 0xd87edbf373d7c25a,
+]
+
+; Remove the content of the file.
+truncate = [
+    tag: 0x7269b25ea447865d,
+]
+
+; Fail with `already-exists`.
+fail = [
+    tag: 0x91d81ee3417601a4,
+]
+
+open-file-response = file-opened / failure
+
+file-opened = [
+    tag: 0xfd100b51b07114c8,
+    ; Exists until `close-file-notification` is sent.
+    file: file,
+]
+
+; Closes a file. The requests that have been sent before are still processed. Does nothing if the file
+; isn't open.
+;
+; All the files that a program has opened are automatically closed when it terminates.
+close-file-notification = [
+    tag: 0x66ffe409ce6f9d34,
+    file: file,
+]
+
+; Reads a part of a file.
+read-request = [
+    tag: 0x0d505c3db177a3bb,
+    file: file,
+    ; In bytes, from the start of the file.
+    offset: uint,
+    ; In bytes. At most 16 MiB.
+    length: 0..16777216,
+]
+
+read-response = file-content / failure
+
+file-content = [
+    tag: 0x07cd490e058b54ea,
+    ; Only shorter than what was requested if the end of the file has been reached.
+    data: bytes,
+]
+
+; Writes data to a file, and makes the file larger if necessary. If `offset` is past the end of the
+; file, the gap is filled with zeros. Does nothing if `data` is empty.
+;
+; In case of failure, a part of the data might have been written.
+write-request = [
+    tag: 0x22664e0a47e5a262,
+    file: file,
+    ; In bytes, from the start of the file. If `nil`, the data is written at the end of the file. Two
+    ; programs that do so at the same time never overwrite each other's data.
+    offset: uint / nil,
+    data: bytes,
+]
+
+; The data is immediately visible to all the programs. See `flush-request` for when it is physically
+; stored.
+write-response = data-written / failure
+
+data-written = [
+    tag: 0x6b50b430ece8d43a,
+    ; Offset of the end of the data that has been written, in bytes from the start of the file.
+    end: uint,
+]
+
+; Changes the size of a file, either by removing its end or by adding zeros.
+resize-request = [
+    tag: 0xd99e2f59b3e232b4,
+    file: file,
+    ; In bytes.
+    size: uint,
+    ; If `true`, and the file is already larger than `size`, the request succeeds without doing
+    ; anything.
+    only-grow: bool,
+]
+
+resize-response = success / failure
+
+; Asks for information about an open file.
+get-file-metadata-request = [
+    tag: 0xdfffe7bb7c0725a4,
+    file: file,
+]
+
+get-file-metadata-response = file-metadata / failure
+
+; Changes the modification date of an open file.
+set-file-date-request = [
+    tag: 0x1d7abe976e4ca9e8,
+    file: file,
+    ; If `nil`, the current date.
+    modified: date / nil,
+]
+
+set-file-date-response = success / failure
+
+
+; # Paths
+
+; Asks for information about what is found at the given path.
+get-metadata-request = [
+    tag: 0xfdd159b6192a21cc,
+    path: path,
+]
+
+get-metadata-response = metadata / failure
+
+; Changes the modification date of a file or directory.
+set-date-request = [
+    tag: 0x260b96a3bcd43861,
+    path: path,
+    ; If `nil`, the current date.
+    modified: date / nil,
+]
+
+set-date-response = success / failure
+
+; Asks for everything that a directory contains.
+list-directory-request = [
+    tag: 0xcbf7451bab6b1014,
+    path: path,
+]
+
+list-directory-response = directory-content / failure
+
+directory-content = [
+    tag: 0x6927583037647271,
+    ; In no particular order.
+    entries: [ * directory-entry ],
+]
+
+directory-entry = [
+    name: tstr,
+    metadata: metadata,
+]
+
+; Creates an empty directory. Fails if there is already something at this path. The parent directory
+; must exist.
+create-directory-request = [
+    tag: 0xcf01d9e608edb64b,
+    path: path,
+]
+
+create-directory-response = success / failure
+
+; Removes a file. Fails with `not-a-file` if it is a directory.
+remove-file-request = [
+    tag: 0xef58eb0986bf2742,
+    path: path,
+]
+
+remove-file-response = success / failure
+
+; Removes an empty directory. Fails with `not-a-directory` if it is a file.
+remove-directory-request = [
+    tag: 0x4f38fa1e94eb1d43,
+    path: path,
+]
+
+remove-directory-response = success / failure
+
+; Changes the name of a file or directory, or moves it to another directory. Does nothing if both paths
+; are the same.
+;
+; If there is already something at the new path, it is replaced. A file can only replace a file, and a
+; directory can only replace an empty directory. Moving a directory inside of itself fails with
+; `invalid-path`.
+;
+; If the machine loses power, either the old or the new content is found at the new path.
+rename-request = [
+    tag: 0x06ed60167c664caa,
+    old-path: path,
+    new-path: path,
+]
+
+rename-response = success / failure
+
+; Waits until all the modifications that have already been made, by any program, are physically stored,
+; and thus can't be lost if the machine loses power. This otherwise happens automatically after a short
+; time.
+flush-request = [
+    tag: 0xb1757865de360a79,
+]
+
+flush-response = success / failure

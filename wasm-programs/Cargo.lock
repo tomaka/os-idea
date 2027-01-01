@@ -1603,6 +1603,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "legacy-files-to-persistent-storage"
+version = "0.1.0"
+dependencies = [
+ "fnv",
+ "interface-bindings",
+ "kernel-bindings",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

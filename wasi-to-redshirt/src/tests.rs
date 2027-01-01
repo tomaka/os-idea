@@ -87,7 +87,7 @@ fn rewrite_fuzz() {
         // is only tested with some of the modules, as adding it is slow.
         if iteration % 17 == 0 {
             let with_filesystem =
-                super::rewrite(&input, &[], &[], super::FilesystemAccess::PersonalData)
+                super::rewrite(&input, &[], &[], super::FilesystemAccess::LegacyFiles)
                     .unwrap_or_else(|err| panic!("{err}"));
             wasmparser::Validator::new()
                 .validate_all(&with_filesystem)
@@ -2253,20 +2253,12 @@ fn threads_messages_fuzz() {
 
 #[test]
 fn execute_filesystem_fuzz() {
-    use alloc::{
-        collections::{BTreeMap, BTreeSet},
-        rc::Rc,
-    };
+    use alloc::{collections::BTreeMap, rc::Rc};
     use core::cell::RefCell;
     mod interfaces {
-        interface_bindings::interface_bindings_definitions_only!(
-            "../interfaces/persistent-storage.cddl"
-        );
-        interface_bindings::interface_bindings_definitions_only!(
-            "../interfaces/personal-data-access.cddl"
-        );
+        interface_bindings::interface_bindings_definitions_only!("../interfaces/legacy-files.cddl");
     }
-    use interfaces::{persistent_storage, personal_data_access};
+    use interfaces::legacy_files;
 
     let input = wat_to_wasm::wat_to_wasm!(
         r#"(module
@@ -2275,6 +2267,7 @@ fn execute_filesystem_fuzz() {
             (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fd_fdstat_get (param i32 i32) (result i32)))
             (import "wasi_snapshot_preview1" "fd_filestat_get" (func $fd_filestat_get (param i32 i32) (result i32)))
             (import "wasi_snapshot_preview1" "fd_filestat_set_size" (func $fd_filestat_set_size (param i32 i64) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_filestat_set_times" (func $fd_filestat_set_times (param i32 i64 i64 i32) (result i32)))
             (import "wasi_snapshot_preview1" "fd_pread" (func $fd_pread (param i32 i32 i32 i64 i32) (result i32)))
             (import "wasi_snapshot_preview1" "fd_prestat_dir_name" (func $fd_prestat_dir_name (param i32 i32 i32) (result i32)))
             (import "wasi_snapshot_preview1" "fd_prestat_get" (func $fd_prestat_get (param i32 i32) (result i32)))
@@ -2288,6 +2281,7 @@ fn execute_filesystem_fuzz() {
             (import "wasi_snapshot_preview1" "path_create_directory" (func $path_create_directory (param i32 i32 i32) (result i32)))
             (import "wasi_snapshot_preview1" "path_filestat_get" (func $path_filestat_get (param i32 i32 i32 i32 i32) (result i32)))
             (import "wasi_unstable" "path_filestat_get" (func $path_filestat_get_p0 (param i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_filestat_set_times" (func $path_filestat_set_times (param i32 i32 i32 i32 i64 i64 i32) (result i32)))
             (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
             (import "wasi_snapshot_preview1" "path_remove_directory" (func $path_remove_directory (param i32 i32 i32) (result i32)))
             (import "wasi_snapshot_preview1" "path_rename" (func $path_rename (param i32 i32 i32 i32 i32 i32) (result i32)))
@@ -2299,6 +2293,7 @@ fn execute_filesystem_fuzz() {
             (export "fd_fdstat_get" (func $fd_fdstat_get))
             (export "fd_filestat_get" (func $fd_filestat_get))
             (export "fd_filestat_set_size" (func $fd_filestat_set_size))
+            (export "fd_filestat_set_times" (func $fd_filestat_set_times))
             (export "fd_pread" (func $fd_pread))
             (export "fd_prestat_dir_name" (func $fd_prestat_dir_name))
             (export "fd_prestat_get" (func $fd_prestat_get))
@@ -2312,6 +2307,7 @@ fn execute_filesystem_fuzz() {
             (export "path_create_directory" (func $path_create_directory))
             (export "path_filestat_get" (func $path_filestat_get))
             (export "path_filestat_get_p0" (func $path_filestat_get_p0))
+            (export "path_filestat_set_times" (func $path_filestat_set_times))
             (export "path_open" (func $path_open))
             (export "path_remove_directory" (func $path_remove_directory))
             (export "path_rename" (func $path_rename))
@@ -2319,12 +2315,11 @@ fn execute_filesystem_fuzz() {
             (export "poll_oneoff" (func $poll_oneoff))
         )"#
     );
-    let wasm = super::rewrite(&input, &[], &[], super::FilesystemAccess::PersonalData)
+    let wasm = super::rewrite(&input, &[], &[], super::FilesystemAccess::LegacyFiles)
         .unwrap_or_else(|err| panic!("{err}"));
 
     const ACCES: i32 = 2;
     const BADF: i32 = 8;
-    const BUSY: i32 = 10;
     const EXIST: i32 = 20;
     const INVAL: i32 = 28;
     const IO: i32 = 29;
@@ -2332,328 +2327,341 @@ fn execute_filesystem_fuzz() {
     const NOENT: i32 = 44;
     const NOTDIR: i32 = 54;
     const NOTEMPTY: i32 = 55;
+    const NOTSUP: i32 = 58;
     const ROFS: i32 = 69;
     const XDEV: i32 = 75;
     const NOTCAPABLE: i32 = 76;
 
-    /// Vaults that exist. The second element is the name of the directory.
-    const VAULTS: [([u8; 32], &[u8], &str); 5] = [
-        ([0x01; 32], b"game saves", "game saves"),
-        ([0x01; 32], b"a/b%\xff\n\xc3\xa9", "a%2fb%25%ff%0a\u{e9}"),
-        ([0xfe; 32], b"game saves", "game saves"),
-        ([0xfe; 32], b"", "%"),
-        ([0xfe; 32], b"..", "%2e."),
-    ];
+    /// Content and modification date of a file.
+    type File = Rc<RefCell<(Vec<u8>, u64)>>;
 
-    /// Content of a vault. `None` for directories. Doesn't contain the root.
-    type Files = BTreeMap<Vec<String>, Option<Vec<u8>>>;
+    /// File or directory of the fake handler.
+    #[derive(Clone)]
+    enum Entry {
+        File(File),
+        /// Contains the modification date.
+        Directory(u64),
+    }
 
-    /// State of the fake handlers of the interfaces.
-    #[derive(Default)]
+    /// State of the fake handler of the interface.
     struct Handler {
-        /// For each element of [`VAULTS`], whether it is in the list.
-        listed: [bool; 5],
-        /// If `true`, all the signatures are refused.
+        /// If `true`, all the requests about paths are refused.
         refuses: bool,
-        /// Content of each element of [`VAULTS`].
-        files: [Files; 5],
-        /// For each open vault, the index in [`VAULTS`] and whether it is unlocked.
-        open_vaults: BTreeMap<u64, (usize, bool)>,
-        /// For each writer, the index in [`VAULTS`] and the path.
-        writers: BTreeMap<u64, (usize, Vec<String>)>,
+        /// Everything that exists, including the root directory.
+        entries: BTreeMap<Vec<String>, Entry>,
+        open_files: BTreeMap<u64, File>,
         next_id: u64,
+        /// Current date. Increases every time that it is used.
+        now: u64,
+        num_flushes: usize,
         /// Response that hasn't been received yet.
         response: Option<Vec<u8>>,
-        num_signatures: usize,
     }
 
     impl Handler {
-        /// Processes a request about the content of a vault.
-        fn process(
-            &mut self,
-            request: &[u8],
-        ) -> Result<Vec<u8>, persistent_storage::FailureReason> {
-            use persistent_storage::FailureReason;
+        fn now(&mut self) -> u64 {
+            self.now += 1_234_567_891;
+            self.now
+        }
 
-            // Finds the content of a vault. A macro because it borrows a single field.
-            macro_rules! files {
-                ($vault:expr) => {{
-                    let Some((index, unlocked)) = self.open_vaults.get(&$vault.0).copied() else {
-                        return Err(FailureReason::VaultNotOpen(
-                            persistent_storage::VaultNotOpen { tag: () },
+        /// Returns what is found at a path.
+        fn entry(&self, path: &[String]) -> Result<Entry, legacy_files::FailureReason> {
+            for len in 0..path.len() {
+                match self.entries.get(&path[..len]) {
+                    Some(Entry::Directory(_)) => {}
+                    Some(Entry::File(_)) => {
+                        return Err(legacy_files::FailureReason::NotADirectory(
+                            legacy_files::NotADirectory { tag: () },
                         ));
-                    };
-                    assert!(unlocked);
-                    (index, &mut self.files[index])
-                }};
-            }
-            /// Returns whether the entry is a file, or an error if it doesn't exist.
-            fn check(files: &Files, path: &[String]) -> Result<bool, FailureReason> {
-                for len in 1..path.len() {
-                    match files.get(&path[..len]) {
-                        Some(None) => {}
-                        Some(Some(_)) => {
-                            return Err(FailureReason::NotADirectory(
-                                persistent_storage::NotADirectory { tag: () },
-                            ));
-                        }
-                        None => {
-                            return Err(FailureReason::NotFound(persistent_storage::NotFound {
-                                tag: (),
-                            }));
-                        }
                     }
+                    None => break,
                 }
-                if path.is_empty() {
-                    return Ok(false);
-                }
-                files
-                    .get(path)
-                    .map(Option::is_some)
-                    .ok_or(FailureReason::NotFound(persistent_storage::NotFound {
-                        tag: (),
-                    }))
             }
-            let owned = |path: &persistent_storage::Path| {
+            self.entries
+                .get(path)
+                .cloned()
+                .ok_or(legacy_files::FailureReason::NotFound(
+                    legacy_files::NotFound { tag: () },
+                ))
+        }
+
+        /// Checks that something can be created at a path where there is nothing.
+        fn check_parent(&self, path: &[String]) -> Result<(), legacy_files::FailureReason> {
+            match self.entry(&path[..path.len() - 1])? {
+                Entry::Directory(_) => Ok(()),
+                Entry::File(_) => Err(legacy_files::FailureReason::NotADirectory(
+                    legacy_files::NotADirectory { tag: () },
+                )),
+            }
+        }
+
+        /// Adds, or removes if `None`, an entry, and updates the date of its parent.
+        fn set_entry(&mut self, path: &[String], entry: Option<Entry>) {
+            let now = self.now();
+            self.entries
+                .insert(path[..path.len() - 1].to_vec(), Entry::Directory(now));
+            match entry {
+                Some(entry) => self.entries.insert(path.to_vec(), entry),
+                None => self.entries.remove(path),
+            };
+        }
+
+        fn has_children(&self, path: &[String]) -> bool {
+            self.entries
+                .keys()
+                .any(|entry| entry.len() > path.len() && entry.starts_with(path))
+        }
+
+        fn remove(
+            &mut self,
+            path: &[String],
+            directory: bool,
+        ) -> Result<(), legacy_files::FailureReason> {
+            match self.entry(path)? {
+                Entry::File(_) if directory => Err(legacy_files::FailureReason::NotADirectory(
+                    legacy_files::NotADirectory { tag: () },
+                )),
+                Entry::Directory(_) if !directory => Err(legacy_files::FailureReason::NotAFile(
+                    legacy_files::NotAFile { tag: () },
+                )),
+                _ if self.has_children(path) => {
+                    Err(legacy_files::FailureReason::DirectoryNotEmpty(
+                        legacy_files::DirectoryNotEmpty { tag: () },
+                    ))
+                }
+                _ => {
+                    self.set_entry(path, None);
+                    Ok(())
+                }
+            }
+        }
+
+        fn rename(
+            &mut self,
+            old: &[String],
+            new: &[String],
+        ) -> Result<(), legacy_files::FailureReason> {
+            let old_is_directory = matches!(self.entry(old)?, Entry::Directory(_));
+            if old == new {
+                return Ok(());
+            }
+            if old_is_directory && new.starts_with(old) {
+                return Err(legacy_files::FailureReason::InvalidPath(
+                    legacy_files::InvalidPath { tag: () },
+                ));
+            }
+            self.check_parent(new)?;
+            if self.entries.contains_key(new) {
+                self.remove(new, old_is_directory)?;
+            }
+            let moved = self
+                .entries
+                .extract_if(.., |path, _| path.starts_with(old))
+                .collect::<Vec<_>>();
+            for (path, entry) in moved {
+                self.entries
+                    .insert([new, &path[old.len()..]].concat(), entry);
+            }
+            for path in [old, new] {
+                let now = self.now();
+                self.entries
+                    .insert(path[..path.len() - 1].to_vec(), Entry::Directory(now));
+            }
+            Ok(())
+        }
+
+        /// Processes a request.
+        fn process(&mut self, request: &[u8]) -> Result<Vec<u8>, legacy_files::FailureReason> {
+            use legacy_files::FailureReason;
+
+            // Finds an open file. A macro because it borrows a single field.
+            macro_rules! file {
+                ($file:expr) => {
+                    self.open_files
+                        .get(&$file.0)
+                        .cloned()
+                        .ok_or(FailureReason::FileNotOpen(legacy_files::FileNotOpen {
+                            tag: (),
+                        }))?
+                };
+            }
+            let owned = |path: &legacy_files::Path| {
                 path.0
                     .iter()
                     .map(|name| String::from(*name))
                     .collect::<Vec<_>>()
             };
-            let mut out = Vec::new();
-
-            if let Ok(request) = persistent_storage::GetEntryRequest::decode(request) {
-                let (_, files) = files!(request.vault);
-                let path = owned(&request.path);
-                if check(files, &path)? {
-                    let Some(Some(content)) = files.get(&path) else {
-                        panic!()
-                    };
-                    persistent_storage::File {
+            let metadata = |entry: &Entry| match entry {
+                Entry::File(file) => {
+                    legacy_files::Metadata::FileMetadata(legacy_files::FileMetadata {
                         tag: (),
-                        size: u64::try_from(content.len()).unwrap_or_else(|_| panic!()),
-                    }
-                    .encode_into(|bytes| out.extend_from_slice(bytes));
-                } else {
-                    persistent_storage::Directory { tag: () }
-                        .encode_into(|bytes| out.extend_from_slice(bytes));
+                        size: u64::try_from(file.borrow().0.len()).unwrap_or_else(|_| panic!()),
+                        modified: legacy_files::Date(file.borrow().1),
+                    })
                 }
-                return Ok(out);
-            } else if let Ok(request) = persistent_storage::ListDirectoryRequest::decode(request) {
-                let (_, files) = files!(request.vault);
+                Entry::Directory(modified) => {
+                    legacy_files::Metadata::DirectoryMetadata(legacy_files::DirectoryMetadata {
+                        tag: (),
+                        modified: legacy_files::Date(*modified),
+                    })
+                }
+            };
+            let mut response = Vec::new();
+            let mut out = |bytes: &[u8]| response.extend_from_slice(bytes);
+
+            // Requests about open files.
+            if let Ok(request) = legacy_files::ReadRequest::decode(request) {
+                let file = file!(request.file);
+                let data = file
+                    .borrow()
+                    .0
+                    .iter()
+                    .copied()
+                    .skip(usize::try_from(request.offset).unwrap_or(usize::MAX))
+                    .take(usize::try_from(request.length).unwrap_or_else(|_| panic!()))
+                    .collect::<Vec<_>>();
+                legacy_files::FileContent {
+                    tag: (),
+                    data: &data,
+                }
+                .encode_into(&mut out);
+                return Ok(response);
+            } else if let Ok(request) = legacy_files::WriteRequest::decode(request) {
+                let file = file!(request.file);
+                let now = self.now();
+                let (content, modified) = &mut *file.borrow_mut();
+                let start = request.offset.map_or(content.len(), |offset| {
+                    usize::try_from(offset).unwrap_or_else(|_| panic!())
+                });
+                if !request.data.is_empty() {
+                    content.resize(content.len().max(start + request.data.len()), 0);
+                    content[start..][..request.data.len()].copy_from_slice(request.data);
+                    *modified = now;
+                }
+                legacy_files::DataWritten {
+                    tag: (),
+                    end: u64::try_from(start + request.data.len()).unwrap_or_else(|_| panic!()),
+                }
+                .encode_into(&mut out);
+                return Ok(response);
+            } else if let Ok(request) = legacy_files::GetFileMetadataRequest::decode(request) {
+                metadata(&Entry::File(file!(request.file))).encode_into(&mut out);
+                return Ok(response);
+            } else if let Ok(request) = legacy_files::ResizeRequest::decode(request) {
+                let file = file!(request.file);
+                let now = self.now();
+                let (content, modified) = &mut *file.borrow_mut();
+                let size = usize::try_from(request.size).unwrap_or_else(|_| panic!());
+                if !request.only_grow || size > content.len() {
+                    content.resize(size, 0);
+                    *modified = now;
+                }
+                legacy_files::Success { tag: () }.encode_into(&mut out);
+                return Ok(response);
+            } else if let Ok(request) = legacy_files::SetFileDateRequest::decode(request) {
+                let file = file!(request.file);
+                let now = self.now();
+                file.borrow_mut().1 = request.modified.map_or(now, |modified| modified.0);
+                legacy_files::Success { tag: () }.encode_into(&mut out);
+                return Ok(response);
+            }
+
+            if self.refuses {
+                return Err(FailureReason::AccessRefused(legacy_files::AccessRefused {
+                    tag: (),
+                }));
+            }
+            if let Ok(request) = legacy_files::OpenFileRequest::decode(request) {
                 let path = owned(&request.path);
-                if check(files, &path)? {
-                    return Err(FailureReason::NotADirectory(
-                        persistent_storage::NotADirectory { tag: () },
-                    ));
+                let file = match (self.entry(&path), &request.existing) {
+                    (Ok(_), legacy_files::OpenFileRequestExisting::Fail(_)) => {
+                        return Err(FailureReason::AlreadyExists(legacy_files::AlreadyExists {
+                            tag: (),
+                        }));
+                    }
+                    (Ok(Entry::Directory(_)), _) => {
+                        return Err(FailureReason::NotAFile(legacy_files::NotAFile { tag: () }));
+                    }
+                    (Ok(Entry::File(file)), existing) => {
+                        if matches!(existing, legacy_files::OpenFileRequestExisting::Truncate(_)) {
+                            *file.borrow_mut() = (Vec::new(), self.now());
+                        }
+                        file
+                    }
+                    (Err(FailureReason::NotFound(_)), _) if request.create => {
+                        self.check_parent(&path)?;
+                        let file = Rc::new(RefCell::new((Vec::new(), self.now())));
+                        self.set_entry(&path, Some(Entry::File(file.clone())));
+                        file
+                    }
+                    (Err(err), _) => return Err(err),
+                };
+                self.next_id += 1;
+                self.open_files.insert(self.next_id, file);
+                legacy_files::FileOpened {
+                    tag: (),
+                    file: legacy_files::File(self.next_id),
                 }
-                let mut entries = files
+                .encode_into(&mut out);
+                return Ok(response);
+            } else if let Ok(request) = legacy_files::GetMetadataRequest::decode(request) {
+                metadata(&self.entry(&owned(&request.path))?).encode_into(&mut out);
+                return Ok(response);
+            } else if let Ok(request) = legacy_files::ListDirectoryRequest::decode(request) {
+                let path = owned(&request.path);
+                if matches!(self.entry(&path)?, Entry::File(_)) {
+                    return Err(FailureReason::NotADirectory(legacy_files::NotADirectory {
+                        tag: (),
+                    }));
+                }
+                let mut entries = self
+                    .entries
                     .iter()
                     .filter(|(entry, _)| entry.len() == path.len() + 1 && entry.starts_with(&path))
-                    .map(|(entry, content)| persistent_storage::DirectoryEntry {
-                        name: &entry[path.len()],
-                        kind: match content {
-                            Some(content) => {
-                                persistent_storage::EntryKind::File(persistent_storage::File {
-                                    tag: (),
-                                    size: u64::try_from(content.len()).unwrap_or_else(|_| panic!()),
-                                })
-                            }
-                            None => persistent_storage::EntryKind::Directory(
-                                persistent_storage::Directory { tag: () },
-                            ),
-                        },
+                    .map(|(name, entry)| legacy_files::DirectoryEntry {
+                        name: &name[path.len()],
+                        metadata: metadata(entry),
                     })
                     .collect::<Vec<_>>();
                 entries.reverse();
-                persistent_storage::DirectoryContent { tag: (), entries }
-                    .encode_into(|bytes| out.extend_from_slice(bytes));
-                return Ok(out);
-            } else if let Ok(request) = persistent_storage::ReadFileRequest::decode(request) {
-                let (_, files) = files!(request.vault);
+                legacy_files::DirectoryContent { tag: (), entries }.encode_into(&mut out);
+                return Ok(response);
+            } else if let Ok(request) = legacy_files::SetDateRequest::decode(request) {
                 let path = owned(&request.path);
-                if !check(files, &path)? {
-                    return Err(FailureReason::NotAFile(persistent_storage::NotAFile {
-                        tag: (),
-                    }));
-                }
-                let Some(Some(content)) = files.get(&path) else {
-                    panic!()
-                };
-                persistent_storage::FileContent {
-                    tag: (),
-                    data: content
-                        .iter()
-                        .copied()
-                        .skip(usize::try_from(request.offset).unwrap_or(usize::MAX))
-                        .take(usize::try_from(request.length).unwrap_or_else(|_| panic!()))
-                        .collect::<Vec<_>>()
-                        .as_slice(),
-                }
-                .encode_into(|bytes| out.extend_from_slice(bytes));
-                return Ok(out);
-            } else if let Ok(request) = persistent_storage::OpenWriterRequest::decode(request) {
-                let (index, files) = files!(request.vault);
-                let path = owned(&request.path);
-                match check(files, &path) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(FailureReason::NotAFile(persistent_storage::NotAFile {
-                            tag: (),
-                        }));
+                let now = self.now();
+                let modified = request.modified.map_or(now, |modified| modified.0);
+                match self.entry(&path)? {
+                    Entry::File(file) => file.borrow_mut().1 = modified,
+                    Entry::Directory(_) => {
+                        self.entries.insert(path, Entry::Directory(modified));
                     }
-                    Err(FailureReason::NotFound(_))
-                        if path.len() == 1
-                            || matches!(check(files, &path[..path.len() - 1]), Ok(false)) =>
-                    {
-                        files.insert(path.clone(), Some(Vec::new()));
-                    }
-                    Err(err) => return Err(err),
                 }
-                if self
-                    .writers
-                    .values()
-                    .any(|writer| *writer == (index, path.clone()))
-                {
-                    return Err(FailureReason::HasWriter(persistent_storage::HasWriter {
-                        tag: (),
-                    }));
-                }
-                let size = files[&path].as_ref().map_or_else(|| panic!(), Vec::len);
-                self.next_id += 1;
-                self.writers.insert(self.next_id, (index, path));
-                persistent_storage::WriterOpened {
-                    tag: (),
-                    writer: persistent_storage::Writer(self.next_id),
-                    size: u64::try_from(size).unwrap_or_else(|_| panic!()),
-                }
-                .encode_into(|bytes| out.extend_from_slice(bytes));
-                return Ok(out);
-            } else if let Ok(request) = persistent_storage::CreateDirectoryRequest::decode(request)
-            {
-                let (_, files) = files!(request.vault);
+            } else if let Ok(request) = legacy_files::CreateDirectoryRequest::decode(request) {
                 let path = owned(&request.path);
-                match check(files, &path) {
+                match self.entry(&path) {
                     Ok(_) => {
-                        return Err(FailureReason::AlreadyExists(
-                            persistent_storage::AlreadyExists { tag: () },
-                        ));
-                    }
-                    Err(FailureReason::NotFound(_))
-                        if path.len() == 1
-                            || matches!(check(files, &path[..path.len() - 1]), Ok(false)) =>
-                    {
-                        files.insert(path, None);
-                    }
-                    Err(err) => return Err(err),
-                }
-            } else if let Ok(request) = persistent_storage::RemoveRequest::decode(request) {
-                let (index, files) = files!(request.vault);
-                let path = owned(&request.path);
-                check(files, &path)?;
-                if self
-                    .writers
-                    .values()
-                    .any(|writer| *writer == (index, path.clone()))
-                {
-                    return Err(FailureReason::HasWriter(persistent_storage::HasWriter {
-                        tag: (),
-                    }));
-                }
-                if files
-                    .keys()
-                    .any(|entry| entry.len() > path.len() && entry.starts_with(&path))
-                {
-                    return Err(FailureReason::DirectoryNotEmpty(
-                        persistent_storage::DirectoryNotEmpty { tag: () },
-                    ));
-                }
-                files.remove(&path);
-            } else if let Ok(request) = persistent_storage::RenameRequest::decode(request) {
-                let (index, files) = files!(request.vault);
-                let old = owned(&request.old_path);
-                let new = owned(&request.new_path);
-                assert!(request.replace && old != new);
-                let old_is_file = check(files, &old)?;
-                if !old_is_file && new.starts_with(&old) {
-                    return Err(FailureReason::InvalidPath(
-                        persistent_storage::InvalidPath { tag: () },
-                    ));
-                }
-                if new.len() > 1 && check(files, &new[..new.len() - 1])? {
-                    return Err(FailureReason::NotADirectory(
-                        persistent_storage::NotADirectory { tag: () },
-                    ));
-                }
-                match (old_is_file, files.get(&new)) {
-                    (_, None) | (true, Some(Some(_))) => {}
-                    (true, Some(None)) => {
-                        return Err(FailureReason::NotAFile(persistent_storage::NotAFile {
+                        return Err(FailureReason::AlreadyExists(legacy_files::AlreadyExists {
                             tag: (),
                         }));
                     }
-                    (false, Some(Some(_))) => {
-                        return Err(FailureReason::NotADirectory(
-                            persistent_storage::NotADirectory { tag: () },
-                        ));
-                    }
-                    (false, Some(None)) => {
-                        if files
-                            .keys()
-                            .any(|entry| entry.len() > new.len() && entry.starts_with(&new))
-                        {
-                            return Err(FailureReason::DirectoryNotEmpty(
-                                persistent_storage::DirectoryNotEmpty { tag: () },
-                            ));
-                        }
-                    }
+                    Err(FailureReason::NotFound(_)) => self.check_parent(&path)?,
+                    Err(err) => return Err(err),
                 }
-                if self.writers.values().any(|(vault, path)| {
-                    *vault == index && (path.starts_with(&old) || path.starts_with(&new))
-                }) {
-                    return Err(FailureReason::HasWriter(persistent_storage::HasWriter {
-                        tag: (),
-                    }));
-                }
-                let moved = files
-                    .extract_if(.., |path, _| path.starts_with(&old))
-                    .collect::<Vec<_>>();
-                for (path, content) in moved {
-                    files.insert([&new[..], &path[old.len()..]].concat(), content);
-                }
-            } else if let Ok(request) = persistent_storage::FlushRequest::decode(request) {
-                files!(request.vault);
-            } else if let Ok(request) = persistent_storage::WriteRequest::decode(request) {
-                let Some((index, path)) = self.writers.get(&request.writer.0) else {
-                    return Err(FailureReason::WriterNotOpen(
-                        persistent_storage::WriterNotOpen { tag: () },
-                    ));
-                };
-                let Some(Some(content)) = self.files[*index].get_mut(path) else {
-                    panic!()
-                };
-                let offset = usize::try_from(request.offset).unwrap_or_else(|_| panic!());
-                content.resize(content.len().max(offset + request.data.len()), 0);
-                content[offset..][..request.data.len()].copy_from_slice(request.data);
-            } else if let Ok(request) = persistent_storage::ResizeRequest::decode(request) {
-                let Some((index, path)) = self.writers.get(&request.writer.0) else {
-                    return Err(FailureReason::WriterNotOpen(
-                        persistent_storage::WriterNotOpen { tag: () },
-                    ));
-                };
-                let Some(Some(content)) = self.files[*index].get_mut(path) else {
-                    panic!()
-                };
-                content.resize(
-                    usize::try_from(request.size).unwrap_or_else(|_| panic!()),
-                    0,
-                );
+                let now = self.now();
+                self.set_entry(&path, Some(Entry::Directory(now)));
+            } else if let Ok(request) = legacy_files::RemoveFileRequest::decode(request) {
+                self.remove(&owned(&request.path), false)?;
+            } else if let Ok(request) = legacy_files::RemoveDirectoryRequest::decode(request) {
+                self.remove(&owned(&request.path), true)?;
+            } else if let Ok(request) = legacy_files::RenameRequest::decode(request) {
+                self.rename(&owned(&request.old_path), &owned(&request.new_path))?;
+            } else if legacy_files::FlushRequest::decode(request).is_ok() {
+                self.num_flushes += 1;
             } else {
                 panic!()
             }
-            persistent_storage::Success { tag: () }
-                .encode_into(|bytes| out.extend_from_slice(bytes));
-            Ok(out)
+            legacy_files::Success { tag: () }.encode_into(&mut out);
+            Ok(response)
         }
     }
 
@@ -2662,7 +2670,7 @@ fn execute_filesystem_fuzz() {
     let mut linker = wasmi::Linker::<Handler>::new(&engine);
     linker
         .func_wrap(
-            &super::interface_module_name(&persistent_storage::HASH),
+            &super::interface_module_name(&legacy_files::HASH),
             "request",
             |mut caller: wasmi::Caller<'_, Handler>, id: i32, ptr: u32, len: u32| {
                 assert_eq!(id, 0);
@@ -2679,49 +2687,19 @@ fn execute_filesystem_fuzz() {
                     )
                     .unwrap_or_else(|err| panic!("{err}"));
                 let handler = caller.data_mut();
-                let mut response = Vec::new();
-                if let Ok(request) = persistent_storage::OpenVaultRequest::decode(&request) {
-                    let index = VAULTS
-                        .iter()
-                        .position(|(public_key, message, _)| {
-                            *public_key == request.public_key && *message == request.message
-                        })
-                        .unwrap_or_else(|| panic!());
-                    handler.next_id += 1;
-                    handler.open_vaults.insert(handler.next_id, (index, false));
-                    persistent_storage::OpenVaultResponse {
-                        tag: (),
-                        vault: persistent_storage::Vault(handler.next_id),
-                        challenge: [handler.next_id.to_le_bytes()[0]; 32],
-                    }
-                    .encode_into(|bytes| response.extend_from_slice(bytes));
-                } else if let Ok(request) = persistent_storage::UnlockVaultRequest::decode(&request)
-                {
-                    let (index, unlocked) = handler
-                        .open_vaults
-                        .get_mut(&request.vault.0)
-                        .unwrap_or_else(|| panic!());
-                    // See the fake signature below.
-                    assert_eq!(request.signature[0], request.vault.0.to_le_bytes()[0]);
-                    assert_eq!(usize::from(request.signature[1]), *index);
-                    assert!(!*unlocked);
-                    *unlocked = true;
-                    persistent_storage::VaultUnlocked { tag: () }
+                let response = handler.process(&request).unwrap_or_else(|reason| {
+                    let mut response = Vec::new();
+                    legacy_files::Failure { tag: (), reason }
                         .encode_into(|bytes| response.extend_from_slice(bytes));
-                } else {
-                    match handler.process(&request) {
-                        Ok(out) => response = out,
-                        Err(reason) => persistent_storage::Failure { tag: (), reason }
-                            .encode_into(|bytes| response.extend_from_slice(bytes)),
-                    }
-                }
+                    response
+                });
                 assert!(handler.response.replace(response).is_none());
             },
         )
         .unwrap_or_else(|err| panic!("{err}"));
     linker
         .func_wrap(
-            &super::interface_module_name(&persistent_storage::HASH),
+            &super::interface_module_name(&legacy_files::HASH),
             "notification",
             |mut caller: wasmi::Caller<'_, Handler>, ptr: u32, len: u32| {
                 let memory = caller
@@ -2737,88 +2715,11 @@ fn execute_filesystem_fuzz() {
                     )
                     .unwrap_or_else(|err| panic!("{err}"));
                 let handler = caller.data_mut();
-                if let Ok(notification) =
-                    persistent_storage::CloseVaultNotification::decode(&content)
-                {
-                    let vault = handler.open_vaults.remove(&notification.vault.0);
-                    // The virtual filesystem only closes the vaults that couldn't be unlocked.
-                    assert!(matches!(vault, Some((_, false))));
-                } else if let Ok(notification) =
-                    persistent_storage::CloseWriterNotification::decode(&content)
-                {
-                    assert!(handler.writers.remove(&notification.writer.0).is_some());
-                } else {
+                let Ok(notification) = legacy_files::CloseFileNotification::decode(&content) else {
                     panic!()
-                }
-            },
-        )
-        .unwrap_or_else(|err| panic!("{err}"));
-    linker
-        .func_wrap(
-            &super::interface_module_name(&personal_data_access::HASH),
-            "request",
-            |mut caller: wasmi::Caller<'_, Handler>, id: i32, ptr: u32, len: u32| {
-                assert_eq!(id, 0);
-                let memory = caller
-                    .get_export("memory")
-                    .and_then(wasmi::Extern::into_memory)
-                    .unwrap_or_else(|| panic!());
-                let mut request = vec![0; usize::try_from(len).unwrap_or_else(|_| panic!())];
-                memory
-                    .read(
-                        &caller,
-                        usize::try_from(ptr).unwrap_or_else(|_| panic!()),
-                        &mut request,
-                    )
-                    .unwrap_or_else(|err| panic!("{err}"));
-                let handler = caller.data_mut();
-                let mut response = Vec::new();
-                if let Ok(request) = personal_data_access::SignChallengeRequest::decode(&request) {
-                    let index = VAULTS
-                        .iter()
-                        .position(|(public_key, message, _)| {
-                            *public_key == request.vault.public_key
-                                && *message == request.vault.message
-                        })
-                        .unwrap_or_else(|| panic!());
-                    assert!(handler.listed[index]);
-                    if handler.refuses {
-                        personal_data_access::SignatureRefused { tag: () }
-                            .encode_into(|bytes| response.extend_from_slice(bytes));
-                    } else {
-                        handler.num_signatures += 1;
-                        let mut signature = [0; 64];
-                        signature[0] = request.challenge[0];
-                        signature[1] = u8::try_from(index).unwrap_or_else(|_| panic!());
-                        personal_data_access::ChallengeSigned { tag: (), signature }
-                            .encode_into(|bytes| response.extend_from_slice(bytes));
-                    }
-                } else {
-                    let Ok(personal_data_access::ListVaultsRequest {
-                        known_version: None,
-                        ..
-                    }) = personal_data_access::ListVaultsRequest::decode(&request)
-                    else {
-                        panic!()
-                    };
-                    personal_data_access::ListVaultsResponse {
-                        tag: (),
-                        version: 5,
-                        vaults: VAULTS
-                            .iter()
-                            .zip(handler.listed)
-                            .filter(|(_, listed)| *listed)
-                            .map(
-                                |((public_key, message, _), _)| personal_data_access::Vault {
-                                    public_key: *public_key,
-                                    message,
-                                },
-                            )
-                            .collect::<Vec<_>>(),
-                    }
-                    .encode_into(|bytes| response.extend_from_slice(bytes));
-                }
-                assert!(handler.response.replace(response).is_none());
+                };
+                // The handler might have closed the file by itself.
+                handler.open_files.remove(&notification.file.0);
             },
         )
         .unwrap_or_else(|err| panic!("{err}"));
@@ -2880,23 +2781,19 @@ fn execute_filesystem_fuzz() {
     /// What the program is expected to see.
     #[derive(Clone)]
     enum Node {
-        File(Rc<RefCell<Vec<u8>>>),
+        /// The date is only compared with the one of the fake handler, and is always 0 here.
+        File(File),
         Directory,
     }
 
     /// Expected state of a file descriptor.
     enum Descriptor {
         Directory(Vec<String>),
-        TemporaryFile {
-            content: Rc<RefCell<Vec<u8>>>,
-            position: u64,
-            readable: bool,
-            writable: bool,
-            append: bool,
-        },
-        /// The file is found by path every time.
-        VaultFile {
-            path: Vec<String>,
+        File {
+            file: File,
+            is_temporary: bool,
+            /// Identifier of the file in the fake handler.
+            handler_id: u64,
             position: u64,
             readable: bool,
             writable: bool,
@@ -2906,86 +2803,30 @@ fn execute_filesystem_fuzz() {
 
     /// Expected state of the virtual filesystem.
     struct Model {
-        /// Content of `/tmp` and of all the vaults. Contains these directories themselves.
+        /// Everything that exists, including the root directory and `/tmp`.
         nodes: BTreeMap<Vec<String>, Node>,
-        listed: [bool; 5],
-        unlocked: [bool; 5],
         refuses: bool,
-        /// Files of vaults that another program is writing.
-        foreign_writers: BTreeSet<Vec<String>>,
         descriptors: BTreeMap<u32, Descriptor>,
     }
 
     impl Model {
-        /// Index in [`VAULTS`] of the vault that contains the given path.
-        fn vault_index(path: &[String]) -> Option<usize> {
-            let [root, user, vault, ..] = path else {
-                return None;
-            };
-            VAULTS.iter().position(|(public_key, _, name)| {
-                root == "persistent-storage"
-                    && *user == std::format!("{:02x}", public_key[0]).repeat(32)
-                    && vault == name
-            })
+        fn is_temporary(path: &[String]) -> bool {
+            path.first().is_some_and(|root| root == "tmp")
         }
 
-        /// Simulates the access to something inside of `/tmp` or of a vault.
-        fn access(&mut self, path: &[String]) -> Result<(), i32> {
-            if path[0] == "tmp" {
-                return Ok(());
+        fn get(&self, path: &[String]) -> Result<Node, i32> {
+            if self.refuses && !Self::is_temporary(path) {
+                return Err(ACCES);
             }
-            let index = Self::vault_index(path).ok_or(NOENT)?;
-            if !self.unlocked[index] {
-                if !self.listed[index] {
-                    return Err(NOENT);
-                }
-                if self.refuses {
-                    return Err(ACCES);
-                }
-                self.unlocked[index] = true;
+            if !path.is_empty() {
+                self.check_parent(path)?;
             }
-            Ok(())
-        }
-
-        /// Number of names in the path of the directory in which programs can create files, or `None`
-        /// if programs can't create anything at the given path.
-        fn root_len(path: &[String]) -> Option<usize> {
-            let len = match path.first().map(String::as_str) {
-                Some("tmp") => 1,
-                Some("persistent-storage") => 3,
-                _ => return None,
-            };
-            Some(len).filter(|len| path.len() > *len)
-        }
-
-        fn get(&mut self, path: &[String]) -> Result<Node, i32> {
-            if Self::root_len(path).is_none() {
-                let exists = match path {
-                    [] => true,
-                    [root] => root == "tmp" || root == "persistent-storage",
-                    [root, user] => {
-                        root == "persistent-storage"
-                            && VAULTS.iter().zip(self.listed).any(|((key, ..), listed)| {
-                                listed && *user == std::format!("{:02x}", key[0]).repeat(32)
-                            })
-                    }
-                    path => Self::vault_index(path).is_some_and(|index| self.listed[index]),
-                };
-                return if exists {
-                    Ok(Node::Directory)
-                } else {
-                    Err(NOENT)
-                };
-            }
-            self.access(path)?;
-            self.check_parent(path)?;
             self.nodes.get(path).cloned().ok_or(NOENT)
         }
 
         /// Returns an error if the parent of the given path isn't an existing directory.
         fn check_parent(&self, path: &[String]) -> Result<(), i32> {
-            let root_len = Self::root_len(path).unwrap_or_else(|| panic!());
-            for len in root_len..path.len() {
+            for len in 0..path.len() {
                 match self.nodes.get(&path[..len]) {
                     Some(Node::Directory) => {}
                     Some(Node::File(_)) => return Err(NOTDIR),
@@ -3001,45 +2842,29 @@ fn execute_filesystem_fuzz() {
                 .any(|node| node.len() > path.len() && node.starts_with(path))
         }
 
-        /// Returns whether a file of a vault at the given path or inside of it is being written.
-        fn is_written(&self, path: &[String]) -> bool {
-            self.foreign_writers
-                .iter()
-                .any(|file| file.starts_with(path))
-                || self.descriptors.values().any(|descriptor| {
-                    matches!(
-                        descriptor,
-                        Descriptor::VaultFile { path: file, writable: true, .. }
-                        if file.starts_with(path)
-                    )
-                })
-        }
-
         fn remove(&mut self, path: &[String], directory: bool, slash: bool) -> Result<(), i32> {
             match self.get(path)? {
                 Node::File(_) if directory || slash => return Err(NOTDIR),
                 Node::Directory if !directory => return Err(ISDIR),
                 _ => {}
             }
-            if Self::root_len(path).is_none() {
+            if path.is_empty() || path == ["tmp"] {
                 return Err(ROFS);
             }
             if self.has_children(path) {
                 return Err(NOTEMPTY);
-            }
-            if self.is_written(path) {
-                return Err(BUSY);
             }
             self.nodes.remove(path);
             Ok(())
         }
 
         fn create_directory(&mut self, path: &[String]) -> Result<(), i32> {
+            if path.is_empty() {
+                return Err(EXIST);
+            }
             match self.get(path) {
                 Ok(_) => Err(EXIST),
-                Err(NOENT) if Self::root_len(path).is_none() => Err(ROFS),
                 Err(NOENT) => {
-                    self.access(path)?;
                     self.check_parent(path)?;
                     self.nodes.insert(path.to_vec(), Node::Directory);
                     Ok(())
@@ -3048,20 +2873,33 @@ fn execute_filesystem_fuzz() {
             }
         }
 
-        fn rename(&mut self, old: &[String], new: &[String], slash: bool) -> Result<(), i32> {
+        fn rename(
+            &mut self,
+            old: &[String],
+            new: &[String],
+            slash: bool,
+            // `true` if this is done by another program.
+            is_foreign: bool,
+        ) -> Result<(), i32> {
+            let has_root = [old, new]
+                .iter()
+                .any(|path| path.is_empty() || *path == ["tmp"]);
+            let is_temporary = [old, new].map(Self::is_temporary);
+            // The existence of the old path isn't checked if this isn't necessary.
+            if has_root && is_temporary == [false, false] && !slash {
+                return Err(ROFS);
+            }
             let old_is_file = matches!(self.get(old)?, Node::File(_));
             if old_is_file && slash {
                 return Err(NOTDIR);
             }
-            let (Some(old_root), Some(new_root)) = (Self::root_len(old), Self::root_len(new))
-            else {
-                // Paths that aren't inside of any directory known to the filesystem are also refused.
+            if has_root {
                 return Err(ROFS);
-            };
+            }
             if old == new {
                 return Ok(());
             }
-            if old[..old_root] != new[..new_root] {
+            if is_temporary[0] != is_temporary[1] {
                 return Err(XDEV);
             }
             if !old_is_file && new.starts_with(old) {
@@ -3074,9 +2912,6 @@ fn execute_filesystem_fuzz() {
                 (false, Some(Node::Directory)) if self.has_children(new) => return Err(NOTEMPTY),
                 _ => {}
             }
-            if self.is_written(old) || self.is_written(new) {
-                return Err(BUSY);
-            }
             let moved = self
                 .nodes
                 .extract_if(.., |path, _| path.starts_with(old))
@@ -3085,8 +2920,9 @@ fn execute_filesystem_fuzz() {
                 self.nodes.insert([new, &path[old.len()..]].concat(), node);
             }
             for descriptor in self.descriptors.values_mut() {
-                if let Descriptor::Directory(path) | Descriptor::VaultFile { path, .. } = descriptor
+                if let Descriptor::Directory(path) = descriptor
                     && path.starts_with(old)
+                    && !is_foreign
                 {
                     *path = [new, &path[old.len()..]].concat();
                 }
@@ -3112,7 +2948,23 @@ fn execute_filesystem_fuzz() {
             (rng_state >> 11) % max
         };
 
-        let mut store = wasmi::Store::new(&engine, Handler::default());
+        // The `tmp` of the interface must never be visible.
+        let hidden = vec![String::from("tmp")];
+        let mut store = wasmi::Store::new(
+            &engine,
+            Handler {
+                refuses: false,
+                entries: BTreeMap::from([
+                    (Vec::new(), Entry::Directory(0)),
+                    (hidden.clone(), Entry::File(Rc::default())),
+                ]),
+                open_files: BTreeMap::new(),
+                next_id: 0,
+                now: 1_700_000_000_000_000_000,
+                num_flushes: 0,
+                response: None,
+            },
+        );
         let instance = linker
             .instantiate_and_start(&mut store, &module)
             .unwrap_or_else(|err| panic!("{err}"));
@@ -3177,24 +3029,13 @@ fn execute_filesystem_fuzz() {
         assert_eq!(call!("fd_write", (1, BUFFERS, 0, OUT)), BADF);
 
         let mut model = Model {
-            nodes: BTreeMap::from([(vec![String::from("tmp")], Node::Directory)]),
-            listed: [true; 5],
-            unlocked: [false; 5],
+            nodes: BTreeMap::from([
+                (Vec::new(), Node::Directory),
+                (hidden.clone(), Node::Directory),
+            ]),
             refuses: false,
-            foreign_writers: BTreeSet::new(),
             descriptors: BTreeMap::from([(3, Descriptor::Directory(Vec::new()))]),
         };
-        for (public_key, _, name) in &VAULTS {
-            model.nodes.insert(
-                vec![
-                    String::from("persistent-storage"),
-                    std::format!("{:02x}", public_key[0]).repeat(32),
-                    String::from(*name),
-                ],
-                Node::Directory,
-            );
-        }
-        store.data_mut().listed = model.listed;
         // Address of the memory pages that the program has allocated, and the byte that fills them.
         let mut program_pages = Vec::<(usize, u8)>::new();
 
@@ -3216,26 +3057,8 @@ fn execute_filesystem_fuzz() {
                 .unwrap_or_else(|_| panic!())]
                 .clone();
                 let base_len = names.len();
-                if names.is_empty() {
-                    match random(12) {
-                        0 => {}
-                        1 => names.push(String::from("other")),
-                        2..=5 => names.push(String::from("tmp")),
-                        _ => {
-                            names.push(String::from("persistent-storage"));
-                            // Only use two vaults most of the time.
-                            let (key, _, name) = VAULTS[usize::try_from(random(16))
-                                .unwrap_or_else(|_| panic!())
-                                .checked_sub(11)
-                                .unwrap_or(1)];
-                            if random(20) != 0 {
-                                names.push(std::format!("{:02x}", key[0]).repeat(32));
-                                if random(20) != 0 {
-                                    names.push(String::from(name));
-                                }
-                            }
-                        }
-                    }
+                if names.is_empty() && random(3) == 0 {
+                    names.push(String::from("tmp"));
                 }
                 for _ in 0..[1, 1, 1, 2, 2, 3, 0]
                     [usize::try_from(random(7)).unwrap_or_else(|_| panic!())]
@@ -3295,57 +3118,39 @@ fn execute_filesystem_fuzz() {
             let (name, expected, actual) = match operation {
                 // Something other than the program modifies the vaults or the memory.
                 0..3 => {
-                    let index = usize::try_from(random(5)).unwrap_or_else(|_| panic!());
-                    model.listed[index] = random(8) != 0;
-                    store.data_mut().listed = model.listed;
+                    // Another program modifies the files, including the ones that are open.
+                    let path = |random: &mut dyn FnMut(u64) -> u64| {
+                        (0..1 + random(2))
+                            .map(|_| String::from(if random(2) == 0 { "a" } else { "b" }))
+                            .collect::<Vec<_>>()
+                    };
+                    let old = path(&mut random);
+                    let new = path(&mut random);
+                    // Only the program is refused.
+                    let refuses = core::mem::replace(&mut model.refuses, false);
+                    let handler = store.data_mut();
+                    let (expected, actual) = if random(2) == 0 {
+                        let is_directory = matches!(model.get(&old), Ok(Node::Directory));
+                        (
+                            model.remove(&old, is_directory, false).is_ok(),
+                            handler.remove(&old, is_directory).is_ok(),
+                        )
+                    } else {
+                        (
+                            model.rename(&old, &new, false, true).is_ok(),
+                            handler.rename(&old, &new).is_ok(),
+                        )
+                    };
+                    assert_eq!(expected, actual);
+                    if actual {
+                        *num_successes.entry("foreign").or_default() += 1;
+                    }
+                    model.refuses = refuses;
                     continue;
                 }
-                3 => {
+                3..6 => {
                     model.refuses = random(8) == 0;
                     store.data_mut().refuses = model.refuses;
-                    continue;
-                }
-                4 => {
-                    // Another program starts or stops writing to a file.
-                    if model.foreign_writers.pop_first().is_some() {
-                        store.data_mut().writers.remove(&u64::MAX);
-                    } else if let Some((path, _)) = model
-                        .nodes
-                        .iter()
-                        .filter(|(path, node)| {
-                            path[0] == "persistent-storage"
-                                && matches!(node, Node::File(_))
-                                && !model.is_written(path)
-                        })
-                        .nth(usize::try_from(random(3)).unwrap_or_else(|_| panic!()))
-                    {
-                        let index = Model::vault_index(path).unwrap_or_else(|| panic!());
-                        store
-                            .data_mut()
-                            .writers
-                            .insert(u64::MAX, (index, path[3..].to_vec()));
-                        model.foreign_writers.insert(path.clone());
-                    }
-                    continue;
-                }
-                5 => {
-                    // The disk is disconnected then connected again. This is only done if the program
-                    // isn't writing to any file. The opposite case is tested below.
-                    if store
-                        .data()
-                        .writers
-                        .keys()
-                        .all(|writer| *writer == u64::MAX)
-                    {
-                        store.data_mut().open_vaults.clear();
-                        model.unlocked = [false; 5];
-                        // The virtual filesystem believes that the vaults are still open until it uses
-                        // them, and must then be able to open them again.
-                        model.refuses = false;
-                        model.listed = [true; 5];
-                        store.data_mut().refuses = false;
-                        store.data_mut().listed = [true; 5];
-                    }
                     continue;
                 }
                 6 => {
@@ -3396,44 +3201,30 @@ fn execute_filesystem_fuzz() {
                         Ok(Node::File(_)) if must_be_directory => Err(NOTDIR),
                         Err(NOENT) if !create => Err(NOENT),
                         Err(NOENT) if must_be_directory => Err(INVAL),
-                        Err(NOENT) if Model::root_len(&names).is_none() => Err(ROFS),
-                        outcome @ (Ok(Node::File(_)) | Err(NOENT)) => (|| {
-                            model.access(&names)?;
-                            model.check_parent(&names)?;
-                            if (writable || outcome.is_err())
-                                && model.foreign_writers.contains(&names)
-                            {
-                                return Err(BUSY);
-                            }
-                            let Node::File(content) = model
-                                .nodes
-                                .entry(names.clone())
-                                .or_insert_with(|| Node::File(Rc::default()))
-                                .clone()
-                            else {
-                                panic!()
+                        outcome @ (Ok(Node::File(_)) | Err(NOENT)) => {
+                            let file = match outcome {
+                                Ok(Node::File(file)) => Ok(file),
+                                _ => model.check_parent(&names).map(|()| {
+                                    let file = File::default();
+                                    model.nodes.insert(names.clone(), Node::File(file.clone()));
+                                    file
+                                }),
                             };
-                            if truncate {
-                                content.borrow_mut().clear();
-                            }
-                            Ok(if names[0] == "tmp" {
-                                Descriptor::TemporaryFile {
-                                    content,
-                                    position: 0,
-                                    readable,
-                                    writable,
-                                    append,
+                            file.map(|file| {
+                                if truncate {
+                                    file.borrow_mut().0.clear();
                                 }
-                            } else {
-                                Descriptor::VaultFile {
-                                    path: names.clone(),
+                                Descriptor::File {
+                                    file,
+                                    is_temporary: Model::is_temporary(&names),
+                                    handler_id: store.data().next_id,
                                     position: 0,
                                     readable,
                                     writable,
                                     append,
                                 }
                             })
-                        })(),
+                        }
                         Err(err) => Err(err),
                     };
                     let expected = expected.map(|descriptor| {
@@ -3488,90 +3279,53 @@ fn execute_filesystem_fuzz() {
                         (false, None) => call!("fd_read", (fd, BUFFERS, 2, OUT)),
                         (false, Some(offset)) => call!("fd_pread", (fd, BUFFERS, 2, offset, OUT)),
                     };
-                    let vault_file = match model.descriptors.get(&fd) {
-                        Some(Descriptor::VaultFile {
-                            path,
-                            readable: true,
-                            ..
-                        }) if !is_write => {
-                            let path = path.clone();
-                            Some(match model.get(&path) {
-                                Ok(Node::File(content)) => Ok(content),
-                                Ok(Node::Directory) => Err(ISDIR),
-                                Err(err) => Err(err),
-                            })
-                        }
-                        Some(Descriptor::VaultFile {
-                            path,
-                            writable: true,
-                            ..
-                        }) => match &model.nodes[path] {
-                            Node::File(content) => Some(Ok(content.clone())),
-                            Node::Directory => panic!(),
-                        },
-                        _ => None,
-                    };
                     let expected = match model.descriptors.get_mut(&fd) {
                         None => Err(BADF),
                         Some(Descriptor::Directory(_)) => Err(ISDIR),
-                        Some(
-                            Descriptor::TemporaryFile {
-                                readable, writable, ..
-                            }
-                            | Descriptor::VaultFile {
-                                readable, writable, ..
-                            },
-                        ) if (is_write && !*writable) || (!is_write && !*readable) => Err(BADF),
-                        Some(descriptor) => {
-                            let (content, position, append) = match descriptor {
-                                Descriptor::TemporaryFile {
-                                    content,
-                                    position,
-                                    append,
-                                    ..
-                                } => (Ok(content.clone()), position, *append),
-                                Descriptor::VaultFile {
-                                    position, append, ..
-                                } => (vault_file.unwrap_or_else(|| panic!()), position, *append),
-                                Descriptor::Directory(_) => panic!(),
-                            };
-                            content.map(|content| {
-                                let mut content = content.borrow_mut();
-                                let start = usize::try_from(match offset {
-                                    None if append && is_write => {
-                                        u64::try_from(content.len()).unwrap_or_else(|_| panic!())
-                                    }
-                                    None => *position,
-                                    Some(offset) => offset,
-                                })
-                                .unwrap_or_else(|_| panic!());
-                                let len = if is_write {
-                                    if total != 0 && content.len() < start + total {
-                                        content.resize(start + total, 0);
-                                    }
-                                    if total != 0 {
-                                        content[start..][..total].copy_from_slice(&data);
-                                    }
-                                    total
-                                } else {
-                                    let expected = content
-                                        .iter()
-                                        .copied()
-                                        .skip(start)
-                                        .take(total)
-                                        .collect::<Vec<_>>();
-                                    assert_eq!(read_memory!(DATA, expected.len()), expected);
-                                    expected.len()
-                                };
-                                if offset.is_none() {
-                                    *position =
-                                        u64::try_from(start + len).unwrap_or_else(|_| panic!());
+                        Some(Descriptor::File {
+                            readable, writable, ..
+                        }) if (is_write && !*writable) || (!is_write && !*readable) => Err(BADF),
+                        Some(Descriptor::File {
+                            file,
+                            position,
+                            append,
+                            ..
+                        }) => {
+                            let content = &mut file.borrow_mut().0;
+                            let start = usize::try_from(match offset {
+                                None if *append && is_write => {
+                                    u64::try_from(content.len()).unwrap_or_else(|_| panic!())
                                 }
-                                assert_eq!(
-                                    usize::try_from(read_u32!(OUT)).unwrap_or_else(|_| panic!()),
-                                    len
-                                );
+                                None => *position,
+                                Some(offset) => offset,
                             })
+                            .unwrap_or_else(|_| panic!());
+                            let len = if is_write {
+                                if total != 0 && content.len() < start + total {
+                                    content.resize(start + total, 0);
+                                }
+                                if total != 0 {
+                                    content[start..][..total].copy_from_slice(&data);
+                                }
+                                total
+                            } else {
+                                let expected = content
+                                    .iter()
+                                    .copied()
+                                    .skip(start)
+                                    .take(total)
+                                    .collect::<Vec<_>>();
+                                assert_eq!(read_memory!(DATA, expected.len()), expected);
+                                expected.len()
+                            };
+                            if offset.is_none() {
+                                *position = u64::try_from(start + len).unwrap_or_else(|_| panic!());
+                            }
+                            assert_eq!(
+                                usize::try_from(read_u32!(OUT)).unwrap_or_else(|_| panic!()),
+                                len
+                            );
+                            Ok(())
                         }
                     };
                     (if is_write { "write" } else { "read" }, expected, actual)
@@ -3585,31 +3339,23 @@ fn execute_filesystem_fuzz() {
                     } else {
                         call!("fd_filestat_set_size", (fd, size))
                     };
-                    let content = match model.descriptors.get(&fd) {
+                    let expected = match model.descriptors.get(&fd) {
                         None => Err(BADF),
                         Some(Descriptor::Directory(_)) => Err(ISDIR),
-                        Some(Descriptor::TemporaryFile {
-                            content,
+                        Some(Descriptor::File {
+                            file,
                             writable: true,
                             ..
-                        }) => Ok(content.clone()),
-                        Some(Descriptor::VaultFile {
-                            path,
-                            writable: true,
-                            ..
-                        }) => match &model.nodes[path] {
-                            Node::File(content) => Ok(content.clone()),
-                            Node::Directory => panic!(),
-                        },
-                        Some(_) => Err(BADF),
-                    };
-                    let expected = content.map(|content| {
-                        let mut content = content.borrow_mut();
-                        let size = usize::try_from(size).unwrap_or_else(|_| panic!());
-                        if !only_grow || size > content.len() {
-                            content.resize(size, 0);
+                        }) => {
+                            let content = &mut file.borrow_mut().0;
+                            let size = usize::try_from(size).unwrap_or_else(|_| panic!());
+                            if !only_grow || size > content.len() {
+                                content.resize(size, 0);
+                            }
+                            Ok(())
                         }
-                    });
+                        Some(Descriptor::File { .. }) => Err(BADF),
+                    };
                     ("set_size", expected, actual)
                 }
                 66..71 => {
@@ -3624,43 +3370,99 @@ fn execute_filesystem_fuzz() {
                             [2, 0, 1, 3][usize::try_from(whence).unwrap_or_else(|_| panic!())];
                         call!("fd_seek_p0", (fd, offset, whence, OUT))
                     };
-                    let size = match model.descriptors.get(&fd) {
-                        Some(Descriptor::TemporaryFile { content, .. }) => {
-                            Ok(content.borrow().len())
-                        }
-                        Some(Descriptor::VaultFile { path, .. }) if whence == 2 => {
-                            let path = path.clone();
-                            model.get(&path).map(|node| match node {
-                                Node::File(content) => content.borrow().len(),
-                                Node::Directory => 0,
-                            })
-                        }
-                        _ => Ok(0),
-                    };
                     let expected = match (whence, model.descriptors.get_mut(&fd)) {
                         (3, _) => Err(INVAL),
                         (_, None) => Err(BADF),
                         (_, Some(Descriptor::Directory(_))) => Err(ISDIR),
-                        (
-                            _,
-                            Some(
-                                Descriptor::TemporaryFile { position, .. }
-                                | Descriptor::VaultFile { position, .. },
-                            ),
-                        ) => size.and_then(|size| {
+                        (_, Some(Descriptor::File { file, position, .. })) => {
                             let origin = match whence {
                                 0 => 0,
                                 1 => *position,
-                                _ => u64::try_from(size).unwrap_or_else(|_| panic!()),
+                                _ => u64::try_from(file.borrow().0.len())
+                                    .unwrap_or_else(|_| panic!()),
                             };
-                            *position = origin.checked_add_signed(offset).ok_or(INVAL)?;
-                            assert_eq!(read_u64!(OUT), *position);
-                            Ok(())
-                        }),
+                            match origin.checked_add_signed(offset) {
+                                Some(new_position) => {
+                                    *position = new_position;
+                                    assert_eq!(read_u64!(OUT), *position);
+                                    Ok(())
+                                }
+                                None => Err(INVAL),
+                            }
+                        }
                     };
                     ("seek", expected, actual)
                 }
-                71..76 => {
+                71..74 => {
+                    // Changes the modification date, either by path or by descriptor.
+                    let date = 1_000_000_000 * random(2_000_000_000);
+                    let flags = [4, 5, 8, 2, 12, 16]
+                        [usize::try_from(random(6)).unwrap_or_else(|_| panic!())];
+                    let now_before = store.data().now;
+                    let (target, actual) = if random(3) != 0 {
+                        let (base, path, names, slash) = random_path(&mut random, &model);
+                        write_memory!(PATH, path.as_bytes());
+                        let len = u32::try_from(path.len()).unwrap_or_else(|_| panic!());
+                        let actual = call!(
+                            "path_filestat_set_times",
+                            (base, 0, PATH, len, 0u64, date, flags)
+                        );
+                        let target = match model.get(&names) {
+                            Ok(Node::File(_)) if slash => Err(NOTDIR),
+                            Ok(_) => Ok((Model::is_temporary(&names), Ok(names))),
+                            Err(err) => Err(err),
+                        };
+                        (target, actual)
+                    } else {
+                        let fd = random_fd!();
+                        let actual = call!("fd_filestat_set_times", (fd, 0u64, date, flags));
+                        let target = match model.descriptors.get(&fd) {
+                            None => Err(BADF),
+                            Some(Descriptor::File {
+                                is_temporary,
+                                handler_id,
+                                ..
+                            }) => Ok((*is_temporary, Err(*handler_id))),
+                            // The date of the last access is ignored, and the path isn't used.
+                            Some(Descriptor::Directory(names)) if flags == 2 => {
+                                Ok((false, Ok(names.clone())))
+                            }
+                            Some(Descriptor::Directory(names)) if Model::is_temporary(names) => {
+                                Ok((true, Ok(names.clone())))
+                            }
+                            Some(Descriptor::Directory(names)) => {
+                                model.get(names).map(|_| (false, Ok(names.clone())))
+                            }
+                        };
+                        (target, actual)
+                    };
+                    let expected = match target {
+                        // Which error is returned if there are several doesn't matter.
+                        Err(_) if flags >= 12 && actual == INVAL => Err(INVAL),
+                        Err(err) => Err(err),
+                        Ok(_) if flags >= 12 => Err(INVAL),
+                        Ok(_) if flags == 2 => Ok(()),
+                        Ok((true, _)) => Err(NOTSUP),
+                        Ok((false, target)) => {
+                            let handler = store.data();
+                            let modified = match target {
+                                Ok(names) => match &handler.entries[&names] {
+                                    Entry::File(file) => file.borrow().1,
+                                    Entry::Directory(modified) => *modified,
+                                },
+                                Err(id) => handler.open_files[&id].borrow().1,
+                            };
+                            if flags == 8 {
+                                assert!(modified > now_before);
+                            } else {
+                                assert_eq!(modified, date + 37_000_000_000);
+                            }
+                            Ok(())
+                        }
+                    };
+                    ("set_date", expected, actual)
+                }
+                74..78 => {
                     // Information about a file, either by path or by descriptor.
                     let unstable = random(2) == 0;
                     let (node, actual) = if random(3) != 0 {
@@ -3682,7 +3484,9 @@ fn execute_filesystem_fuzz() {
                         );
                         let node = match model.get(&names) {
                             Ok(Node::File(_)) if slash => Err(NOTDIR),
-                            node => node,
+                            Ok(Node::File(file)) => Ok((Some(file), names, None)),
+                            Ok(Node::Directory) => Ok((None, names, None)),
+                            Err(err) => Err(err),
                         };
                         (node.map(|node| (node, unstable)), actual)
                     } else {
@@ -3690,23 +3494,49 @@ fn execute_filesystem_fuzz() {
                         let actual = call!("fd_filestat_get", (fd, OUT));
                         let node = match model.descriptors.get(&fd) {
                             None => Err(BADF),
-                            Some(Descriptor::TemporaryFile { content, .. }) => {
-                                Ok(Node::File(content.clone()))
-                            }
-                            Some(
-                                Descriptor::Directory(path) | Descriptor::VaultFile { path, .. },
-                            ) => {
-                                let path = path.clone();
-                                model.get(&path)
-                            }
+                            Some(Descriptor::File {
+                                file,
+                                is_temporary,
+                                handler_id,
+                                ..
+                            }) => Ok((
+                                Some(file.clone()),
+                                if *is_temporary {
+                                    hidden.clone()
+                                } else {
+                                    Vec::new()
+                                },
+                                Some(*handler_id),
+                            )),
+                            // A different program might have replaced the directory with a file.
+                            Some(Descriptor::Directory(path)) => match model.get(path) {
+                                Ok(Node::File(file)) => Ok((Some(file), path.clone(), None)),
+                                Ok(Node::Directory) => Ok((None, path.clone(), None)),
+                                Err(err) => Err(err),
+                            },
                         };
                         (node.map(|node| (node, false)), actual)
                     };
-                    let expected = node.map(|(node, unstable)| {
-                        let (kind, size) = match node {
-                            Node::File(content) => (4, content.borrow().len()),
-                            Node::Directory => (3, 0),
+                    let expected = node.map(|((file, path, handler_id), unstable)| {
+                        let (kind, size) = match file {
+                            Some(file) => (4, file.borrow().0.len()),
+                            None => (3, 0),
                         };
+                        // The dates are converted from TAI to UTC, and `/tmp` doesn't have any.
+                        let handler = store.data();
+                        let modified = match handler_id {
+                            _ if Model::is_temporary(&path) => 0,
+                            Some(id) => handler.open_files[&id].borrow().1,
+                            None => match &handler.entries[&path] {
+                                Entry::File(file) => file.borrow().1,
+                                Entry::Directory(modified) => *modified,
+                            },
+                        };
+                        let dates = OUT + if unstable { 32 } else { 40 };
+                        assert_eq!(
+                            [0, 8, 16].map(|offset| read_u64!(dates + offset)),
+                            [0, modified.saturating_sub(37_000_000_000), 0]
+                        );
                         assert_ne!(read_u64!(OUT + 8), 0);
                         assert_eq!(read_memory!(OUT + 16, 1), [kind]);
                         assert_eq!(
@@ -3716,14 +3546,14 @@ fn execute_filesystem_fuzz() {
                     });
                     ("metadata", expected, actual)
                 }
-                76..81 => {
+                78..82 => {
                     let (base, path, names, _) = random_path(&mut random, &model);
                     write_memory!(PATH, path.as_bytes());
                     let len = u32::try_from(path.len()).unwrap_or_else(|_| panic!());
                     let actual = call!("path_create_directory", (base, PATH, len));
                     ("create_directory", model.create_directory(&names), actual)
                 }
-                81..87 => {
+                82..87 => {
                     let (base, path, names, slash) = random_path(&mut random, &model);
                     write_memory!(PATH, path.as_bytes());
                     let len = u32::try_from(path.len()).unwrap_or_else(|_| panic!());
@@ -3761,7 +3591,7 @@ fn execute_filesystem_fuzz() {
                     );
                     (
                         "rename",
-                        model.rename(&old, &new, old_slash || new_slash),
+                        model.rename(&old, &new, old_slash || new_slash, false),
                         actual,
                     )
                 }
@@ -3804,64 +3634,30 @@ fn execute_filesystem_fuzz() {
                     }
                     let expected = match model.descriptors.get(&fd) {
                         None => Err(BADF),
-                        Some(Descriptor::Directory(path)) => {
-                            let path = path.clone();
-                            // Contrary to asking whether it exists, listing the content of a vault opens it.
-                            let node = if path.len() == 3 && path[0] == "persistent-storage" {
-                                model.access(&path).map(|()| Node::Directory)
-                            } else {
-                                model.get(&path)
-                            };
-                            match node {
-                                Ok(Node::Directory) => Ok(path),
-                                Ok(Node::File(_)) => Err(NOTDIR),
-                                Err(err) => Err(err),
-                            }
-                        }
+                        Some(Descriptor::Directory(path)) => match model.get(path) {
+                            Ok(Node::Directory) => Ok(path.clone()),
+                            Ok(Node::File(_)) => Err(NOTDIR),
+                            Err(err) => Err(err),
+                        },
                         Some(_) => Err(NOTDIR),
                     };
                     let expected = expected.map(|path| {
                         let mut expected = vec![(String::from("."), 3), (String::from(".."), 3)];
-                        let root_len = match path.first().map(String::as_str) {
-                            Some("tmp") => 1,
-                            _ => 3,
-                        };
-                        if path.len() >= root_len {
-                            expected.extend(
-                                model
-                                    .nodes
-                                    .iter()
-                                    .filter(|(node, _)| {
-                                        node.len() == path.len() + 1 && node.starts_with(&path)
-                                    })
-                                    .map(|(node, kind)| {
-                                        let kind = match kind {
-                                            Node::File(_) => 4,
-                                            Node::Directory => 3,
-                                        };
-                                        (node[path.len()].clone(), kind)
-                                    }),
-                            );
-                        } else {
-                            let mut names = BTreeSet::new();
-                            for ((public_key, _, name), listed) in VAULTS.iter().zip(model.listed) {
-                                let user = std::format!("{:02x}", public_key[0]).repeat(32);
-                                match &path[..] {
-                                    [] => {
-                                        names.insert(String::from("tmp"));
-                                        names.insert(String::from("persistent-storage"));
-                                    }
-                                    [_] if listed => {
-                                        names.insert(user);
-                                    }
-                                    [_, directory] if listed && *directory == user => {
-                                        names.insert(String::from(*name));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            expected.extend(names.into_iter().map(|name| (name, 3)));
-                        }
+                        expected.extend(
+                            model
+                                .nodes
+                                .iter()
+                                .filter(|(node, _)| {
+                                    node.len() == path.len() + 1 && node.starts_with(&path)
+                                })
+                                .map(|(node, kind)| {
+                                    let kind = match kind {
+                                        Node::File(_) => 4,
+                                        Node::Directory => 3,
+                                    };
+                                    (node[path.len()].clone(), kind)
+                                }),
+                        );
                         // The error code is compared below.
                         assert!(
                             errno != 0 || entries == expected,
@@ -3909,50 +3705,72 @@ fn execute_filesystem_fuzz() {
             );
         }
 
-        // The vaults contain what is expected.
-        for (index, files) in store.data().files.iter().enumerate() {
-            let expected = model
-                .nodes
-                .iter()
-                .filter(|(path, _)| path.len() > 3 && Model::vault_index(path) == Some(index))
-                .map(|(path, node)| {
-                    let content = match node {
-                        Node::File(content) => Some(content.borrow().clone()),
-                        Node::Directory => None,
-                    };
-                    (path[3..].to_vec(), content)
-                })
-                .collect::<Files>();
-            assert!(*files == expected);
-        }
+        // The handler has what is expected, and the program has closed the files that it no longer uses.
+        let handler = store.data();
+        let actual = handler
+            .entries
+            .iter()
+            .filter(|(path, _)| **path != hidden)
+            .map(|(path, entry)| {
+                let content = match entry {
+                    Entry::File(file) => Some(file.borrow().0.clone()),
+                    Entry::Directory(_) => None,
+                };
+                (path.clone(), content)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let expected = model
+            .nodes
+            .iter()
+            .filter(|(path, _)| !Model::is_temporary(path))
+            .map(|(path, node)| {
+                let content = match node {
+                    Node::File(file) => Some(file.borrow().0.clone()),
+                    Node::Directory => None,
+                };
+                (path.clone(), content)
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert!(actual == expected);
+        assert_eq!(
+            handler.open_files.len(),
+            model
+                .descriptors
+                .values()
+                .filter(|descriptor| matches!(
+                    descriptor,
+                    Descriptor::File {
+                        is_temporary: false,
+                        ..
+                    }
+                ))
+                .count()
+        );
 
-        // If the disk is disconnected while a file is being written, writing to it fails, and opening it
-        // again works.
+        // If the handler closes the files by itself, writing to them fails, and opening them again works.
         for fd in model.descriptors.keys().filter(|fd| **fd != 3) {
             assert_eq!(call!("fd_close", *fd), 0);
         }
-        store.data_mut().writers.clear();
-        store.data_mut().listed = [true; 5];
+        assert!(store.data().open_files.is_empty());
         store.data_mut().refuses = false;
-        let path = std::format!("persistent-storage/{}/%/disconnected", "fe".repeat(32));
-        write_memory!(PATH, path.as_bytes());
-        let len = u32::try_from(path.len()).unwrap_or_else(|_| panic!());
+        write_memory!(PATH, b"disconnected");
         write_memory!(BUFFERS, &[DATA.to_le_bytes(), 5u32.to_le_bytes()].concat());
         for expected in [IO, 0] {
             assert_eq!(
-                call!("path_open", (3, 0, PATH, len, 1, 1u64 << 6, 0u64, 0, OUT)),
+                call!("path_open", (3, 0, PATH, 12, 1, 1u64 << 6, 0u64, 0, OUT)),
                 0
             );
             assert_eq!(read_u32!(OUT), 4);
             if expected != 0 {
-                store.data_mut().open_vaults.clear();
-                store.data_mut().writers.clear();
+                store.data_mut().open_files.clear();
             }
             assert_eq!(call!("fd_write", (4, BUFFERS, 1, OUT)), expected);
+            let num_flushes = store.data().num_flushes;
             assert_eq!(call!("fd_sync", 4), 0);
+            assert_eq!(store.data().num_flushes, num_flushes + 1);
             assert_eq!(call!("fd_close", 4), 0);
         }
-        assert!(store.data().writers.is_empty());
+        assert!(store.data().open_files.is_empty());
 
         // Can't access what is outside of the directory.
         write_memory!(PATH, b"tmp/../..");
@@ -3972,6 +3790,8 @@ fn execute_filesystem_fuzz() {
         "set_size",
         "seek",
         "metadata",
+        "set_date",
+        "foreign",
         "create_directory",
         "remove",
         "rename",
