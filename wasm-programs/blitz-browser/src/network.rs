@@ -13,7 +13,7 @@ mod http;
 
 pub use http::Response;
 
-use crate::{tcp, timer, udp};
+use crate::{machine_id, tcp, timer, udp};
 use alloc::{
     collections::{BTreeMap, VecDeque},
     format,
@@ -490,10 +490,29 @@ impl Network {
         let local_port = match self.udp_port {
             Some(port) => port,
             None => {
-                // Answered immediately.
+                // Both requests are answered immediately.
                 let request_id = self.insert_pending(PendingRequest::Send);
                 self.pending.remove(&request_id);
-                udp::emit_bind_any_request_with_id(request_id, &udp::BindAnyRequest { tag: () });
+                machine_id::emit_public_key_request_with_id(
+                    request_id,
+                    &machine_id::PublicKeyRequest { tag: () },
+                );
+                let Ok(Ok(machine_id::PublicKeyResponse {
+                    tag: (),
+                    public_key: machine_public_key,
+                })) = kernel_bindings::next_response(request_id)
+                    .as_deref()
+                    .map(machine_id::PublicKeyResponse::decode)
+                else {
+                    panic!("no valid response from the handler of `machine-id`")
+                };
+                udp::emit_bind_any_request_with_id(
+                    request_id,
+                    &udp::BindAnyRequest {
+                        tag: (),
+                        machine_public_key,
+                    },
+                );
                 let Ok(response) = kernel_bindings::next_response(request_id) else {
                     panic!("the handler of the `udp` interface has terminated")
                 };

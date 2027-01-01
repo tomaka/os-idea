@@ -53,16 +53,10 @@ enum PendingRequest {
     Bind(StartingNode),
     /// `generate` request, for the randomness seed of the given node.
     RandomnessSeed(StartingNode),
-    /// `public-key` request, for the public key of the given node.
-    PublicKey {
-        node: StartingNode,
-        randomness_seed: [u8; 32],
-    },
     /// `realtime-now` request, whose response is passed to the given node.
     RealtimeNow {
         node: StartingNode,
         randomness_seed: [u8; 32],
-        public_key: [u8; 32],
     },
     /// `sign` request, for the node that listens on the given port.
     Sign { local_port: u64 },
@@ -150,6 +144,18 @@ struct RunningNode {
 }
 
 fn main() {
+    // Answered immediately. This is also the public key of all the nodes.
+    machine_id::emit_public_key_request_with_id(0, &machine_id::PublicKeyRequest { tag: () });
+    let Ok(Ok(machine_id::PublicKeyResponse {
+        tag: (),
+        public_key: machine_public_key,
+    })) = kernel_bindings::next_response(0)
+        .as_deref()
+        .map(machine_id::PublicKeyResponse::decode)
+    else {
+        panic!("no valid response from the handler of `machine-id`")
+    };
+
     // All the moments passed to the nodes are measured since this one.
     let start = Instant::now();
     // Nodes that are running. The keys are the UDP ports that they listen on. Never contains more
@@ -178,6 +184,7 @@ fn main() {
         insert_request(&mut pending_requests, PendingRequest::MdnsBind),
         &udp::BindRequest {
             tag: (),
+            machine_public_key,
             local_port: mdns_port,
         },
     );
@@ -456,7 +463,6 @@ fn main() {
                             request,
                             PendingRequest::Bind(_)
                                 | PendingRequest::RandomnessSeed(_)
-                                | PendingRequest::PublicKey { .. }
                                 | PendingRequest::RealtimeNow { .. }
                         )
                     })
@@ -503,6 +509,7 @@ fn main() {
                     request_id,
                     &udp::BindRequest {
                         tag: (),
+                        machine_public_key,
                         local_port: request.udp_listening_port,
                     },
                 );
@@ -676,7 +683,6 @@ fn main() {
                 for request in pending_requests.values_mut() {
                     if let PendingRequest::Bind(node)
                     | PendingRequest::RandomnessSeed(node)
-                    | PendingRequest::PublicKey { node, .. }
                     | PendingRequest::RealtimeNow { node, .. } = request
                         && node.requester == message.sender_public_key
                     {
@@ -692,12 +698,12 @@ fn main() {
         // send valid responses.
         match request {
             PendingRequest::Bind(node) => {
-                let Ok(udp::BindResponse { tag: (), success }) =
-                    udp::BindResponse::decode(&message.content)
-                else {
+                let Ok(response) = udp::BindResponse::decode(&message.content) else {
                     unreachable!()
                 };
-                if !success {
+                // TODO: if the machine is unknown, the program that has asked for the node is told that
+                // the port is occupied
+                if !matches!(response, udp::BindResponse::Bound(_)) {
                     respond_start_node(
                         &node.requester,
                         node.requester_id,
@@ -726,36 +732,11 @@ fn main() {
                 };
                 let request_id = insert_request(
                     &mut pending_requests,
-                    PendingRequest::PublicKey {
+                    PendingRequest::RealtimeNow {
                         node,
                         // The response always contains the requested number of bytes.
                         randomness_seed: <[u8; 32]>::try_from(data)
                             .unwrap_or_else(|_| unreachable!()),
-                    },
-                );
-                machine_id::emit_public_key_request_with_id(
-                    request_id,
-                    &machine_id::PublicKeyRequest { tag: () },
-                );
-                continue;
-            }
-            PendingRequest::PublicKey {
-                node,
-                randomness_seed,
-            } => {
-                let Ok(machine_id::PublicKeyResponse {
-                    tag: (),
-                    public_key,
-                }) = machine_id::PublicKeyResponse::decode(&message.content)
-                else {
-                    unreachable!()
-                };
-                let request_id = insert_request(
-                    &mut pending_requests,
-                    PendingRequest::RealtimeNow {
-                        node,
-                        randomness_seed,
-                        public_key,
                     },
                 );
                 realtime_clock::emit_realtime_now_request_with_id(
@@ -767,7 +748,6 @@ fn main() {
             PendingRequest::RealtimeNow {
                 node,
                 randomness_seed,
-                public_key,
             } => {
                 let Ok(realtime_clock::RealtimeNowResponse {
                     tag: (),
@@ -799,7 +779,7 @@ fn main() {
                 let mut p2p_node = p2p_lib::Node::new(
                     start.elapsed(),
                     p2p_lib::Config {
-                        public_key,
+                        public_key: machine_public_key,
                         randomness_seed,
                         // Arbitrary value. Changing it creates a different network.
                         network_id: *b"redshirt peer-to-peer network v1",
@@ -851,10 +831,15 @@ fn main() {
                 nodes_to_poll.insert(node.local_port);
             }
             PendingRequest::Sign { local_port } => {
-                let Ok(machine_id::SignResponse { tag: (), signature }) =
-                    machine_id::SignResponse::decode(&message.content)
-                else {
+                let Ok(response) = machine_id::SignResponse::decode(&message.content) else {
                     unreachable!()
+                };
+                let machine_id::SignResponse::SignatureResponse(machine_id::SignatureResponse {
+                    tag: (),
+                    signature,
+                }) = response
+                else {
+                    panic!("the handler of `machine-id` refuses to sign")
                 };
                 let Some((node, signature_id)) = nodes.get_mut(&local_port).and_then(|node| {
                     let signature_id = node.signatures.remove(&request_id)?;
@@ -930,12 +915,10 @@ fn main() {
                 nodes_to_poll.insert(local_port);
             }
             PendingRequest::MdnsBind => {
-                let Ok(udp::BindResponse { tag: (), success }) =
-                    udp::BindResponse::decode(&message.content)
-                else {
+                let Ok(response) = udp::BindResponse::decode(&message.content) else {
                     unreachable!()
                 };
-                if success {
+                if let udp::BindResponse::Bound(_) = response {
                     udp::emit_join_ipv6_multicast_request_with_id(
                         insert_request(&mut pending_requests, PendingRequest::MdnsJoin),
                         &udp::JoinIpv6MulticastRequest {

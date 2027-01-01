@@ -24,11 +24,8 @@ fn main() {
             DeliveryKind::Request { id, .. } => {
                 let mut response = Vec::new();
                 if udp::BindRequest::decode(&message.content).is_ok() {
-                    udp::BindResponse {
-                        tag: (),
-                        success: false,
-                    }
-                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                    udp::BindResponse::PortInUse(udp::PortInUse { tag: () })
+                        .encode_into(|bytes| response.extend_from_slice(bytes));
                 } else if udp::BindAnyRequest::decode(&message.content).is_ok() {
                     udp::BindAnyResponse::NoPortAvailable(udp::NoPortAvailable { tag: () })
                         .encode_into(|bytes| response.extend_from_slice(bytes));

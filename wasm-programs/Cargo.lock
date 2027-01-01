@@ -1675,6 +1675,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "machine-id-public-key"
+version = "0.1.0"
+dependencies = [
+ "interface-bindings",
+ "kernel-bindings",
+]
+
+[[package]]
 name = "malloc_size_of_derive"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

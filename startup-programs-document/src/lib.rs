@@ -35,8 +35,28 @@
 //! - `{ type = "program", name = "..." }`: The program of the same document with the given name.
 //! - `{ type = "system" }`: The program built in the system that implements the interface.
 //!
-//! In addition to `programs`, the document can contain a table named `programs-fetch-handler`, that
-//! designates the program used in order to obtain the programs that aren't on the boot disk:
+//! In addition to `programs`, the document can contain a table named `machine-id-handler`, that
+//! designates the program used in order to know the public key of the machine:
+//!
+//! ```toml
+//! [machine-id-handler]
+//! name = "identity"
+//! after = ["storage"]
+//! ```
+//!
+//! It has the following fields:
+//!
+//! - `name`: Name of a program of the document, which must handle the `machine-id` interface.
+//! - `after`: List of names of programs of the document that must have been started before the program
+//!   above is used, for example because it can't do anything without them. Can be omitted.
+//!
+//! These programs, and the ones that handle the interfaces that they use, must be on the boot disk. All
+//! the other programs are only started once the public key is known, or once it is known that it can't be
+//! obtained. If it can't be obtained or if the table is missing, the interfaces implemented by the system
+//! consider all the machines as unknown.
+//!
+//! The document can also contain a table named `programs-fetch-handler`, that designates the program
+//! used in order to obtain the programs that aren't on the boot disk:
 //!
 //! ```toml
 //! [programs-fetch-handler]
@@ -44,15 +64,9 @@
 //! after = ["network-configuration"]
 //! ```
 //!
-//! It has the following fields:
-//!
-//! - `name`: Name of a program of the document, which must handle the `content-address-fetch`
-//!   interface.
-//! - `after`: List of names of programs of the document that must have been started before the program
-//!   above is used, for example because it can't obtain anything without them. Can be omitted.
-//!
-//! These programs, and the ones that handle the interfaces that they use, are started before all the
-//! other ones, and must be on the boot disk.
+//! It has the same fields as `machine-id-handler`, except that the program must handle the
+//! `content-address-fetch` interface. These programs, and the ones that handle the interfaces that they
+//! use, are started right after the ones of `machine-id-handler`, and must be on the boot disk.
 //!
 //! The document can also contain a table named `programs-compilation-cache`, that designates the
 //! program where the outcome of the compilation of the programs is stored, so that starting the same
@@ -63,7 +77,7 @@
 //! name = "storage"
 //! ```
 //!
-//! It has the same fields as `programs-fetch-handler`, except that the program must handle the `cache`
+//! It has the same fields as `machine-id-handler`, except that the program must handle the `cache`
 //! interface. These programs, and the ones that handle the interfaces that they use, are started right
 //! after the ones of `programs-fetch-handler`. The programs that start before the cache is ready are
 //! compiled without waiting for it.
@@ -97,14 +111,16 @@ use core::{fmt, ops::Range};
 pub struct Document {
     /// Programs to start, indexed by name.
     pub programs: BTreeMap<String, Program>,
+    /// Program used in order to know the public key of the machine, if any.
+    pub machine_id_handler: Option<DesignatedProgram>,
     /// Program used in order to obtain the programs that aren't on the boot disk, if any.
     pub programs_fetch_handler: Option<DesignatedProgram>,
     /// Program used in order to store the outcome of the compilation of the programs, if any.
     pub programs_compilation_cache: Option<DesignatedProgram>,
 }
 
-/// Program that the system itself uses. See [`Document::programs_fetch_handler`] and
-/// [`Document::programs_compilation_cache`].
+/// Program that the system itself uses. See [`Document::machine_id_handler`],
+/// [`Document::programs_fetch_handler`], and [`Document::programs_compilation_cache`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesignatedProgram {
     /// Name of the program. Might not exist, see [`Document::validate`].
@@ -162,12 +178,16 @@ pub fn parse(source: &str) -> Result<Document, Error> {
     })?;
 
     let mut programs = None;
+    let mut machine_id_handler = None;
     let mut programs_fetch_handler = None;
     let mut programs_compilation_cache = None;
     for (field, item) in toml.iter() {
         let field_span = key_span(toml.as_table(), field);
         match field {
             "programs" => programs = Some(expect_table(item, field_span)?),
+            "machine-id-handler" => {
+                machine_id_handler = Some(parse_designated_program(item, field_span)?);
+            }
             "programs-fetch-handler" => {
                 programs_fetch_handler = Some(parse_designated_program(item, field_span)?);
             }
@@ -313,13 +333,14 @@ pub fn parse(source: &str) -> Result<Document, Error> {
 
     Ok(Document {
         programs,
+        machine_id_handler,
         programs_fetch_handler,
         programs_compilation_cache,
     })
 }
 
-/// Parses the value of `programs-fetch-handler` or `programs-compilation-cache`. `key_span` is the
-/// location of its key.
+/// Parses the value of `machine-id-handler`, `programs-fetch-handler`, or `programs-compilation-cache`.
+/// `key_span` is the location of its key.
 fn parse_designated_program(
     item: &toml_edit::Item,
     key_span: Range<usize>,
@@ -378,8 +399,8 @@ fn parse_designated_program(
 
 impl Document {
     /// Checks that all the programs referred to by a [`Handler::Program`], by
-    /// [`Document::programs_fetch_handler`], or by [`Document::programs_compilation_cache`] exist, and
-    /// that no program directly or indirectly handles an interface that it uses itself.
+    /// [`Document::machine_id_handler`], by [`Document::programs_fetch_handler`], or by
+    /// [`Document::programs_compilation_cache`] exist, and that no program directly or indirectly handles an interface that it uses itself.
     ///
     /// Doesn't check whether the system implements the interfaces bound to [`Handler::System`],
     /// as this isn't known by this crate.
@@ -391,7 +412,8 @@ impl Document {
     /// Returns the name and description of all the programs, ordered in such a way that each
     /// program is found after all the programs that handle the interfaces that it uses.
     ///
-    /// The programs of [`Document::programs_fetch_handler`], followed with the ones of
+    /// The programs of [`Document::machine_id_handler`], followed with the ones of
+    /// [`Document::programs_fetch_handler`], followed with the ones of
     /// [`Document::programs_compilation_cache`], are found before all the other ones, except for the
     /// ones that handle the interfaces that they use.
     ///
@@ -404,8 +426,9 @@ impl Document {
         // Programs to start before the other ones.
         let mut first = Vec::new();
         for (name, name_span) in self
-            .programs_fetch_handler
+            .machine_id_handler
             .iter()
+            .chain(&self.programs_fetch_handler)
             .chain(&self.programs_compilation_cache)
             .flat_map(|program| {
                 core::iter::once((&program.name, &program.name_span))
@@ -504,8 +527,8 @@ pub enum ErrorKind {
     InvalidHash,
     /// The `type` of a handler is neither `program` nor `system`.
     UnknownHandlerType(String),
-    /// The handler of an interface, or a program of `programs-fetch-handler` or of
-    /// `programs-compilation-cache`, isn't in the document.
+    /// The handler of an interface, or a program of `machine-id-handler`, of `programs-fetch-handler`, or
+    /// of `programs-compilation-cache`, isn't in the document.
     UnknownProgram(String),
     /// Each program of the list uses an interface handled by the next one, and the last program
     /// uses an interface handled by the first one. Never empty.

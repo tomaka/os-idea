@@ -134,9 +134,11 @@ pub fn build(
     // it.
     // `p2p-bin` obtains the programs that aren't on the boot disk from the peer-to-peer network, which
     // it only connects to once `p2p-server-starter` has asked it to.
+    // `init` starts `machine-id` before all the other ones, in order to know the public key of the machine.
     // `cache-prefix-wrapper` adds a prefix to the entries that `init` stores in the cache.
     let mut startup_programs = String::from(
-        "[programs-fetch-handler]\nname = \"p2p-bin\"\nafter = [\"p2p-server-starter\"]\n\n\
+        "[machine-id-handler]\nname = \"machine-id\"\n\n\
+         [programs-fetch-handler]\nname = \"p2p-bin\"\nafter = [\"p2p-server-starter\"]\n\n\
          [programs-compilation-cache]\nname = \"cache-prefix-wrapper\"\n\n",
     );
     // For each program, its name, the interfaces that are handled by the system, and the interfaces
@@ -157,12 +159,13 @@ pub fn build(
                 timer::HASH,
                 vulkan::HASH,
             ][..],
-            &[][..],
+            // The programs that it starts use the same handler.
+            &[(machine_id::HASH, "machine-id-public-key")][..],
         ),
         (
             "filesystem-coordinator",
             &[files_disks::HASH, random::HASH, timer::HASH][..],
-            &[][..],
+            &[(machine_id::HASH, "machine-id-public-key")][..],
         ),
         (
             "http3-test",
@@ -173,14 +176,19 @@ pub fn build(
                 timer::HASH,
                 udp::HASH,
             ][..],
-            &[][..],
+            &[(machine_id::HASH, "machine-id-public-key")][..],
         ),
         ("machine-id", &[][..], &[][..]),
         (
+            "machine-id-public-key",
+            &[][..],
+            &[(machine_id::HASH, "machine-id")][..],
+        ),
+        (
             "p2p-bin",
             &[random::HASH, realtime_clock::HASH, timer::HASH, udp::HASH][..],
-            // No other program must have access to `machine-id`, as it makes it possible to
-            // impersonate the machine.
+            // No other program must have access to `machine-id` rather than to
+            // `machine-id-public-key`, as it makes it possible to impersonate the machine.
             &[(machine_id::HASH, "machine-id")][..],
         ),
         (
@@ -194,7 +202,11 @@ pub fn build(
             &[realtime_clock::HASH, test::HASH, timer::HASH][..],
             &[][..],
         ),
-        ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
+        (
+            "udp-test",
+            &[test::HASH, udp::HASH][..],
+            &[(machine_id::HASH, "machine-id-public-key")][..],
+        ),
     ] {
         if name == "compositor" && !include_graphical {
             continue;

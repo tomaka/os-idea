@@ -22,6 +22,9 @@
 //!
 //! The requests on the `files-disks` interface are sent one by one, as they are about the same disk
 //! and are thus not processed in parallel.
+//!
+//! Only the disks of the machine that this program runs on are supported, and the public key of this
+//! machine is obtained with the `machine-id` interface.
 
 extern crate alloc;
 
@@ -31,6 +34,7 @@ mod vaults;
 
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/cache.cddl");
 interface_bindings::interface_bindings!("../../interfaces/files-disks.cddl");
+interface_bindings::interface_bindings!("../../interfaces/machine-id.cddl");
 interface_bindings::interface_bindings_definitions_only!(
     "../../interfaces/persistent-storage.cddl"
 );
@@ -55,6 +59,18 @@ fn main() {
         .parse::<u64>()
         .unwrap_or_else(|err| panic!("invalid maximum size: {err}"));
 
+    // Answered immediately.
+    machine_id::emit_public_key_request_with_id(0, &machine_id::PublicKeyRequest { tag: () });
+    let Ok(Ok(machine_id::PublicKeyResponse {
+        tag: (),
+        public_key: machine_public_key,
+    })) = kernel_bindings::next_response(0)
+        .as_deref()
+        .map(machine_id::PublicKeyResponse::decode)
+    else {
+        panic!("no valid response from the handler of `machine-id`")
+    };
+
     let mut storage = storage::Storage::new(directory.clone(), max_cache_size);
     let mut vaults = vaults::Vaults::new(directory);
     // Identifier of the filesystem that `storage` and `vaults` use.
@@ -68,6 +84,7 @@ fn main() {
         LIST_DISKS_REQUEST_ID,
         &files_disks::ListDisksRequest {
             tag: (),
+            machine_public_key,
             known_version: None,
         },
     );
@@ -77,14 +94,19 @@ fn main() {
         let user = message.sender_public_key;
         match message.kind {
             DeliveryKind::Response { .. } => {
-                let Ok(response) = files_disks::ListDisksResponse::decode(&message.content) else {
+                let response = match files_disks::ListDisksResponse::decode(&message.content) {
+                    Ok(files_disks::ListDisksResponse::DisksList(response)) => response,
+                    Ok(files_disks::ListDisksResponse::UnknownMachine(_)) => {
+                        panic!("the system and the handler of `machine-id` disagree")
+                    }
                     // The system always sends valid responses.
-                    unreachable!()
+                    Err(_) => unreachable!(),
                 };
                 files_disks::emit_list_disks_request_with_id(
                     LIST_DISKS_REQUEST_ID,
                     &files_disks::ListDisksRequest {
                         tag: (),
+                        machine_public_key,
                         known_version: Some(response.version),
                     },
                 );
@@ -145,20 +167,26 @@ fn main() {
             DeliveryKind::Request { id, interface } if interface == cache::HASH => {
                 let mut response = Vec::new();
                 if let Ok(request) = cache::GetRequest::decode(&message.content) {
-                    let value = storage.get(&user, request.key, monotonic_now());
+                    let value = if request.machine_public_key == machine_public_key {
+                        storage.get(&user, request.key, monotonic_now())
+                    } else {
+                        None
+                    };
                     cache::GetResponse {
                         tag: (),
                         value: value.as_deref(),
                     }
                     .encode_into(|bytes| response.extend_from_slice(bytes));
                 } else if let Ok(request) = cache::SetRequest::decode(&message.content) {
-                    storage.set(
-                        &user,
-                        request.key,
-                        request.value,
-                        request.expiration,
-                        monotonic_now(),
-                    );
+                    if request.machine_public_key == machine_public_key {
+                        storage.set(
+                            &user,
+                            request.key,
+                            request.value,
+                            request.expiration,
+                            monotonic_now(),
+                        );
+                    }
                     cache::SetResponse { tag: () }
                         .encode_into(|bytes| response.extend_from_slice(bytes));
                 } else {
@@ -175,19 +203,23 @@ fn main() {
                 let outcome = if let Ok(request) =
                     persistent_storage::OpenVaultRequest::decode(content)
                 {
-                    let challenge = random_challenge();
-                    let vault = vaults.open_vault(
-                        &user,
-                        request.public_key,
-                        request.message.to_vec(),
-                        challenge,
-                    );
-                    persistent_storage::OpenVaultResponse {
-                        tag: (),
-                        vault: persistent_storage::Vault(vault),
-                        challenge,
+                    if request.machine_public_key == machine_public_key {
+                        let challenge = random_challenge();
+                        let vault = vaults.open_vault(
+                            &user,
+                            request.public_key,
+                            request.message.to_vec(),
+                            challenge,
+                        );
+                        persistent_storage::VaultOpened {
+                            tag: (),
+                            vault: persistent_storage::Vault(vault),
+                            challenge,
+                        }
+                        .encode_into(&mut out);
+                    } else {
+                        persistent_storage::UnknownMachine { tag: () }.encode_into(&mut out);
                     }
-                    .encode_into(&mut out);
                     Ok(())
                 } else if let Ok(request) = persistent_storage::UnlockVaultRequest::decode(content)
                 {

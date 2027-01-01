@@ -52,7 +52,7 @@ fn main() {
             }
             .encode_into(|bytes| response.extend_from_slice(bytes));
         } else if let Ok(request) = machine_id::SignRequest::decode(&message.content) {
-            machine_id::SignResponse {
+            machine_id::SignatureResponse {
                 tag: (),
                 signature: ed25519_dalek::Signer::sign(&signing_key, request.message).to_bytes(),
             }

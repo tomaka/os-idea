@@ -1,0 +1,9 @@
+[package]
+name = "machine-id-public-key"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+interface-bindings = { path = "../../interface-bindings" }
+kernel-bindings = { path = "../../kernel-bindings" }

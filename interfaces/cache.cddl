@@ -8,10 +8,16 @@
 ; example because there isn't enough space, and might never be stored at all. On the other hand, the
 ; value of an entry is never anything else than the last one that has been set.
 ;
+; Each machine has its own entries, and the requests indicate which machine stores the entry. If the
+; handler can't store anything on this machine, it behaves as if nothing was ever stored.
+;
 ; The requests of a program are processed in the order in which they are sent.
 ;
 ; Every message and every response starts with a tag that identifies its type. This tag is the
 ; xxHash64, with a seed of 0, of its name in this document.
+
+; TODO: revise the design of this interface in order to potentially allow accessing the caches of remote
+; machines, as the handler is currently expected to only support the machine that it runs on
 
 message =
     [ get-request, get-response ] /
@@ -20,6 +26,8 @@ message =
 ; Asks for the value of an entry.
 get-request = [
     tag: 0x8f20767e84f67479,
+    ; Public key of the machine that stores the entry, as returned by the `machine-id` interface.
+    machine-public-key: bytes .size 32,
     key: bytes,
 ]
 
@@ -33,6 +41,8 @@ get-response = [
 ; previous value is never returned again even if the new one can't be stored.
 set-request = [
     tag: 0x11e3620c3782c7e5,
+    ; See `get-request`.
+    machine-public-key: bytes .size 32,
     key: bytes,
     value: bytes,
     ; Number of nanoseconds after which the entry is no longer useful. The entry is never returned

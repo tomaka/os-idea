@@ -80,6 +80,7 @@ pub fn build_wasm_programs_unordered(
         "filesystem-coordinator",
         "http3-test",
         "machine-id",
+        "machine-id-public-key",
         "p2p-bin",
         "personal-data-access-granting",
         "tcp-denied",
