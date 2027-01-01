@@ -1,8 +1,5 @@
-; Makes it possible to open TCP connections to remote machines. Any number of programs can use this
-; interface.
-;
-; This interface only opens connections. It isn't possible to accept the connections that remote
-; machines open.
+; Makes it possible to open TCP connections to remote machines, and to accept the ones that remote
+; machines open. Any number of programs can use this interface.
 ;
 ; Each direction of a connection is a stream of bytes. How these bytes are split between several
 ; messages is irrelevant, and isn't preserved between the two sides of the connection.
@@ -11,20 +8,23 @@
 ; that receiving and sending don't wait for each other. The messages about different connections are
 ; processed in parallel.
 ;
-; All the connections of a program are closed when it terminates.
+; When a program terminates, all its connections are closed, and it stops listening on all its ports.
 ;
 ; Every message and every response starts with a tag that identifies its type. This tag is the
 ; xxHash64, with a seed of 0, of its name in this document.
 
 message =
     [ connect-request, connect-response ] /
+    [ listen-request, listen-response ] /
+    [ accept-request, accept-response ] /
+    stop-listening-notification /
     [ receive-request, receive-response ] /
     [ send-request, send-response ] /
     finish-sending-notification /
     close-notification
 
-; Identifies a connection in the other messages. Only valid for the program that has opened it. Never
-; reused.
+; Identifies a connection in the other messages. Only valid for the program that has opened or
+; accepted it. Never reused.
 connection = uint
 
 ; Response to a request about a connection that can't be used anymore. Can be because:
@@ -92,6 +92,78 @@ timed-out = [
 ; Any other reason, for example too many connections being open.
 other-failure = [
     tag: 0x241baeb393870ae3,
+]
+
+
+; # Accepting
+
+; Starts listening on the given local port, for both IPv4 and IPv6, which makes it possible for remote
+; machines to open connections to it. The port is owned by the sender until it stops listening.
+listen-request = [
+    tag: 0xa282bd8b35cbcfad,
+    ; If 0, the handler chooses a port that isn't in use.
+    local-port: 0..65535,
+]
+
+listen-response = listening / listen-failure
+
+listening = [
+    tag: 0x920c3f2ea9242b6f,
+    ; Same as in the request, unless it was 0.
+    local-port: 1..65535,
+]
+
+listen-failure = [
+    tag: 0xb4be6573d453bb67,
+    reason: listen-failure-reason,
+]
+
+listen-failure-reason = port-in-use / other-failure
+
+; The port is already in use, by this sender or by anyone else. If the handler had to choose the port,
+; all of them are in use.
+port-in-use = [
+    tag: 0xde2de4c247f0c00a,
+]
+
+; Waits until a remote opens a connection to the given local port, which the sender must be listening
+; on, and accepts it. If multiple requests are waiting for the same port, the oldest one is answered
+; first.
+;
+; If no request is waiting, the connections that remotes open wait for the next ones. From the point
+; of view of the remote, a connection that waits is already open. If too many connections are waiting,
+; the remotes can't open any more of them.
+;
+; If the sender has too many connections open, the request isn't answered until it closes some.
+accept-request = [
+    tag: 0x5f00b84868af8611,
+    local-port: 1..65535,
+]
+
+accept-response = accepted / not-listening
+
+; The connection is open. It is identical to the ones opened with `connect-request`. It uses resources
+; until `close-notification` is sent, even if the remote closes it.
+accepted = [
+    tag: 0x32702f95c24051dc,
+    connection: connection,
+    ; Address and port that the remote has opened the connection from.
+    remote-address: ipv4-address / ipv6-address,
+    remote-port: 0..65535,
+]
+
+; The sender isn't listening on this port, or has stopped while the request was waiting.
+not-listening = [
+    tag: 0x0d3113c629548034,
+]
+
+; Stops listening on a port. Does nothing if the sender isn't listening on it.
+;
+; The `accept-request`s that are waiting are answered with `not-listening`, and the connections that
+; haven't been accepted yet are aborted. The ones that have been accepted stay open.
+stop-listening-notification = [
+    tag: 0x42723e50e038a2fd,
+    local-port: 1..65535,
 ]
 
 

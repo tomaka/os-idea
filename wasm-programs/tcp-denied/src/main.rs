@@ -6,7 +6,7 @@
 //! access to the network.
 //!
 //! The programs that use this one, called the clients, can never open any connection: every attempt
-//! is answered as if the machine wasn't connected to any network.
+//! is answered as if the machine wasn't connected to any network. They can't listen on any port either.
 
 extern crate alloc;
 
@@ -29,6 +29,17 @@ fn main() {
                         }),
                     })
                     .encode_into(|bytes| response.extend_from_slice(bytes));
+                } else if tcp::ListenRequest::decode(&message.content).is_ok() {
+                    tcp::ListenResponse::ListenFailure(tcp::ListenFailure {
+                        tag: (),
+                        reason: tcp::ListenFailureReason::OtherFailure(tcp::OtherFailure {
+                            tag: (),
+                        }),
+                    })
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                } else if tcp::AcceptRequest::decode(&message.content).is_ok() {
+                    tcp::AcceptResponse::NotListening(tcp::NotListening { tag: () })
+                        .encode_into(|bytes| response.extend_from_slice(bytes));
                 } else if tcp::ReceiveRequest::decode(&message.content).is_ok()
                     || tcp::SendRequest::decode(&message.content).is_ok()
                 {
@@ -41,7 +52,8 @@ fn main() {
                 }
                 kernel_bindings::respond(&message.sender_public_key, id, &response);
             }
-            // Clients never have any connection. There is thus nothing to finish or to close.
+            // Clients never have any connection and never listen. There is thus nothing to finish, to
+            // close, or to stop.
             DeliveryKind::Notification { .. } => {}
             DeliveryKind::UserConnected | DeliveryKind::UserTerminated => {}
             // This program never sends any request.
