@@ -23,6 +23,7 @@ mod util;
 mod view;
 
 interface_bindings::interface_bindings!("../../interfaces/input.cddl");
+interface_bindings::interface_bindings!("../../interfaces/machine-id-public.cddl");
 interface_bindings::interface_bindings!("../../interfaces/tcp.cddl");
 interface_bindings::interface_bindings!("../../interfaces/test.cddl");
 interface_bindings::interface_bindings!("../../interfaces/timer.cddl");

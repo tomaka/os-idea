@@ -37,6 +37,10 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/cache.cd
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/files-disks.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cddl");
+interface_bindings::interface_bindings_definitions_only!(
+    "../interfaces/machine-id-private-public.cddl"
+);
+interface_bindings::interface_bindings_definitions_only!("../interfaces/machine-id-public.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/p2p-server.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/random.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/realtime-clock.cddl");
@@ -48,8 +52,8 @@ interface_bindings::interface_bindings_definitions_only!("../interfaces/vulkan.c
 /// Builds the kernel, the init ramdisk, `init-gpu-helper`, and the Wasm programs, for the given
 /// target.
 ///
-/// `p2p_private_key` is the Ed25519 private key of the peer-to-peer server, and `p2p_udp_port` the
-/// UDP port that it listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
+/// `machine_private_key` is the Ed25519 private key that identifies the machine, notably towards the
+/// peer-to-peer network, and `p2p_udp_port` the UDP port that the peer-to-peer server listens on. `bootstrap_nodes` are the nodes that the peer-to-peer server
 /// contacts, and can contain the server itself. `include_graphical` indicates whether to include the
 /// `blitz-browser`, `compositor`, and `doom` programs, which are useless on a server.
 /// Building the same code twice with the same parameters gives the same outputs.
@@ -62,7 +66,7 @@ pub fn build(
     multi: &indicatif::MultiProgress,
     project_root: &Path,
     target: Target,
-    p2p_private_key: [u8; 32],
+    machine_private_key: [u8; 32],
     p2p_udp_port: NonZero<u16>,
     bootstrap_nodes: &[bootstrap_nodes::BootstrapNode],
     include_graphical: bool,
@@ -87,7 +91,11 @@ pub fn build(
         firmware,
     } = build_init_gpu_helper::build_init_gpu_helper(multi, project_root, target).unwrap();
     overall.inc(1);
-    let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(multi, project_root);
+    let mut wasm_programs = build_wasm_programs::build_wasm_programs_unordered(
+        multi,
+        project_root,
+        &machine_private_key,
+    );
     if !include_graphical {
         wasm_programs.retain(|(_, path)| {
             path.file_stem() != Some(OsStr::new("blitz-browser"))
@@ -99,7 +107,6 @@ pub fn build(
 
     let p2p_server_starter_wasm =
         p2p_server_starter::build_p2p_server_starter(&p2p_server_starter::Config {
-            private_key: p2p_private_key,
             udp_listening_port: p2p_udp_port,
             bootstrap_nodes: bootstrap_nodes
                 .iter()
@@ -130,9 +137,11 @@ pub fn build(
     // it.
     // `p2p-bin` obtains the programs that aren't on the boot disk from the peer-to-peer network, which
     // it only connects to once `p2p-server-starter` has asked it to.
-    // `cache-prefix-wrapper` adds a prefix to the entries that `init` stores in the cache.
+    // `init` starts `machine-id` before all the other ones, in order to know the public key of the
+    // machine. `cache-prefix-wrapper` adds a prefix to the entries that `init` stores in the cache.
     let mut startup_programs = String::from(
-        "[programs-fetch-handler]\nname = \"p2p-bin\"\nafter = [\"p2p-server-starter\"]\n\n\
+        "[machine-id-handler]\nname = \"machine-id\"\n\n\
+         [programs-fetch-handler]\nname = \"p2p-bin\"\nafter = [\"p2p-server-starter\"]\n\n\
          [programs-compilation-cache]\nname = \"cache-prefix-wrapper\"\n\n",
     );
     // For each program, its name, the interfaces that are handled by the system, and the interfaces
@@ -153,12 +162,13 @@ pub fn build(
                 timer::HASH,
                 vulkan::HASH,
             ][..],
-            &[][..],
+            // The programs that it starts use the same handler.
+            &[(machine_id_public::HASH, "machine-id")][..],
         ),
         (
             "filesystem-coordinator",
             &[files_disks::HASH, random::HASH, timer::HASH][..],
-            &[][..],
+            &[(machine_id_public::HASH, "machine-id")][..],
         ),
         (
             "http3-test",
@@ -169,12 +179,15 @@ pub fn build(
                 timer::HASH,
                 udp::HASH,
             ][..],
-            &[][..],
+            &[(machine_id_public::HASH, "machine-id")][..],
         ),
+        ("machine-id", &[][..], &[][..]),
         (
             "p2p-bin",
             &[random::HASH, realtime_clock::HASH, timer::HASH, udp::HASH][..],
-            &[][..],
+            // No other program must have access to `machine-id-private-public` rather than to
+            // `machine-id-public`, as it makes it possible to impersonate the machine.
+            &[(machine_id_private_public::HASH, "machine-id")][..],
         ),
         (
             "p2p-server-starter",
@@ -187,7 +200,11 @@ pub fn build(
             &[realtime_clock::HASH, test::HASH, timer::HASH][..],
             &[][..],
         ),
-        ("udp-test", &[test::HASH, udp::HASH][..], &[][..]),
+        (
+            "udp-test",
+            &[test::HASH, udp::HASH][..],
+            &[(machine_id_public::HASH, "machine-id")][..],
+        ),
     ] {
         if name == "compositor" && !include_graphical {
             continue;

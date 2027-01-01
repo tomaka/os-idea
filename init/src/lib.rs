@@ -699,7 +699,7 @@ pub fn run() -> ! {
                 id,
                 message,
             } if interface == tcp::bindings::tcp::HASH => {
-                match tcp.request(sender, id, &message) {
+                match tcp.request(programs.machine_public_key(), sender, id, &message) {
                     Ok(Some(response)) => {
                         executor.respond_native(&tcp::bindings::tcp::HASH, &sender, id, response);
                     }
@@ -739,7 +739,7 @@ pub fn run() -> ! {
                 id,
                 message,
             } if interface == udp::bindings::udp::HASH => {
-                match udp.request(sender, id, &message) {
+                match udp.request(programs.machine_public_key(), sender, id, &message) {
                     Ok(Some(response)) => {
                         executor.respond_native(&udp::bindings::udp::HASH, &sender, id, response);
                     }
@@ -987,7 +987,7 @@ pub fn run() -> ! {
                 id,
                 message,
             } if interface == files_disks::bindings::files_disks::HASH => {
-                match files_disks.request(sender, id, message) {
+                match files_disks.request(programs.machine_public_key(), sender, id, message) {
                     Ok(responses) => {
                         for response in responses {
                             executor.respond_native(

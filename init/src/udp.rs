@@ -160,8 +160,12 @@ impl Udp {
     ///
     /// Returns the response to this request, if it can be answered immediately. Otherwise, the
     /// response will later be returned by [`Udp::on_readable`] or [`Udp::notification`].
+    ///
+    /// `machine_public_key` is the public key of the machine that this program runs on, or `None` if
+    /// it isn't known, in which case it isn't possible to bind any port.
     pub fn request(
         &mut self,
+        machine_public_key: Option<&[u8; 32]>,
         sender: [u8; 32],
         id: u32,
         message: &[u8],
@@ -170,24 +174,37 @@ impl Udp {
 
         if let Ok(udp::BindRequest {
             tag: (),
+            machine_public_key: requested_machine,
             local_port,
         }) = udp::BindRequest::decode(message)
         {
             let local_port = u16::try_from(local_port).unwrap_or_else(|_| unreachable!());
-            let success =
-                !self.ports.contains_key(&local_port) && self.bind(sender, local_port).is_some();
-            udp::BindResponse { tag: (), success }
-                .encode_into(|bytes| response.extend_from_slice(bytes));
-        } else if let Ok(udp::BindAnyRequest { tag: () }) = udp::BindAnyRequest::decode(message) {
-            match self.bind(sender, 0) {
-                Some(local_port) => udp::BindAnyResponse::BoundAny(udp::BoundAny {
+            if machine_public_key != Some(&requested_machine) {
+                udp::BindResponse::UnknownMachine(udp::UnknownMachine { tag: () })
+            } else if !self.ports.contains_key(&local_port)
+                && self.bind(sender, local_port).is_some()
+            {
+                udp::BindResponse::Bound(udp::Bound { tag: () })
+            } else {
+                udp::BindResponse::PortInUse(udp::PortInUse { tag: () })
+            }
+            .encode_into(|bytes| response.extend_from_slice(bytes));
+        } else if let Ok(udp::BindAnyRequest {
+            tag: (),
+            machine_public_key: requested_machine,
+        }) = udp::BindAnyRequest::decode(message)
+        {
+            if machine_public_key != Some(&requested_machine) {
+                udp::BindAnyResponse::UnknownMachine(udp::UnknownMachine { tag: () })
+            } else if let Some(local_port) = self.bind(sender, 0) {
+                udp::BindAnyResponse::BoundAny(udp::BoundAny {
                     tag: (),
                     local_port: u64::from(local_port),
                 })
-                .encode_into(|bytes| response.extend_from_slice(bytes)),
-                None => udp::BindAnyResponse::NoPortAvailable(udp::NoPortAvailable { tag: () })
-                    .encode_into(|bytes| response.extend_from_slice(bytes)),
+            } else {
+                udp::BindAnyResponse::NoPortAvailable(udp::NoPortAvailable { tag: () })
             }
+            .encode_into(|bytes| response.extend_from_slice(bytes));
         } else if let Ok(udp::NextIncomingRequest { tag: () }) =
             udp::NextIncomingRequest::decode(message)
         {
@@ -662,6 +679,10 @@ mod tests {
                 u64::from(*port).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (random >> 16)
             });
 
+            // Most of the time, the machine is known and is the right one.
+            let known_machine = ((random >> 57) % 16 != 0).then_some(&[0xaa; 32]);
+            let machine = if (random >> 54) % 8 == 0 { 0xab } else { 0xaa };
+
             let operation = if step < 9500 { (random >> 40) % 9 } else { 8 };
             match operation {
                 0 => {
@@ -675,29 +696,46 @@ mod tests {
                     let mut request = Vec::new();
                     udp::BindRequest {
                         tag: (),
+                        machine_public_key: [machine; 32],
                         local_port: u64::from(chosen_port),
                     }
                     .encode_into(|bytes| request.extend_from_slice(bytes));
-                    let Ok(Some(response)) = udp.request(sender, id, &request) else {
-                        panic!()
-                    };
-                    let Ok(udp::BindResponse { tag: (), success }) =
-                        udp::BindResponse::decode(&response)
+                    let Ok(Some(response)) = udp.request(known_machine, sender, id, &request)
                     else {
                         panic!()
                     };
-                    assert_eq!(success, !model_ports.contains_key(&chosen_port));
-                    if success {
-                        model_ports.insert(chosen_port, (sender, VecDeque::new(), VecDeque::new()));
+                    match udp::BindResponse::decode(&response) {
+                        Ok(udp::BindResponse::UnknownMachine(_)) => {
+                            assert!(known_machine != Some(&[machine; 32]));
+                        }
+                        Ok(udp::BindResponse::PortInUse(_)) => {
+                            assert!(known_machine == Some(&[machine; 32]));
+                            assert!(model_ports.contains_key(&chosen_port));
+                        }
+                        Ok(udp::BindResponse::Bound(_)) => {
+                            assert!(known_machine == Some(&[machine; 32]));
+                            let previous = model_ports
+                                .insert(chosen_port, (sender, VecDeque::new(), VecDeque::new()));
+                            assert!(previous.is_none());
+                        }
+                        Err(_) => panic!(),
                     }
                 }
                 2 => {
                     let mut request = Vec::new();
-                    udp::BindAnyRequest { tag: () }
-                        .encode_into(|bytes| request.extend_from_slice(bytes));
-                    let Ok(Some(response)) = udp.request(sender, id, &request) else {
+                    udp::BindAnyRequest {
+                        tag: (),
+                        machine_public_key: [machine; 32],
+                    }
+                    .encode_into(|bytes| request.extend_from_slice(bytes));
+                    let Ok(Some(response)) = udp.request(known_machine, sender, id, &request)
+                    else {
                         panic!()
                     };
+                    if known_machine != Some(&[machine; 32]) {
+                        assert!(udp::UnknownMachine::decode(&response).is_ok());
+                        continue;
+                    }
                     let Ok(udp::BindAnyResponse::BoundAny(udp::BoundAny {
                         tag: (),
                         local_port,
@@ -827,7 +865,7 @@ mod tests {
                     let mut request = Vec::new();
                     udp::NextIncomingRequest { tag: () }
                         .encode_into(|bytes| request.extend_from_slice(bytes));
-                    assert_eq!(udp.request(sender, id, &request), Ok(None));
+                    assert_eq!(udp.request(known_machine, sender, id, &request), Ok(None));
                     model_users.entry(sender).or_default().push_back(id);
                 }
                 6 => {
@@ -838,7 +876,7 @@ mod tests {
                         local_port: u64::from(local_port),
                     }
                     .encode_into(|bytes| request.extend_from_slice(bytes));
-                    let response = udp.request(sender, id, &request);
+                    let response = udp.request(known_machine, sender, id, &request);
                     match model_ports.get_mut(&local_port) {
                         Some((owner, waiting, _)) if *owner == sender => {
                             assert_eq!(response, Ok(None));
@@ -881,7 +919,8 @@ mod tests {
                         ],
                     }
                     .encode_into(|bytes| request.extend_from_slice(bytes));
-                    let Ok(Some(response)) = udp.request(sender, id, &request) else {
+                    let Ok(Some(response)) = udp.request(known_machine, sender, id, &request)
+                    else {
                         panic!()
                     };
                     let Ok(udp::JoinIpv6MulticastResponse { tag: (), success }) =

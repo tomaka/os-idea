@@ -173,8 +173,12 @@ impl Tcp {
     ///
     /// Returns the response to this request, if it can be answered immediately. Otherwise, the
     /// response will later be returned by [`Tcp::on_ready`] or [`Tcp::notification`].
+    ///
+    /// `machine_public_key` is the public key of the machine that this program runs on, or `None` if
+    /// it isn't known, in which case it isn't possible to listen.
     pub fn request(
         &mut self,
+        machine_public_key: Option<&[u8; 32]>,
         sender: [u8; 32],
         id: u32,
         message: &[u8],
@@ -249,9 +253,20 @@ impl Tcp {
             }
         } else if let Ok(tcp::ListenRequest {
             tag: (),
+            machine_public_key: requested_machine,
             local_port,
         }) = tcp::ListenRequest::decode(message)
         {
+            if machine_public_key != Some(&requested_machine) {
+                tcp::ListenResponse::ListenFailure(tcp::ListenFailure {
+                    tag: (),
+                    reason: tcp::ListenFailureReason::UnknownMachine(tcp::UnknownMachine {
+                        tag: (),
+                    }),
+                })
+                .encode_into(|bytes| response.extend_from_slice(bytes));
+                return Ok(Some(response));
+            }
             let mut local = SockAddrIn6 {
                 family: AF_INET6,
                 port: u16::try_from(local_port)
@@ -909,6 +924,7 @@ mod tests {
         let mut num_lost = 0u32;
         let mut num_accepted = 0u32;
         let mut num_ports_in_use = 0u32;
+        let mut num_unknown_machines = 0u32;
         let mut num_too_many_sockets = 0u32;
 
         // State of the xorshift random number generator.
@@ -987,7 +1003,7 @@ mod tests {
                         remote_port: u64::from(port),
                     }
                     .encode_into(|bytes| message.extend_from_slice(bytes));
-                    let response = match tcp.request(sender, id, &message) {
+                    let response = match tcp.request(Some(&[0xaa; 32]), sender, id, &message) {
                         Ok(Some(response)) => response,
                         Ok(None) => {
                             // Connecting to the loopback interface is immediate.
@@ -1053,7 +1069,10 @@ mod tests {
                         connection: tcp::Connection(connection_id),
                     }
                     .encode_into(|bytes| message.extend_from_slice(bytes));
-                    match (tcp.request(sender, id, &message), &mut entry) {
+                    match (
+                        tcp.request(Some(&[0xaa; 32]), sender, id, &message),
+                        &mut entry,
+                    ) {
                         (Ok(None), Some(connection)) => connection.receive_requests.push_back(id),
                         (Ok(Some(response)), None) => {
                             assert!(tcp::ConnectionLost::decode(&response).is_ok());
@@ -1070,7 +1089,10 @@ mod tests {
                         data: &data,
                     }
                     .encode_into(|bytes| message.extend_from_slice(bytes));
-                    match (tcp.request(sender, id, &message), &mut entry) {
+                    match (
+                        tcp.request(Some(&[0xaa; 32]), sender, id, &message),
+                        &mut entry,
+                    ) {
                         (Ok(None), Some(connection)) => {
                             assert!(!connection.finished);
                             connection.send_requests.push_back(id);
@@ -1180,17 +1202,23 @@ mod tests {
                         .map(|(_, port)| *port)
                         .find(|_| (random >> 50) % 4 == 0)
                         .unwrap_or(0);
+                    // Most of the time, the machine is the right one.
+                    let machine = if (random >> 54) % 8 == 0 { 0xab } else { 0xaa };
+                    let known_machine = ((random >> 57) % 16 != 0).then_some(&[0xaa; 32]);
                     tcp::ListenRequest {
                         tag: (),
+                        machine_public_key: [machine; 32],
                         local_port: u64::from(port),
                     }
                     .encode_into(|bytes| message.extend_from_slice(bytes));
-                    let Ok(Some(response)) = tcp.request(sender, id, &message) else {
+                    let Ok(Some(response)) = tcp.request(known_machine, sender, id, &message)
+                    else {
                         panic!()
                     };
                     match tcp::ListenResponse::decode(&response) {
                         Ok(tcp::ListenResponse::Listening(listening)) => {
                             assert!(port == 0 && !has_max_sockets);
+                            assert_eq!(known_machine, Some(&[machine; 32]));
                             let port = u16::try_from(listening.local_port)
                                 .unwrap_or_else(|_| unreachable!());
                             let previous =
@@ -1198,6 +1226,10 @@ mod tests {
                             assert!(previous.is_none());
                         }
                         Ok(tcp::ListenResponse::ListenFailure(failure)) => match failure.reason {
+                            tcp::ListenFailureReason::UnknownMachine(_) => {
+                                assert!(known_machine != Some(&[machine; 32]));
+                                num_unknown_machines += 1;
+                            }
                             tcp::ListenFailureReason::PortInUse(_) => {
                                 assert!(port != 0 && !has_max_sockets);
                                 num_ports_in_use += 1;
@@ -1217,7 +1249,7 @@ mod tests {
                     }
                     .encode_into(|bytes| message.extend_from_slice(bytes));
                     match (
-                        tcp.request(sender, id, &message),
+                        tcp.request(Some(&[0xaa; 32]), sender, id, &message),
                         model_listeners.get_mut(&(sender, local_port)),
                     ) {
                         (Ok(None), Some(listener)) => listener.accept_requests.push_back(id),
@@ -1448,6 +1480,7 @@ mod tests {
         }
 
         assert!(num_received > 100 && num_sent > 100 && num_ends > 10 && num_lost > 10);
+        assert!(num_unknown_machines > 5);
         assert!(num_accepted > 20 && num_ports_in_use > 5 && num_too_many_sockets > 5);
     }
 }

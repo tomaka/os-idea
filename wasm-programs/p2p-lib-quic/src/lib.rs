@@ -13,6 +13,9 @@
 //! RFC 7250. Connecting to an endpoint that authenticates with a X.509 certificate, such as a
 //! typical HTTP/3 server, isn't supported.
 //!
+//! This library never has access to the private key of the local endpoint. It instead asks the user
+//! to sign a message once per connection, by generating an [`Event::SignatureNeeded`].
+//!
 //! # Usage
 //!
 //! Create an [`Endpoint`] with [`Endpoint::new`]. An [`Endpoint`] corresponds to one UDP socket,
@@ -24,9 +27,11 @@
 //! - Call [`Endpoint::inject_datagram`] whenever a UDP datagram is received.
 //! - Call [`Endpoint::next_datagram`] and send the datagrams that it returns, until it returns
 //!   [`NextDatagram::Idle`]. This must be done after [`Endpoint::connect`],
-//!   [`Endpoint::connection_mut`], or [`Endpoint::inject_datagram`] has been called, and when
-//!   the time indicated by [`NextDatagram::Idle`] is reached.
+//!   [`Endpoint::connection_mut`], [`Endpoint::inject_datagram`], or
+//!   [`Endpoint::inject_signature`] has been called, and when the time indicated by
+//!   [`NextDatagram::Idle`] is reached.
 //! - Call [`Endpoint::next_event`] until it returns `None`, in order to know what happened.
+//! - Call [`Endpoint::inject_signature`] in response to each [`Event::SignatureNeeded`].
 //!
 //! Connections and streams are designated by [`ConnectionId`]s and [`StreamId`]s. Use
 //! [`Endpoint::connection_mut`] in order to interact with a connection. The operations that
@@ -73,8 +78,9 @@ const LOCAL_CID_LEN: usize = 8;
 /// Configuration of an [`Endpoint`].
 #[derive(Clone)]
 pub struct Config {
-    /// Ed25519 private key that identifies the local endpoint towards the other endpoints.
-    pub private_key: [u8; 32],
+    /// Ed25519 public key that identifies the local endpoint towards the other endpoints. The user
+    /// must be able to sign messages with the corresponding private key.
+    pub public_key: [u8; 32],
     /// Seed of the random number generator of the endpoint. Must be unpredictable, and must be
     /// different every time an endpoint is created.
     pub randomness_seed: [u8; 32],
@@ -119,8 +125,9 @@ pub struct Config {
 
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The private key and the seed are left out, as they must remain secret.
+        // The seed is left out, as it must remain secret.
         f.debug_struct("Config")
+            .field("public_key", &self.public_key)
             .field("protocols", &self.protocols)
             .field("accept_incoming", &self.accept_incoming)
             .field(
@@ -191,10 +198,23 @@ pub enum EcnCodepoint {
 /// Event that happened on an [`Endpoint`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// The handshake of a connection can't continue until the user signs a message with the private
+    /// key that corresponds to [`Config::public_key`], then calls [`Endpoint::inject_signature`].
+    ///
+    /// This can take some time, but the handshake fails if it takes too long. Generated at most once
+    /// per connection. The connection might be one that has been initiated by a remote and that no
+    /// other event has reported yet.
+    SignatureNeeded {
+        /// Connection in question.
+        connection: ConnectionId,
+        /// Message to sign.
+        message: Vec<u8>,
+    },
     /// The handshake of a connection has finished. The remote is now authenticated, and streams
     /// can be opened.
     ///
-    /// If `incoming` is `true`, this is the first time that the [`ConnectionId`] is reported.
+    /// If `incoming` is `true`, no event has reported the [`ConnectionId`] before, except for
+    /// [`Event::SignatureNeeded`].
     Connected {
         /// Connection in question.
         connection: ConnectionId,
@@ -492,12 +512,10 @@ impl Endpoint {
         })
     }
 
-    /// Returns the Ed25519 public key of the local endpoint, which corresponds to
-    /// [`Config::private_key`].
-    pub fn public_key(&self) -> [u8; 32] {
-        ed25519_dalek::SigningKey::from_bytes(&self.config.private_key)
-            .verifying_key()
-            .to_bytes()
+    /// Returns the value of [`Config::public_key`].
+    #[inline]
+    pub fn public_key(&self) -> &[u8; 32] {
+        &self.config.public_key
     }
 
     /// Starts connecting to the endpoint at the given address.
@@ -841,6 +859,19 @@ impl Endpoint {
         }
     }
 
+    /// Must be called after an [`Event::SignatureNeeded`] has been generated. `signature` is the
+    /// Ed25519 signature, as defined in RFC 8032, of the message found in the event.
+    ///
+    /// Has no effect if the connection has been closed in the meantime, or if it isn't waiting for a
+    /// signature. If the signature is invalid, the remote refuses the connection.
+    pub fn inject_signature(&mut self, now: Duration, id: ConnectionId, signature: &[u8; 64]) {
+        let Some(entry) = self.connections.get_mut(&id) else {
+            return;
+        };
+        entry.connection.inject_signature(now, signature);
+        self.update_connection(id, true, true);
+    }
+
     /// Returns the next UDP datagram to send, or the time when the endpoint must be woken up
     /// if there is nothing to send.
     ///
@@ -913,6 +944,12 @@ impl Endpoint {
                 // Incoming connections are reported to the user once their handshake is
                 // finished.
                 Event::Connected { .. } => entry.visible = true,
+                // Incoming connections aren't visible at this point.
+                Event::SignatureNeeded { .. } => {
+                    if !entry.connection.is_alive() {
+                        continue;
+                    }
+                }
                 Event::ConnectionClosed { .. } => {
                     if !core::mem::replace(&mut entry.visible, false) {
                         continue;

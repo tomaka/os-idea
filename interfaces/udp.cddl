@@ -14,26 +14,46 @@ message =
     [ next-incoming-on-port-request, next-incoming-on-port-response ] /
     [ join-ipv6-multicast-request, join-ipv6-multicast-response ]
 
-; Reserves the given local port for the sender, for both IPv4 and IPv6. Once bound, the port is
-; owned by the sender until it is unbound or the sender terminates.
+; Reserves the given port of the given machine for the sender, for both IPv4 and IPv6. Once bound, the
+; port is owned by the sender until it is unbound or the sender terminates.
+;
+; The other messages only contain the number of the port. If the handler supports multiple machines, a
+; program can't bind the same port number of two different machines.
 bind-request = [
     tag: 0,
+    ; Public key of the machine that the port belongs to, as returned by the `machine-id-public`
+    ; interface.
+    machine-public-key: bytes .size 32,
     local-port: 1..65535,
 ]
 
-bind-response = [
+bind-response = bound / port-in-use / unknown-machine
+
+; The port is now bound.
+bound = [
     tag: 1,
-    ; `true` if the port is now bound. `false` if it is already in use, by this sender or by
-    ; anyone else.
-    success: bool,
 ]
 
-; Reserves a local port chosen by the handler, for both IPv4 and IPv6. See `bind-request`.
+; The port is already in use, by this sender or by anyone else.
+port-in-use = [
+    tag: 13,
+]
+
+; The handler can't bind the ports of the machine that has the given public key. It typically only
+; supports the machine that it runs on.
+unknown-machine = [
+    tag: 14,
+]
+
+; Reserves a port of the given machine chosen by the handler, for both IPv4 and IPv6. See
+; `bind-request`.
 bind-any-request = [
     tag: 2,
+    ; See `bind-request`.
+    machine-public-key: bytes .size 32,
 ]
 
-bind-any-response = bound-any / no-port-available
+bind-any-response = bound-any / no-port-available / unknown-machine
 
 ; The port that is now owned by the sender.
 bound-any = [

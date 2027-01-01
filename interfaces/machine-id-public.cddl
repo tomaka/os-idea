@@ -1,0 +1,23 @@
+; Identifies the machine that the program currently runs on.
+;
+; Most programs use this interface in order to indicate to other interfaces which machine to use.
+;
+; A machine is identified by an Ed25519 key pair, whose public key can be shared with anyone. This
+; interface doesn't make it possible to use the private key. See the `machine-id-private-public`
+; interface for this.
+;
+; Every message and every response starts with a tag that identifies its type. This tag is the
+; xxHash64, with a seed of 0, of its name in this document.
+
+message = [ public-key-request, public-key-response ]
+
+; Asks for the public key of the machine.
+public-key-request = [
+    tag: 0x5c87818bb12cf11c,
+]
+
+public-key-response = [
+    tag: 0x8aa07a47d39ed771,
+    ; Ed25519 public key. Never changes for as long as the handler of this interface is running.
+    public-key: bytes .size 32,
+]

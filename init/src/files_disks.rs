@@ -262,15 +262,27 @@ impl FilesDisks {
     /// later be returned by one of the other functions.
     pub fn request(
         &mut self,
+        machine_public_key: Option<&[u8; 32]>,
         sender: [u8; 32],
         id: u32,
         message: Vec<u8>,
     ) -> Result<Vec<Response>, InvalidMessage> {
         if let Ok(files_disks::ListDisksRequest {
             tag: (),
+            machine_public_key: requested_machine,
             known_version,
         }) = files_disks::ListDisksRequest::decode(&message)
         {
+            if machine_public_key != Some(&requested_machine) {
+                let mut response = Vec::new();
+                files_disks::UnknownMachine { tag: () }
+                    .encode_into(|bytes| response.extend_from_slice(bytes));
+                return Ok(Vec::from([Response {
+                    requester: sender,
+                    id,
+                    message: response,
+                }]));
+            }
             if let Some(known_version) = known_version
                 && known_version == self.version
             {
@@ -645,7 +657,7 @@ impl FilesDisks {
     /// Builds the response to `list-disks-request`.
     fn encode_list(&self) -> Vec<u8> {
         let mut message = Vec::new();
-        files_disks::ListDisksResponse {
+        files_disks::DisksList {
             tag: (),
             version: self.version,
             disks: self

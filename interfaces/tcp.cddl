@@ -97,10 +97,13 @@ other-failure = [
 
 ; # Accepting
 
-; Starts listening on the given local port, for both IPv4 and IPv6, which makes it possible for remote
-; machines to open connections to it. The port is owned by the sender until it stops listening.
+; Starts listening on the given port of the given machine, for both IPv4 and IPv6, which makes it
+; possible for other machines to open connections to it. The port is owned by the sender until it stops
+; listening.
 listen-request = [
     tag: 0xa282bd8b35cbcfad,
+    ; Public key of the machine to listen on, as returned by the `machine-id-public` interface.
+    machine-public-key: bytes .size 32,
     ; If 0, the handler chooses a port that isn't in use.
     local-port: 0..65535,
 ]
@@ -118,7 +121,13 @@ listen-failure = [
     reason: listen-failure-reason,
 ]
 
-listen-failure-reason = port-in-use / other-failure
+listen-failure-reason = unknown-machine / port-in-use / other-failure
+
+; The handler can't listen on the machine that has the given public key. It typically only supports the
+; machine that it runs on.
+unknown-machine = [
+    tag: 0x9980714f87b7dad6,
+]
 
 ; The port is already in use, by this sender or by anyone else. If the handler had to choose the port,
 ; all of them are in use.

@@ -1,4 +1,7 @@
-; Gives access to the disks of the machine, and to the files that they contain.
+; Gives access to the disks of a machine, and to the files that they contain.
+;
+; The machine is chosen when asking for the list of disks. The other messages use the identifiers found
+; in this list, which are never the same for two different machines.
 ;
 ; Any number of programs can use this interface. All of them see the same disks and the same files.
 ; The filesystem that the system has started from is in the list of disks, but its content can't be
@@ -139,13 +142,24 @@ other-failure = [
 ; that response. No change can be missed.
 list-disks-request = [
     tag: 0x4ab85af2cf111303,
+    ; Public key of the machine that the disks are connected to, as returned by the `machine-id-public`
+    ; interface.
+    machine-public-key: bytes .size 32,
     ; If `nil`, the request is answered immediately. Otherwise, it is answered as soon as the
     ; version of the list is different from this value, which might already be the case.
     known-version: uint / nil,
 ]
 
-list-disks-response = [
-    tag: 0x77915843aa631135,
+list-disks-response = disks-list / unknown-machine
+
+; The handler doesn't have access to the disks of the machine that has the given public key. It typically
+; only supports the machine that it runs on.
+unknown-machine = [
+    tag: 0x9980714f87b7dad6,
+]
+
+disks-list = [
+    tag: 0x1da687831046fe87,
     ; Changes every time that something in the list changes.
     version: uint,
     ; In the order in which they have been connected. A disk only appears once its content has been

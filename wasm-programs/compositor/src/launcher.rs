@@ -5,13 +5,14 @@
 //! The programs that are started only have access to the following interfaces:
 //!
 //! - `input` and `vulkan`, which are handled by the compositor.
+//! - `machine-id-public`, which is handled by the same program as for the compositor.
 //! - `random`, `realtime-clock`, `tcp`, `test`, `timer`, and `udp`, which are handled by the system.
 //!
 //! Starting a program that uses any other interface fails.
 
 use crate::{
-    PendingRequest, PendingRequests, executor, fatal_error, input, random, realtime_clock, tcp,
-    test, timer, udp, vulkan,
+    PendingRequest, PendingRequests, executor, fatal_error, input, machine_id_public, random,
+    realtime_clock, tcp, test, timer, udp, vulkan,
 };
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
@@ -21,6 +22,9 @@ pub struct Launcher {
     programs: Vec<Program>,
     /// Public key of the system. `None` until it is known.
     system: Option<[u8; 32]>,
+    /// Public key of the handler of the `machine-id-public` interface. `None` until it is known, or
+    /// if it has terminated.
+    machine_id_handler: Option<[u8; 32]>,
     /// Programs to start, and number of the frame that must be drawn beforehand.
     waiting: Vec<(usize, u64)>,
 }
@@ -67,9 +71,16 @@ impl Launcher {
             },
         );
 
+        // Similarly, only the sender of the response matters.
+        machine_id_public::emit_public_key_request_with_id(
+            requests.insert(PendingRequest::MachineIdHandlerPublicKey),
+            &machine_id_public::PublicKeyRequest { tag: () },
+        );
+
         Launcher {
             programs,
             system: None,
+            machine_id_handler: None,
             waiting: Vec::new(),
         }
     }
@@ -87,6 +98,13 @@ impl Launcher {
     #[inline]
     pub fn on_system_public_key(&mut self, system: [u8; 32]) {
         self.system = Some(system);
+    }
+
+    /// Must be called with the public key of the sender of the response to
+    /// [`PendingRequest::MachineIdHandlerPublicKey`].
+    #[inline]
+    pub fn on_machine_id_handler_public_key(&mut self, handler: [u8; 32]) {
+        self.machine_id_handler = Some(handler);
     }
 
     /// Returns `true` if a program passed to [`Launcher::start_after_frame`] hasn't been started yet.
@@ -109,26 +127,31 @@ impl Launcher {
     ///
     /// Panics if a program passed to [`Launcher::start_after_frame`] doesn't exist.
     pub fn on_frame_finished(&mut self, frame: u64, requests: &mut PendingRequests) {
-        // The system answers the first request long before the user can click on anything. If that
-        // isn't the case, the programs are started after a later frame.
+        // The system and the handler of `machine-id-public` answer the first requests long before the
+        // user can click on anything. If that isn't the case for the system, the programs are started
+        // after a later frame.
         let Some(system) = self.system else { return };
         for (program, _) in self.waiting.extract_if(.., |(_, after)| *after <= frame) {
+            let mut interfaces = BTreeMap::from([
+                // `nil` designates the compositor.
+                (input::HASH, None),
+                (random::HASH, Some(system)),
+                (realtime_clock::HASH, Some(system)),
+                (tcp::HASH, Some(system)),
+                (test::HASH, Some(system)),
+                (timer::HASH, Some(system)),
+                (udp::HASH, Some(system)),
+                (vulkan::HASH, None),
+            ]);
+            if let Some(handler) = self.machine_id_handler {
+                interfaces.insert(machine_id_public::HASH, Some(handler));
+            }
             executor::emit_start_request_with_id(
                 requests.insert(PendingRequest::StartProgram(program)),
                 &executor::StartRequest {
                     tag: (),
                     hash: self.programs[program].hash,
-                    interfaces: executor::Interfaces(BTreeMap::from([
-                        // `nil` designates the compositor.
-                        (input::HASH, None),
-                        (random::HASH, Some(system)),
-                        (realtime_clock::HASH, Some(system)),
-                        (tcp::HASH, Some(system)),
-                        (test::HASH, Some(system)),
-                        (timer::HASH, Some(system)),
-                        (udp::HASH, Some(system)),
-                        (vulkan::HASH, None),
-                    ])),
+                    interfaces: executor::Interfaces(interfaces),
                 },
             );
         }
@@ -146,8 +169,12 @@ impl Launcher {
             Ok(executor::StartResponse::InvalidProgram(_)) => "invalid program",
             Ok(executor::StartResponse::OutOfMemory(_)) => "not enough memory",
             Ok(executor::StartResponse::InterfaceNotBound(_)) => "forbidden interface",
-            // The system always sends valid responses, and implements all the interfaces.
-            Ok(executor::StartResponse::InvalidInterfaceHandler(_)) | Err(_) => unreachable!(),
+            // The system implements all the interfaces except for `machine-id-public`.
+            Ok(executor::StartResponse::InvalidInterfaceHandler(_)) => {
+                "the handler of `machine-id-public` has terminated"
+            }
+            // The system always sends valid responses.
+            Err(_) => unreachable!(),
         };
         Err(format!(
             "{} can't start: {reason}",

@@ -9,6 +9,7 @@ members = [
     "http3-test",
     "legacy-files-to-persistent-storage",
     "libvulkan",
+    "machine-id",
     "p2p-bin",
     "p2p-lib",
     "p2p-lib-mdns",

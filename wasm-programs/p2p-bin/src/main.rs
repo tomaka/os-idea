@@ -1,24 +1,21 @@
 // Copyright 2026  Pierre Krieger
 
-//! Peer-to-peer server. Handles the `p2p-server` interface, by running nodes of the peer-to-peer
+//! Peer-to-peer server. Handles the `p2p-server` interface, by running a node of the peer-to-peer
 //! network of `p2p-lib` on top of the `udp` interface. Never terminates.
 //!
 //! Also handles the `content-address-fetch` interface, by downloading the payloads from the network
 //! in the same way as the blobs of the `p2p-server` interface.
 //!
-//! The program doesn't run any node until it is asked to, and can run any number of nodes at the
-//! same time. Each node has its own private key and UDP port, and is shut down when the program that
-//! has asked for it terminates.
+//! The program doesn't run any node until it is asked to, and the node is shut down when the program
+//! that has asked for it terminates. The node is identified by the public key of the machine, and
+//! there is consequently never more than one. The private key is never known by this program, which
+//! instead uses the `machine-id-private-public` interface in order to sign messages.
 //!
-//! Blobs are downloaded through all the nodes at the same time, as the nodes don't necessarily know
-//! the same part of the network. Each part of a blob comes from the first node that obtains it.
-//! Similarly, blobs are provided through all the nodes.
-//!
-//! The blobs that are downloaded are never entirely in memory. The nodes stop downloading when the
+//! The blobs that are downloaded are never entirely in memory. The node stops downloading when the
 //! program that has asked for the blob is too far behind.
 //!
-//! The nodes are announced on the local network with multicast DNS, and are told about the nodes of
-//! the other machines of the local network, as explained in `p2p-lib-mdns`. The nodes work without
+//! The node is announced on the local network with multicast DNS, and is told about the nodes of
+//! the other machines of the local network, as explained in `p2p-lib-mdns`. The node works without
 //! it if the UDP port of multicast DNS is already in use or if the machine isn't connected to any network.
 //!
 //! The program waits for requests, for UDP datagrams, and for timers at the same time. It thus
@@ -44,6 +41,7 @@ interface_bindings::interface_bindings_definitions_only!(
     "../../interfaces/content-address-fetch.cddl"
 );
 interface_bindings::interface_bindings_definitions_only!("../../interfaces/p2p-server.cddl");
+interface_bindings::interface_bindings!("../../interfaces/machine-id-private-public.cddl");
 interface_bindings::interface_bindings!("../../interfaces/random.cddl");
 interface_bindings::interface_bindings!("../../interfaces/realtime-clock.cddl");
 interface_bindings::interface_bindings!("../../interfaces/timer.cddl");
@@ -60,6 +58,8 @@ enum PendingRequest {
         node: StartingNode,
         randomness_seed: [u8; 32],
     },
+    /// `sign` request, for the node that listens on the given port.
+    Sign { local_port: u64 },
     /// `next-incoming-on-port` request, for the node that listens on the given port.
     NextIncoming { local_port: u64 },
     /// `wake-up-in` request, for the node that listens on the given port.
@@ -80,7 +80,6 @@ struct StartingNode {
     requester: [u8; 32],
     /// Identifier of the request of `requester`, which must be answered.
     requester_id: u32,
-    private_key: [u8; 32],
     /// UDP port to listen on. Always between 1 and 65535.
     local_port: u64,
     bootstrap_nodes: Vec<p2p_lib::NodeAddress>,
@@ -134,7 +133,9 @@ struct RunningNode {
     node: p2p_lib::Node,
     /// Public key of the program that has asked for the node to be started.
     requester: [u8; 32],
-    private_key: [u8; 32],
+    /// Identifiers of the `sign` requests that haven't been answered yet, and what to pass to the
+    /// node alongside with each signature.
+    signatures: BTreeMap<u32, p2p_lib::SignatureId>,
     /// Identifier of the `next-incoming-on-port` request that hasn't been answered yet.
     next_incoming: u32,
     /// Identifier of the latest `wake-up-in` request, and moment when it is answered, if it
@@ -143,12 +144,26 @@ struct RunningNode {
 }
 
 fn main() {
+    // Answered immediately. This is also the public key of all the nodes.
+    machine_id_private_public::emit_public_key_request_with_id(
+        0,
+        &machine_id_private_public::PublicKeyRequest { tag: () },
+    );
+    let Ok(Ok(machine_id_private_public::PublicKeyResponse {
+        tag: (),
+        public_key: machine_public_key,
+    })) = kernel_bindings::next_response(0)
+        .as_deref()
+        .map(machine_id_private_public::PublicKeyResponse::decode)
+    else {
+        panic!("no valid response from the handler of `machine-id-private-public`")
+    };
+
     // All the moments passed to the nodes are measured since this one.
     let start = Instant::now();
-    // Nodes that are running. The keys are the UDP ports that they listen on.
+    // Nodes that are running. The keys are the UDP ports that they listen on. Never contains more
+    // than one element.
     let mut nodes = BTreeMap::<u64, RunningNode>::new();
-    // Private keys of all the nodes, either starting or running.
-    let mut private_keys = BTreeSet::<[u8; 32]>::new();
     // The keys are the identifiers of the requests.
     let mut pending_requests = BTreeMap::<u32, PendingRequest>::new();
 
@@ -172,6 +187,7 @@ fn main() {
         insert_request(&mut pending_requests, PendingRequest::MdnsBind),
         &udp::BindRequest {
             tag: (),
+            machine_public_key,
             local_port: mdns_port,
         },
     );
@@ -307,6 +323,23 @@ fn main() {
                             &mut nodes_to_poll,
                         );
                     }
+                    p2p_lib::Output::Sign {
+                        id: signature_id,
+                        message,
+                    } => {
+                        let request_id = insert_request(
+                            &mut pending_requests,
+                            PendingRequest::Sign { local_port },
+                        );
+                        node.signatures.insert(request_id, signature_id);
+                        machine_id_private_public::emit_sign_request_with_id(
+                            request_id,
+                            &machine_id_private_public::SignRequest {
+                                tag: (),
+                                message: &message,
+                            },
+                        );
+                    }
                     p2p_lib::Output::Idle { wake_up } => break (node, wake_up),
                 }
             };
@@ -336,7 +369,8 @@ fn main() {
 
         let message = kernel_bindings::next_message();
 
-        let request = match message.kind {
+        // `request_id` is the identifier that `request` was sent with.
+        let (request_id, request) = match message.kind {
             kernel_bindings::DeliveryKind::Request { interface, id }
                 if interface == p2p_server::HASH || interface == content_address_fetch::HASH =>
             {
@@ -425,12 +459,22 @@ fn main() {
                 let Ok(request) = p2p_server::StartNodeRequest::decode(&message.content) else {
                     continue;
                 };
-                if !private_keys.insert(request.private_key) {
+                // All the nodes would have the same public key, as it is the one of the machine.
+                if !nodes.is_empty()
+                    || pending_requests.values().any(|request| {
+                        matches!(
+                            request,
+                            PendingRequest::Bind(_)
+                                | PendingRequest::RandomnessSeed(_)
+                                | PendingRequest::RealtimeNow { .. }
+                        )
+                    })
+                {
                     respond_start_node(
                         &message.sender_public_key,
                         id,
-                        p2p_server::StartNodeResponse::PrivateKeyAlreadyUsed(
-                            p2p_server::PrivateKeyAlreadyUsed { tag: () },
+                        p2p_server::StartNodeResponse::NodeAlreadyRunning(
+                            p2p_server::NodeAlreadyRunning { tag: () },
                         ),
                     );
                     continue;
@@ -440,7 +484,6 @@ fn main() {
                     PendingRequest::Bind(StartingNode {
                         requester: message.sender_public_key,
                         requester_id: id,
-                        private_key: request.private_key,
                         local_port: request.udp_listening_port,
                         bootstrap_nodes: request
                             .bootstrap_nodes
@@ -469,6 +512,7 @@ fn main() {
                     request_id,
                     &udp::BindRequest {
                         tag: (),
+                        machine_public_key,
                         local_port: request.udp_listening_port,
                     },
                 );
@@ -584,6 +628,13 @@ fn main() {
                     {
                         continue;
                     }
+                    PendingRequest::Sign { local_port }
+                        if nodes
+                            .get(local_port)
+                            .is_none_or(|node| !node.signatures.contains_key(&id)) =>
+                    {
+                        continue;
+                    }
                     PendingRequest::MdnsWakeUp
                         if mdns_wake_up.is_none_or(|(latest_id, _)| latest_id != id) =>
                     {
@@ -591,7 +642,7 @@ fn main() {
                     }
                     _ => {}
                 }
-                request
+                (id, request)
             }
             kernel_bindings::DeliveryKind::HandlerTerminated { .. } => {
                 panic!("the handler of an interface has terminated")
@@ -603,7 +654,6 @@ fn main() {
                     if node.requester != message.sender_public_key {
                         return true;
                     }
-                    private_keys.remove(&node.private_key);
                     mdns.remove_node(&node.node.id().0);
                     udp::emit_unbind_notification(&udp::UnbindNotification {
                         tag: (),
@@ -651,13 +701,12 @@ fn main() {
         // send valid responses.
         match request {
             PendingRequest::Bind(node) => {
-                let Ok(udp::BindResponse { tag: (), success }) =
-                    udp::BindResponse::decode(&message.content)
-                else {
+                let Ok(response) = udp::BindResponse::decode(&message.content) else {
                     unreachable!()
                 };
-                if !success {
-                    private_keys.remove(&node.private_key);
+                // TODO: if the machine is unknown, the program that has asked for the node is told that
+                // the port is occupied
+                if !matches!(response, udp::BindResponse::Bound(_)) {
                     respond_start_node(
                         &node.requester,
                         node.requester_id,
@@ -711,7 +760,6 @@ fn main() {
                     unreachable!()
                 };
                 if node.cancelled {
-                    private_keys.remove(&node.private_key);
                     udp::emit_unbind_notification(&udp::UnbindNotification {
                         tag: (),
                         local_port: node.local_port,
@@ -734,7 +782,7 @@ fn main() {
                 let mut p2p_node = p2p_lib::Node::new(
                     start.elapsed(),
                     p2p_lib::Config {
-                        private_key: node.private_key,
+                        public_key: machine_public_key,
                         randomness_seed,
                         // Arbitrary value. Changing it creates a different network.
                         network_id: *b"redshirt peer-to-peer network v1",
@@ -773,7 +821,7 @@ fn main() {
                     RunningNode {
                         node: p2p_node,
                         requester: node.requester,
-                        private_key: node.private_key,
+                        signatures: BTreeMap::new(),
                         next_incoming: request_id,
                         wake_up: None,
                     },
@@ -784,6 +832,23 @@ fn main() {
                     p2p_server::StartNodeResponse::NodeStarted(p2p_server::NodeStarted { tag: () }),
                 );
                 nodes_to_poll.insert(node.local_port);
+            }
+            PendingRequest::Sign { local_port } => {
+                let Ok(machine_id_private_public::SignResponse { tag: (), signature }) =
+                    machine_id_private_public::SignResponse::decode(&message.content)
+                else {
+                    unreachable!()
+                };
+                let Some((node, signature_id)) = nodes.get_mut(&local_port).and_then(|node| {
+                    let signature_id = node.signatures.remove(&request_id)?;
+                    Some((node, signature_id))
+                }) else {
+                    // Checked above.
+                    unreachable!()
+                };
+                node.node
+                    .inject_signature(start.elapsed(), signature_id, &signature);
+                nodes_to_poll.insert(local_port);
             }
             PendingRequest::NextIncoming { local_port } => {
                 // The ports are at most 65535, as otherwise the decoding fails.
@@ -848,12 +913,10 @@ fn main() {
                 nodes_to_poll.insert(local_port);
             }
             PendingRequest::MdnsBind => {
-                let Ok(udp::BindResponse { tag: (), success }) =
-                    udp::BindResponse::decode(&message.content)
-                else {
+                let Ok(response) = udp::BindResponse::decode(&message.content) else {
                     unreachable!()
                 };
-                if success {
+                if let udp::BindResponse::Bound(_) = response {
                     udp::emit_join_ipv6_multicast_request_with_id(
                         insert_request(&mut pending_requests, PendingRequest::MdnsJoin),
                         &udp::JoinIpv6MulticastRequest {

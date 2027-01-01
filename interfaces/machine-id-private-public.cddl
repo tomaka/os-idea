@@ -1,0 +1,76 @@
+; Identifies the machine that the program currently runs on, and lets the program act on behalf of
+; this machine.
+;
+; A machine is identified by an Ed25519 key pair. The handler of this interface is the only one that
+; knows the private key, which can't be obtained through this interface. The public key can be shared
+; with anyone.
+;
+; The handler signs any message that it is asked to, as it can't know what the messages mean. A program
+; that has access to this interface can consequently impersonate the machine, including towards the
+; other machines of the peer-to-peer network, for as long as it has access to this interface. Only
+; programs that are trusted to do so must be given access to it. The other ones must use the
+; `machine-id-public` interface instead, which only gives access to the public key.
+;
+; All the programs that have access to this interface use the same key pair. In order for a signature
+; made for one purpose to never be valid for another one, the messages to sign should start with a
+; string that is unique to what they are used for.
+;
+; Every message and every response starts with a tag that identifies its type. This tag is the
+; xxHash64, with a seed of 0, of its name in this document.
+
+message =
+    [ public-key-request, public-key-response ] /
+    [ sign-request, sign-response ] /
+    [ diffie-hellman-request, diffie-hellman-response ]
+
+; Asks for the public key of the machine.
+public-key-request = [
+    tag: 0x5c87818bb12cf11c,
+]
+
+public-key-response = [
+    tag: 0x8aa07a47d39ed771,
+    ; Ed25519 public key. Never changes for as long as the handler of this interface is running.
+    public-key: bytes .size 32,
+]
+
+; Asks to sign a message with the private key of the machine.
+sign-request = [
+    tag: 0x0ff4e76d8cb15a6d,
+    message: bytes,
+]
+
+sign-response = [
+    tag: 0xeffd5a697d74911e,
+    ; Ed25519 signature of the message, as defined in RFC 8032. This is the variant without any context
+    ; or prior hashing.
+    signature: bytes .size 64,
+]
+
+; Calculates a secret that only the machine and the owner of another key pair can know, using the
+; X25519 function defined in RFC 7748.
+;
+; The X25519 key pair of the machine is derived from its Ed25519 key pair. In order to calculate the
+; same secret, the owner of the other key pair must use its own X25519 private key, and the public key
+; of the machine converted to X25519 with the birational map found in section 4.1 of RFC 7748.
+diffie-hellman-request = [
+    tag: 0xa1da3838303446c5,
+    ; X25519 public key of the other key pair. An Ed25519 public key, such as the one of another
+    ; machine, must first be converted as explained above.
+    public-key: bytes .size 32,
+]
+
+diffie-hellman-response = shared-secret-response / invalid-public-key-response
+
+shared-secret-response = [
+    tag: 0x0e2e466c09e28eb0,
+    ; Output of the X25519 function. It isn't uniformly random, and must be passed through a key
+    ; derivation function before being used as a key. It is always the same for the same two key pairs.
+    shared-secret: bytes .size 32,
+]
+
+; The public key has a small order. The secret would be the same no matter the private key, and thus
+; wouldn't be secret.
+invalid-public-key-response = [
+    tag: 0x7e83822806bff7c3,
+]
