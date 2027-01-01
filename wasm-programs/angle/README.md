@@ -15,6 +15,8 @@ a Redshirt program to use the GPU.
 Requirements: CMake, Ninja, and version 29 or more recent of the
 [wasi-sdk](https://github.com/WebAssembly/wasi-sdk). `WASI_SDK_PATH` must point to the latter.
 
+All the commands and paths below are relative to the `wasm-programs` directory.
+
 ```sh
 angle/prepare.sh                   # Downloads and patches ANGLE into `target/angle/src`.
 cmake -S angle -B target/angle/build -G Ninja -DCMAKE_BUILD_TYPE=Release \

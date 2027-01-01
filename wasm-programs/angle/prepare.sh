@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Prepares a copy of ANGLE that compiles for the `wasm32-wasip1-threads` target, used by Redshirt.
 #
-# Usage: angle/prepare.sh [destination]
+# Usage: wasm-programs/angle/prepare.sh [destination]
 #
-# Downloads ANGLE at the commit found in `angle/COMMIT` into the destination (by default
-# `target/angle/src`), together with the dependencies that the Vulkan backend needs, then applies
-# `angle/angle.patch`.
+# Downloads ANGLE at the commit found in `COMMIT` into the destination (by default
+# `wasm-programs/target/angle/src`), together with the dependencies that the Vulkan backend needs,
+# then applies `angle.patch`.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
