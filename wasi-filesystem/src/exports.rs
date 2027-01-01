@@ -51,11 +51,39 @@ fn read_path(address: u32, len: u32) -> Result<String, Errno> {
     String::from_utf8(path).map_err(|_| Errno::ILSEQ)
 }
 
+/// Difference in nanoseconds between the TAI time that the interfaces use and the UTC time that WASI
+/// expects. Must be the same as the one that `wasi-to-redshirt` uses for the clock.
+// TODO: this is only correct as long as no new leap second is announced
+const TAI_UTC_OFFSET: u64 = 37_000_000_000;
+
+/// Calls `set` with the modification date that the parameters of `fd_filestat_set_times` or
+/// `path_filestat_set_times` ask for, or `None` for the current date. The date of the last access is
+/// ignored, as it isn't stored.
+fn set_modification_date(
+    modification: u64,
+    flags: u32,
+    set: impl FnOnce(Option<u64>) -> Result<(), Errno>,
+) -> Result<(), Errno> {
+    match flags {
+        // Bits 0 and 1, and bits 2 and 3, can't be used together.
+        flags if flags >= 1 << 4 || flags & 0b11 == 0b11 || flags & 0b1100 == 0b1100 => {
+            Err(Errno::INVAL)
+        }
+        flags if flags & (1 << 2) != 0 => set(Some(modification.saturating_add(TAI_UTC_OFFSET))),
+        flags if flags & (1 << 3) != 0 => set(None),
+        _ => Ok(()),
+    }
+}
+
 /// Writes a `filestat` in the memory of the program. If `unstable` is `true`, uses the layout of
 /// WASI preview 0.
 fn write_metadata(address: u32, metadata: &Metadata, unstable: bool) {
-    // The dates are always 0, and there is always one link.
-    // TODO: provide the modification dates; `persistent-storage` doesn't have them at the moment
+    // The dates of the last access and of the last status change are always 0, as they aren't known,
+    // and there is always one link.
+    let modified = metadata
+        .modified
+        .saturating_sub(TAI_UTC_OFFSET)
+        .to_le_bytes();
     let mut buffer = [0; 64];
     buffer[0..8].copy_from_slice(&metadata.device.to_le_bytes());
     buffer[8..16].copy_from_slice(&metadata.inode.to_le_bytes());
@@ -63,10 +91,12 @@ fn write_metadata(address: u32, metadata: &Metadata, unstable: bool) {
     let len = if unstable {
         buffer[20..24].copy_from_slice(&1u32.to_le_bytes());
         buffer[24..32].copy_from_slice(&metadata.size.to_le_bytes());
+        buffer[40..48].copy_from_slice(&modified);
         56
     } else {
         buffer[24..32].copy_from_slice(&1u64.to_le_bytes());
         buffer[32..40].copy_from_slice(&metadata.size.to_le_bytes());
+        buffer[48..56].copy_from_slice(&modified);
         64
     };
     program_memory::write(address, &buffer[..len]);
@@ -184,10 +214,12 @@ extern "C" fn fd_filestat_set_size(fd: u32, size: u64) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn fd_filestat_set_times(fd: u32, _access: u64, _modification: u64, _flags: u32) -> u32 {
+extern "C" fn fd_filestat_set_times(fd: u32, _access: u64, modification: u64, flags: u32) -> u32 {
     run(|filesystem| {
         filesystem.descriptor_status(fd)?;
-        Err(Errno::NOTSUP)
+        set_modification_date(modification, flags, |modified| {
+            filesystem.set_descriptor_date(fd, modified)
+        })
     })
 }
 
@@ -249,7 +281,7 @@ extern "C" fn fd_readdir(fd: u32, buffer: u32, len: u32, cookie: u64, out_len: u
             }
             data.extend_from_slice(&next_cookie.to_le_bytes());
             data.extend_from_slice(&entry.inode.to_le_bytes());
-            // The names come from this crate or from a message, and are thus always smaller than the
+            // The names come from this crate or from the interface, and are thus always smaller than the
             // memory.
             let name_len = u32::try_from(entry.name.len()).unwrap_or_else(|_| unreachable!());
             data.extend_from_slice(&name_len.to_le_bytes());
@@ -360,12 +392,17 @@ extern "C" fn path_filestat_set_times(
     path: u32,
     path_len: u32,
     _access: u64,
-    _modification: u64,
-    _flags: u32,
+    modification: u64,
+    flags: u32,
 ) -> u32 {
     run(|filesystem| {
-        filesystem.path_metadata(fd, &read_path(path, path_len)?)?;
-        Err(Errno::NOTSUP)
+        let path = read_path(path, path_len)?;
+        if flags & 0b1100 == 0 {
+            filesystem.path_metadata(fd, &path)?;
+        }
+        set_modification_date(modification, flags, |modified| {
+            filesystem.set_path_date(fd, &path, modified)
+        })
     })
 }
 

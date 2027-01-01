@@ -32,10 +32,9 @@
 extern crate alloc;
 
 mod filesystem;
-mod personal_data;
+mod legacy_files;
 mod program_memory;
 mod temporary;
-mod vaults;
 
 #[cfg(target_family = "wasm")]
 mod exports;
@@ -49,7 +48,6 @@ impl Errno {
     pub const ACCES: Errno = Errno(2);
     /// The file descriptor isn't open, or isn't open for this kind of operation.
     pub const BADF: Errno = Errno(8);
-    pub const BUSY: Errno = Errno(10);
     pub const EXIST: Errno = Errno(20);
     /// File too large.
     pub const FBIG: Errno = Errno(22);

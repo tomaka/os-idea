@@ -6,6 +6,7 @@ members = [
     "doom",
     "filesystem-coordinator",
     "http3-test",
+    "legacy-files-to-persistent-storage",
     "p2p-bin",
     "p2p-lib",
     "p2p-lib-mdns",
