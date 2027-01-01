@@ -316,7 +316,8 @@ create-device-request = [
     ; Names of the optional features to enable. They are the names of the fields of
     ; `VkPhysicalDeviceFeatures`, `VkPhysicalDeviceVulkan11Features`,
     ; `VkPhysicalDeviceVulkan12Features`, and `VkPhysicalDeviceVulkan13Features`, for example
-    ; `samplerAnisotropy`. The error is `VK_ERROR_FEATURE_NOT_PRESENT` if a feature isn't in the
+    ; `samplerAnisotropy`, or of `VkPhysicalDeviceProvokingVertexFeaturesEXT` for
+    ; `provokingVertexLast`. The error is `VK_ERROR_FEATURE_NOT_PRESENT` if a feature isn't in the
     ; list of features supported by the physical device.
     ;
     ; The features `robustBufferAccess`, `timelineSemaphore`, `synchronization2`, and
@@ -940,6 +941,9 @@ pipeline-rasterization-state = [
     ; `nil` if the depth bias is disabled.
     depth-bias: depth-bias / nil,
     line-width: float32,
+    ; If `true`, the provoking vertex is the last vertex of each primitive instead of the first, as
+    ; with `VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT`. Requires the `provokingVertexLast` feature.
+    provoking-vertex-last: bool,
 ]
 
 ; Value of `VkPolygonMode`.

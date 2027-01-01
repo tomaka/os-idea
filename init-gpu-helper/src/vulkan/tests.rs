@@ -660,15 +660,18 @@ fn compute_then_draw() {
     let (responses_tx, responses) = mpsc::channel();
     let mut vulkan = Vulkan::new(physical_devices, vec![], 0, responses_tx);
 
-    let memory_types = request!(
+    let properties = request!(
         vulkan,
         responses,
         EnumeratePhysicalDevicesResponse::PhysicalDevices,
         vulkan::EnumeratePhysicalDevicesRequest { tag: () }
     )
-    .physical_devices[0]
-        .memory_types
-        .clone();
+    .physical_devices
+    .swap_remove(0);
+    let memory_types = properties.memory_types;
+    // The shaders have no flat output, so the provoking vertex doesn't change the outcome. This only
+    // checks that the pipeline can be created.
+    let provoking_vertex_last = properties.features.contains(&"provokingVertexLast");
     let device = request!(
         vulkan,
         responses,
@@ -680,7 +683,11 @@ fn compute_then_draw() {
                 queue_family_index: 0,
                 queue_priorities: vec![1.0],
             }],
-            enabled_features: vec![],
+            enabled_features: if provoking_vertex_last {
+                vec!["provokingVertexLast"]
+            } else {
+                vec![]
+            },
         }
     )
     .device;
@@ -873,6 +880,7 @@ fn compute_then_draw() {
                 front_face: vulkan::FrontFace(0),
                 depth_bias: None,
                 line_width: 1.0,
+                provoking_vertex_last,
             },
             multisample_state: vulkan::PipelineMultisampleState {
                 rasterization_samples: vulkan::SampleCount(1),

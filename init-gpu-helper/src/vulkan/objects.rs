@@ -39,6 +39,8 @@ pub struct Device {
     pub usable_memory_types: u32,
     /// `nonCoherentAtomSize` limit of the physical device. Never equal to 0.
     pub non_coherent_atom_size: u64,
+    /// `true` if the `provokingVertexLast` feature is enabled.
+    pub provoking_vertex_last: bool,
     /// Instance that the device was created from.
     pub instance: Arc<Instance>,
 }
