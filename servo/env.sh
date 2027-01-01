@@ -2,7 +2,7 @@
 #
 # Usage: source servo/env.sh
 #
-# `WASI_SDK_PATH` must point to a wasi-sdk (clang 19 or more recent) whose sysroot contains
+# `WASI_SDK_PATH` must point to a wasi-sdk (version 29 or more recent), whose sysroot contains
 # `wasm32-wasip1-threads`, including libc++.
 
 if [ -z "${WASI_SDK_PATH:-}" ]; then
@@ -16,7 +16,6 @@ _servo_dest="${SERVO_DIR:-$_servo_dir/../target/servo}"
 # crates.io.
 _zlib_dir="$(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -maxdepth 5 -type f -path '*/libz-sys-*/src/zlib/zlib.h' | sort | tail -n 1 | xargs dirname)"
 
-export PATH="$WASI_SDK_PATH/bin:$PATH"
 export CC_wasm32_wasip1_threads="$WASI_SDK_PATH/bin/clang"
 export CXX_wasm32_wasip1_threads="$WASI_SDK_PATH/bin/clang++"
 export AR_wasm32_wasip1_threads="$WASI_SDK_PATH/bin/llvm-ar"

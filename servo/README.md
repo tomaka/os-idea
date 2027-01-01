@@ -35,8 +35,10 @@ Requirements:
 
 - The Rust toolchain named in Servo's `rust-toolchain.toml`, with the `wasm32-wasip1-threads`
   target.
-- A [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) whose clang is version 19 or more recent,
-  and whose sysroot contains `wasm32-wasip1-threads` with libc++. `WASI_SDK_PATH` must point to it.
+- [wasi-sdk](https://github.com/WebAssembly/wasi-sdk) 29 or more recent. `WASI_SDK_PATH` must
+  point to it. ANGLE is built with the same version, as libc++ can't be mixed.
+- A clang for the host machine, version 19 or more recent, in `PATH`. SpiderMonkey's build system
+  uses it to compile its tools.
 
 ```sh
 servo/prepare.sh                   # Clones and patches Servo into `target/servo`.
