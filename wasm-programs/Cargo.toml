@@ -2,10 +2,12 @@
 resolver = "3"
 members = [
     "blitz-browser",
+    "cache-prefix-wrapper",
     "compositor",
     "doom",
     "filesystem-coordinator",
     "http3-test",
+    "legacy-files-to-persistent-storage",
     "libvulkan",
     "p2p-bin",
     "p2p-lib",

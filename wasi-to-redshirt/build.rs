@@ -15,8 +15,7 @@ fn main() {
     for path in [
         "interface-bindings",
         "interface-parser",
-        "interfaces/persistent-storage.cddl",
-        "interfaces/personal-data-access.cddl",
+        "interfaces/legacy-files.cddl",
         "kernel-bindings",
         "program-mailbox",
         "wasi-filesystem",

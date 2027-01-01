@@ -33,6 +33,7 @@ pub struct BuildOutput {
     pub wasm_programs: Vec<([u8; 32], PathBuf)>,
 }
 
+interface_bindings::interface_bindings_definitions_only!("../interfaces/cache.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/executor.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/files-disks.cddl");
 interface_bindings::interface_bindings_definitions_only!("../interfaces/input.cddl");
@@ -129,12 +130,19 @@ pub fn build(
     // it.
     // `p2p-bin` obtains the programs that aren't on the boot disk from the peer-to-peer network, which
     // it only connects to once `p2p-server-starter` has asked it to.
+    // `cache-prefix-wrapper` adds a prefix to the entries that `init` stores in the cache.
     let mut startup_programs = String::from(
-        "[programs-fetch-handler]\nname = \"p2p-bin\"\nafter = [\"p2p-server-starter\"]\n\n",
+        "[programs-fetch-handler]\nname = \"p2p-bin\"\nafter = [\"p2p-server-starter\"]\n\n\
+         [programs-compilation-cache]\nname = \"cache-prefix-wrapper\"\n\n",
     );
     // For each program, its name, the interfaces that are handled by the system, and the interfaces
     // that are handled by another program alongside with the name of that program.
     for (name, system_interfaces, program_interfaces) in [
+        (
+            "cache-prefix-wrapper",
+            &[][..],
+            &[(cache::HASH, "filesystem-coordinator")][..],
+        ),
         (
             "compositor",
             &[

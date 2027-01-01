@@ -5,6 +5,7 @@ use wasmparser::{FunctionBody, Operator};
 
 /// Set of locals. The local of index `n` is in the set if the bit `n % 64` of the element `n / 64` is
 /// set.
+#[derive(Clone)]
 pub struct LocalsSet(Vec<u64>);
 
 impl LocalsSet {
@@ -26,8 +27,19 @@ enum Event {
     Block,
     Loop,
     If,
+    /// Contains the index of the operator in the function.
+    TryTable(usize),
     Else,
     End,
+    /// End of a `try_table`.
+    EndTryTable {
+        /// Labels of the `catch` clauses, relative to the parent of the `try_table`.
+        labels: Vec<u32>,
+        /// `true` if one of the clauses catches all the exceptions.
+        catches_all: bool,
+    },
+    /// Throws an exception.
+    Throw,
     /// Always jumps to one of the given relative depths.
     Branch(Vec<u32>),
     /// Jumps to the given relative depth or continues.
@@ -44,11 +56,15 @@ struct Construct {
     at_end: Vec<u64>,
     /// Locals that are needed at the start of the `else` branch, if there is one.
     at_else: Option<Vec<u64>>,
+    /// Locals that are needed when an exception is thrown from within the construct.
+    at_throw: Vec<u64>,
 }
 
 /// For each operator of the function that calls a function or that the host implements, returns the
-/// locals whose value might be read afterwards before being overwritten. Indexed by the index of the
-/// operator in the function.
+/// locals whose value might be read afterwards before being overwritten, including if the function
+/// that is called throws an exception. For each `try_table`, returns the locals whose value might be read
+/// after an exception has been thrown from within it. Indexed by the index of the operator in the
+/// function.
 ///
 /// `num_locals` is the total number of locals, including the parameters. The function must be valid.
 pub fn live_locals_after_calls(
@@ -63,9 +79,9 @@ pub fn live_locals_after_calls(
     // Locals that are needed at the start of each loop, indexed by the position of the end of the
     // loop in `events`.
     let mut loops = BTreeMap::<usize, Vec<u64>>::new();
-    // For each construct that contains the operator being read, `true` if it is a loop. Starts with
-    // the function itself.
-    let mut is_loop = vec![false];
+    // For each construct that contains the operator being read, whether it is a loop, and the event to
+    // generate at its end. Starts with the function itself.
+    let mut ends = vec![(false, Event::End)];
 
     let mut events = Vec::new();
     let mut reader = body.get_operators_reader()?;
@@ -83,23 +99,52 @@ pub fn live_locals_after_calls(
             | Operator::MemoryAtomicWait32 { .. }
             | Operator::MemoryAtomicWait64 { .. } => events.push(Event::Suspend(op_idx)),
             Operator::Block { .. } => {
-                is_loop.push(false);
+                ends.push((false, Event::End));
                 events.push(Event::Block);
             }
             Operator::Loop { .. } => {
-                is_loop.push(true);
+                ends.push((true, Event::End));
                 events.push(Event::Loop);
             }
             Operator::If { .. } => {
-                is_loop.push(false);
+                ends.push((false, Event::End));
                 events.push(Event::If);
+            }
+            Operator::TryTable { try_table } => {
+                let mut labels = Vec::new();
+                let mut catches_all = false;
+                for catch in try_table.catches {
+                    match catch {
+                        wasmparser::Catch::One { label, .. }
+                        | wasmparser::Catch::OneRef { label, .. } => labels.push(label),
+                        wasmparser::Catch::All { label } | wasmparser::Catch::AllRef { label } => {
+                            labels.push(label);
+                            catches_all = true;
+                        }
+                    }
+                }
+                ends.push((
+                    false,
+                    Event::EndTryTable {
+                        labels,
+                        catches_all,
+                    },
+                ));
+                events.push(Event::TryTable(op_idx));
+            }
+            Operator::Throw { .. } => events.push(Event::Throw),
+            Operator::ThrowRef => {
+                // The exception is loaded by the host before being thrown.
+                events.push(Event::Suspend(op_idx));
+                events.push(Event::Throw);
             }
             Operator::Else => events.push(Event::Else),
             Operator::End => {
-                if is_loop.pop().unwrap_or_else(|| unreachable!()) {
+                let (is_loop, event) = ends.pop().unwrap_or_else(|| unreachable!());
+                if is_loop {
                     loops.insert(events.len(), empty.clone());
                 }
-                events.push(Event::End);
+                events.push(event);
             }
             Operator::Br { relative_depth } => {
                 events.push(Event::Branch(vec![relative_depth]));
@@ -132,6 +177,13 @@ pub fn live_locals_after_calls(
                 Event::Get(local) => live[local / 64] |= 1 << (local % 64),
                 Event::Set(local) => live[local / 64] &= !(1 << (local % 64)),
                 Event::Suspend(op_idx) => {
+                    // Not all of these operators can throw, but the locals that are needed are
+                    // simply overestimated.
+                    if let Some((_, construct)) = constructs.last() {
+                        for (live, at_throw) in live.iter_mut().zip(&construct.at_throw) {
+                            *live |= *at_throw;
+                        }
+                    }
                     output.insert(*op_idx, LocalsSet(live.clone()));
                 }
                 Event::End => constructs.push((
@@ -140,8 +192,48 @@ pub fn live_locals_after_calls(
                         at_branch: loops.get(&position).unwrap_or(&live).clone(),
                         at_end: live.clone(),
                         at_else: None,
+                        at_throw: constructs
+                            .last()
+                            .map_or(&empty, |(_, parent)| &parent.at_throw)
+                            .clone(),
                     },
                 )),
+                Event::EndTryTable {
+                    labels,
+                    catches_all,
+                } => {
+                    // The function itself is always a parent.
+                    let (_, parent) = constructs.last().unwrap_or_else(|| unreachable!());
+                    let mut at_throw = if *catches_all {
+                        empty.clone()
+                    } else {
+                        parent.at_throw.clone()
+                    };
+                    for label in labels {
+                        let (_, target) = &constructs[constructs.len() - 1 - to_usize(*label)];
+                        for (at_throw, target) in at_throw.iter_mut().zip(&target.at_branch) {
+                            *at_throw |= *target;
+                        }
+                    }
+                    constructs.push((
+                        position,
+                        Construct {
+                            at_branch: live.clone(),
+                            at_end: live.clone(),
+                            at_else: None,
+                            at_throw,
+                        },
+                    ));
+                }
+                Event::TryTable(op_idx) => {
+                    let (_, construct) = constructs.pop().unwrap_or_else(|| unreachable!());
+                    output.insert(*op_idx, LocalsSet(construct.at_throw));
+                }
+                Event::Throw => {
+                    // The function itself always contains the event.
+                    let (_, construct) = constructs.last().unwrap_or_else(|| unreachable!());
+                    live.clone_from(&construct.at_throw);
+                }
                 Event::Else => {
                     let (_, construct) = constructs.last_mut().unwrap_or_else(|| unreachable!());
                     construct.at_else =

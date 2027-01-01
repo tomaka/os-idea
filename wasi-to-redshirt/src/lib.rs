@@ -87,34 +87,25 @@
 //!
 //! # Virtual filesystem
 //!
-//! If [`FilesystemAccess::PersonalData`] is passed to [`rewrite`], and the module imports
+//! If [`FilesystemAccess::LegacyFiles`] is passed to [`rewrite`], and the module imports
 //! `fd_prestat_get` or a function whose name starts with `path_`, then all the functions of WASI
 //! preview 0 and 1 whose name starts with `fd_` or `path_` are implemented by a virtual filesystem.
-//! It is made of the following directories:
+//! It contains the files that the `legacy-files` interface provides, except for `/tmp`, which is
+//! initially empty, and whose content only exists in the memory of the program. If the interface
+//! provides something that is also named `/tmp`, the program can't see it.
 //!
-//! - `/persistent-storage/<public key>/<message>` contains the files of a vault of the
-//!   `persistent-storage` interface. The program sees the vaults that the `personal-data-access`
-//!   interface lists, and changes to this list are visible immediately. The public key is in
-//!   hexadecimal. In the message, every byte that is `%`, `/`, a control character, or that isn't
-//!   UTF-8 is replaced with `%` followed with its value in hexadecimal. The first character of `.`
-//!   and `..` is replaced as well, and an empty message becomes `%`.
-//! - `/tmp` is initially empty, and its content only exists in the memory of the program.
-//!
-//! The program can't create anything outside of `/tmp` and of the vaults.
-//!
-//! A vault is opened the first time that the program accesses its content, by asking
-//! `personal-data-access` for a signature. The program waits in the meantime, including for the user
-//! to give their permission. The error is `EACCES` if the signature is refused. The vault then
-//! remains open until the program ends.
+//! The handler of `legacy-files` decides which files these are. If it isn't able to provide them yet,
+//! for example because it is waiting for the user to log in, the program waits. The error is `EACCES`
+//! if the user refuses to give access to the files.
 //!
 //! There are some differences with the filesystem of a typical operating system:
 //!
-//! - All the dates are 0, and trying to modify them returns `ENOTSUP`.
+//! - Only the modification dates are available, and only outside of `/tmp`. They are converted from TAI
+//!   to UTC like the realtime clock. All the other dates are 0. Trying to modify the date of the last
+//!   access does nothing, and trying to modify any other date in `/tmp` returns `ENOTSUP`.
 //! - Creating a link returns `ENOTSUP`.
-//! - While a file of a vault is open for writing, removing it, renaming it, or opening it for writing
-//!   from a different program returns `EBUSY`. This isn't the case for `/tmp`.
-//! - Moving something between two vaults, or between a vault and `/tmp`, returns `EXDEV`. Programs
-//!   normally handle this by copying the files.
+//! - Moving something between `/tmp` and another directory returns `EXDEV`. Programs normally handle
+//!   this by copying the files.
 //! - The standard input, output, and error aren't open, and using them returns `EBADF`.
 //!
 //! The virtual filesystem isn't available if the memory of the program is shared, which is the case of
@@ -122,9 +113,8 @@
 //! `fd_prestat_get` thus indicates that there isn't any preopened directory. This way, the C and Rust
 //! standard libraries report errors instead of ending the program when it tries to use files.
 //!
-//! The rewritten module imports the `request` function of `persistent-storage` and
-//! `personal-data-access`, and the `notification` function of `persistent-storage`, even if the
-//! program only uses `/tmp`. The virtual filesystem allocates its own memory by growing the one of
+//! The rewritten module imports the `request` and `notification` functions of `legacy-files`, even if
+//! the program only uses `/tmp`. The virtual filesystem allocates its own memory by growing the one of
 //! the module.
 //!
 //! # Programs that use Redshirt interfaces themselves
@@ -209,7 +199,16 @@
 //! the module exports something named `main`.
 //!
 //! [`rewrite`] returns [`Error::UnsupportedThreadedFunction`] if a function that must be modified
-//! uses exceptions, tail calls, or references.
+//! uses tail calls, references other than `exnref`, or the legacy exception handling instructions, or if
+//! the exceptions of the module contain references.
+//!
+//! # Exceptions
+//!
+//! Redshirt supports the standard exception handling instructions (`try_table`, `throw`, and
+//! `throw_ref`), but not the legacy ones (`try`, `catch`, `delegate`, etc.) that LLVM generates by
+//! default. In order to use `setjmp` and `longjmp` in a C program, pass
+//! `-mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false` when compiling, and `-lsetjmp` when
+//! linking. For C++ exceptions, pass `-fwasm-exceptions -mllvm -wasm-use-legacy-eh=false`.
 //!
 //! # Custom sections
 //!
@@ -245,9 +244,9 @@ mod timer_interface {
 pub enum FilesystemAccess {
     /// The functions of WASI that concern files trap.
     None,
-    /// If the program opens files, it sees a virtual filesystem, and uses the `persistent-storage`
-    /// and `personal-data-access` interfaces.
-    PersonalData,
+    /// If the program opens files, it sees a virtual filesystem, and uses the `legacy-files`
+    /// interface.
+    LegacyFiles,
 }
 
 /// Rewrites the given Wasm module that uses WASI so that it uses Redshirt interfaces instead.
@@ -547,7 +546,7 @@ pub fn rewrite(
     // filesystem, whose globals must thus be in memory, and only one thread at a time must use it
     let filesystem = if has_memory32
         && !has_shared_memory32
-        && filesystem_access == FilesystemAccess::PersonalData
+        && filesystem_access == FilesystemAccess::LegacyFiles
         && wasi_imports.iter().any(|import| {
             import.normalized_module == "wasi_snapshot_preview1"
                 && (import.name.starts_with("path_") || import.name == "fd_prestat_get")
@@ -1788,7 +1787,8 @@ pub fn rewrite(
                 .call(read_uint_function);
             if is_realtime {
                 // Convert the TAI time into the UTC time that WASI expects, by subtracting the
-                // offset between TAI and UTC, which is 37 seconds.
+                // offset between TAI and UTC, which is 37 seconds. `wasi-filesystem` does the same for
+                // the modification dates.
                 // TODO: this is only correct as long as no new leap second is announced
                 instructions
                     .local_tee(1)

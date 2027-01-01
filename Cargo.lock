@@ -732,6 +732,7 @@ dependencies = [
  "syscalls",
  "target-lexicon",
  "wasi-to-redshirt",
+ "wasm-encoder 0.263.0",
  "wasmparser 0.249.0",
  "wat-to-wasm",
 ]

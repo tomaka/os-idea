@@ -2,6 +2,21 @@
 //!
 //! Compiling a program uses all the CPU cores, but at a low priority, so that the programs that are
 //! already running and the rest of `init` aren't slowed down noticeably.
+//!
+//! # Artifacts
+//!
+//! The outcome of a compilation, called an artifact, can be stored in order to not compile the same
+//! program again. As it contains machine code that `init` executes, whoever could modify it would have
+//! full control over the system. For this reason, an artifact starts with a BLAKE3 hash keyed
+//! with a secret key, and is only used if this hash is correct. It can thus be stored by
+//! a program that isn't trusted.
+//!
+//! What is hashed is the BLAKE3 hash of the Wasm code followed with the machine code, so that an
+//! artifact is never used for a different program.
+//!
+//! An artifact depends on the version of `init` and on the CPU, and contains addresses of functions of
+//! `init`. The key must consequently be generated every time that `init` starts, which makes the
+//! artifacts of the previous executions invalid.
 
 use crate::{alloc_cache::ThreadCache, alloc_mmap::Mmap, wakers::EventsWaker};
 use alloc::{sync::Arc, vec::Vec};
@@ -26,18 +41,40 @@ pub struct Compiler {
 pub struct ProgramToPrepare {
     /// Identifier chosen by whoever has created this object.
     pub id: u32,
+    /// Hash of the program.
+    pub hash: [u8; 32],
     /// Where to find the Wasm code of the program.
     pub source: ProgramSource,
+    /// Whether the program has already been compiled in the past.
+    pub artifact: ProgramArtifact,
     /// Set to `true` when the program is no longer needed.
     pub cancelled: Arc<AtomicBool>,
 }
 
 /// See [`ProgramToPrepare::source`].
 pub enum ProgramSource {
-    /// The Wasm code must be loaded from the disk, and has the given hash.
-    Disk([u8; 32]),
+    /// The Wasm code must be loaded from the disk.
+    Disk,
     /// The Wasm code itself.
     Wasm(Vec<u8>),
+}
+
+/// See [`ProgramToPrepare::artifact`].
+pub enum ProgramArtifact {
+    /// The program must be compiled, and no artifact is needed.
+    Disabled,
+    /// The program must be compiled, and [`PreparedProgram::new_artifact`] must be set.
+    Create {
+        /// Secret key to use. See the documentation of the module.
+        key: [u8; 32],
+    },
+    /// Use the given artifact. If it isn't valid, equivalent to [`ProgramArtifact::Create`].
+    Use {
+        /// See [`ProgramArtifact::Create::key`].
+        key: [u8; 32],
+        /// The artifact. Doesn't need to be trusted.
+        artifact: Vec<u8>,
+    },
 }
 
 /// Program that is ready to be started.
@@ -46,6 +83,16 @@ pub struct PreparedProgram {
     pub public_key: [u8; 32],
     /// The instance. No interface handler has been registered.
     pub instance: executor::InstanceBuilder<Mmap, Mmap, Mmap>,
+    /// Artifact to store, or `None` if it isn't needed or if an existing artifact has been used.
+    pub new_artifact: Option<NewArtifact>,
+}
+
+/// See [`PreparedProgram::new_artifact`].
+pub struct NewArtifact {
+    /// Same value as [`ProgramToPrepare::hash`].
+    pub program_hash: [u8; 32],
+    /// The artifact. See the documentation of the module.
+    pub artifact: Vec<u8>,
 }
 
 /// Error that can happen when loading and compiling a program.
@@ -145,6 +192,9 @@ impl Compiler {
 ///
 /// If the program supports it, the instance has one thread per CPU core.
 ///
+/// The keys found in [`ProgramToPrepare::artifact`] must be secret, and must have been generated during
+/// this execution of `init`. See the documentation of the module.
+///
 /// # Panic
 ///
 /// Panics if the kernel fails to provide random bytes, which can't happen on the kernels that this
@@ -154,36 +204,73 @@ pub fn prepare_program(
     load_from_disk: impl FnOnce(&[u8; 32]) -> Result<Vec<u8>, PrepareProgramError>,
 ) -> Result<PreparedProgram, PrepareProgramError> {
     let wasm = match program.source {
-        ProgramSource::Disk(hash) => load_from_disk(&hash)?,
+        ProgramSource::Disk => load_from_disk(&program.hash)?,
         ProgramSource::Wasm(wasm) => wasm,
     };
     let num_cores = std::thread::available_parallelism().map_or(1, NonZero::get);
 
-    let compilation = executor::ModuleBuilder::new(&wasm, Mmap::read_write_exec())
+    let mut compilation = executor::ModuleBuilder::new(&wasm, Mmap::read_write_exec())
         .prepare()
         .map_err(PrepareProgramError::Compile)?;
-    std::thread::scope(|scope| {
-        // Creating many threads isn't worth it for small programs.
-        for _ in 0..num_cores.min(compilation.functions_size().div_ceil(16384)) {
-            let result = std::thread::Builder::new()
-                .name(String::from("compiler"))
-                .spawn_scoped(scope, || {
-                    let _cache = ThreadCache::enable();
-                    let mut buffers = executor::low_level_vm::CompilationBuffers::new();
-                    while !program.cancelled.load(Ordering::Relaxed)
-                        && compilation.compile_next(&mut buffers)
-                    {}
-                });
-            // The functions are compiled below if no thread could be created.
-            if let Err(err) = result {
-                println!("Failed to create a thread: {err}");
-                break;
-            }
+    let (key, existing_artifact) = match program.artifact {
+        ProgramArtifact::Disabled => (None, None),
+        ProgramArtifact::Create { key } => (Some(key), None),
+        ProgramArtifact::Use { key, artifact } => (Some(key), Some(artifact)),
+    };
+    let mut is_imported = false;
+    if let (Some(key), Some(artifact)) = (&key, existing_artifact) {
+        if let Some((hash, code)) = artifact.split_first_chunk::<32>()
+            // This comparison takes a constant time.
+            && authenticate_artifact(key, &wasm, code) == *hash
+        {
+            // SAFETY: only this function knows how to calculate this hash, as the key is secret and
+            // is different every time that `init` starts. The code has thus been returned below by
+            // `export_code`, for this Wasm code.
+            unsafe { compilation.import_code(code) };
+            is_imported = true;
+        } else {
+            println!("Compiling a program again, as its compilation artifact has been altered");
         }
-    });
+    }
+    if !is_imported {
+        std::thread::scope(|scope| {
+            // Creating many threads isn't worth it for small programs.
+            for _ in 0..num_cores.min(compilation.functions_size().div_ceil(16384)) {
+                let result = std::thread::Builder::new()
+                    .name(String::from("compiler"))
+                    .spawn_scoped(scope, || {
+                        let _cache = ThreadCache::enable();
+                        let mut buffers = executor::low_level_vm::CompilationBuffers::new();
+                        while !program.cancelled.load(Ordering::Relaxed)
+                            && compilation.compile_next(&mut buffers)
+                        {}
+                    });
+                // The functions are compiled below if no thread could be created.
+                if let Err(err) = result {
+                    println!("Failed to create a thread: {err}");
+                    break;
+                }
+            }
+        });
+    }
     if program.cancelled.load(Ordering::Relaxed) {
         return Err(PrepareProgramError::Cancelled);
     }
+    let new_artifact = if let Some(key) = key
+        && !is_imported
+        // `None` if the compilation has failed, in which case `finish` returns the error.
+        && let Some(code) = compilation.export_code()
+    {
+        let mut artifact = Vec::with_capacity(32 + code.len());
+        artifact.extend_from_slice(authenticate_artifact(&key, &wasm, &code).as_bytes());
+        artifact.extend_from_slice(&code);
+        Some(NewArtifact {
+            program_hash: program.hash,
+            artifact,
+        })
+    } else {
+        None
+    };
     let module = compilation.finish().map_err(PrepareProgramError::Compile)?;
 
     // The program is going to be run by other CPU cores than the one that has written the compiled
@@ -255,5 +342,14 @@ pub fn prepare_program(
     Ok(PreparedProgram {
         public_key,
         instance,
+        new_artifact,
     })
+}
+
+/// Calculates the hash found at the start of an artifact. See the documentation of the module.
+fn authenticate_artifact(key: &[u8; 32], wasm: &[u8], code: &[u8]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(blake3::hash(wasm).as_bytes());
+    hasher.update(code);
+    hasher.finalize()
 }

@@ -64,6 +64,11 @@
 //! has its own local variable, as the ones of the other values can be overwritten by the content of the
 //! block, which uses the same height of the operand stack.
 //!
+//! A `try_table` is a block like any other. Exceptions are only thrown during the normal execution, and
+//! thus never interfere with the unwinding and rewinding. References to exceptions can't be written in
+//! memory. Saving one consists in throwing the exception and catching it in order to obtain its tag and
+//! its values, and restoring it consists in throwing an identical exception and catching it.
+//!
 //! A site sets the resume point to 0, does the call, and, if `$state` isn't 0 afterwards, sets the resume
 //! point to its own number and jumps to `$unwind`.
 
@@ -700,6 +705,8 @@ pub(crate) fn add_scheduler(wasm: &[u8]) -> Result<Vec<u8>, Error> {
     // For each imported function, what replaces it.
     let mut function_imports = Vec::<FunctionImport<'_>>::new();
     let mut memory_pages = 0;
+    // For each tag index, the index of its type.
+    let mut tags = Vec::<u32>::new();
     let mut num_globals = 0u32;
     // Index, type, and initial value of the mutable globals.
     let mut mutable_globals = Vec::new();
@@ -758,6 +765,7 @@ pub(crate) fn add_scheduler(wasm: &[u8]) -> Result<Vec<u8>, Error> {
                             });
                         }
                         wasmparser::TypeRef::Global(_) => num_globals += 1,
+                        wasmparser::TypeRef::Tag(tag) => tags.push(tag.func_type_idx),
                         _ => {}
                     }
                 }
@@ -772,6 +780,11 @@ pub(crate) fn add_scheduler(wasm: &[u8]) -> Result<Vec<u8>, Error> {
             wasmparser::Payload::MemorySection(section) => {
                 for memory in section {
                     memory_pages = memory.map_err(Error::InvalidWasm)?.initial;
+                }
+            }
+            wasmparser::Payload::TagSection(section) => {
+                for tag in section {
+                    tags.push(tag.map_err(Error::InvalidWasm)?.func_type_idx);
                 }
             }
             wasmparser::Payload::GlobalSection(section) => {
@@ -970,10 +983,30 @@ pub(crate) fn add_scheduler(wasm: &[u8]) -> Result<Vec<u8>, Error> {
         unreachable!()
     };
 
+    // Types of the values of the exceptions, for each tag.
+    let tags_values = tags
+        .iter()
+        .map(|ty| {
+            func_types[to_usize(*ty)]
+                .as_ref()
+                .unwrap_or_else(|| unreachable!())
+                .params()
+                .iter()
+                .map(|ty| match SavedType::from_wasm(*ty)? {
+                    // TODO: support exceptions that contain references to other exceptions; as the chain of
+                    // exceptions can have any length, they can't be saved in a space with a fixed size
+                    SavedType::ExnRef => Err(Error::UnsupportedThreadedFunction),
+                    ty => Ok(ty),
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     // The functions of the output are the imports of the module that are kept, the imports of the
     // scheduler that aren't provided by the program, the functions defined by the module, the ones
     // defined by the scheduler, then the generated ones: `init` if there is no start function,
-    // `save_globals`, `restore_globals`, and `reset_globals`.
+    // `save_globals`, `restore_globals`, and `reset_globals`, plus `store_exception` and
+    // `load_exception` if there is at least one tag.
     let num_types = to_u32(func_types.len());
     let num_kept_imports = to_u32(
         function_imports
@@ -1045,6 +1078,15 @@ pub(crate) fn add_scheduler(wasm: &[u8]) -> Result<Vec<u8>, Error> {
         notify_function: scheduler_function_indices[scheduler_exports["notify"]],
         wait32_function: scheduler_function_indices[scheduler_exports["wait32"]],
         wait64_function: scheduler_function_indices[scheduler_exports["wait64"]],
+        exceptions: (!tags.is_empty()).then(|| ExceptionsContext {
+            size: 4 + tags_values
+                .iter()
+                .map(|values| values.iter().map(|ty| ty.size(None)).sum::<u32>())
+                .max()
+                .unwrap_or(0),
+            store_function: first_generated_function + 4,
+            load_function: first_generated_function + 5,
+        }),
     };
 
     let mut next_kept = 0;
@@ -1060,6 +1102,30 @@ pub(crate) fn add_scheduler(wasm: &[u8]) -> Result<Vec<u8>, Error> {
     }
     function_indices.extend((0..num_defined).map(|n| first_defined + n));
 
+    // Types of the generated functions, then, for each tag, the type of a block that pushes its values.
+    let exnref = wasm_encoder::ValType::Ref(wasm_encoder::RefType::EXNREF);
+    let i32_ty = wasm_encoder::ValType::I32;
+    let first_generated_type = num_types + num_scheduler_types;
+    let mut generated_types = vec![(vec![], vec![]), (vec![i32_ty], vec![])];
+    let mut generated_functions = vec![
+        first_generated_type,
+        first_generated_type + 1,
+        first_generated_type + 1,
+        first_generated_type,
+    ];
+    if !tags.is_empty() {
+        generated_types.push((vec![i32_ty, exnref, i32_ty], vec![]));
+        generated_types.push((vec![i32_ty; 2], vec![exnref]));
+        generated_functions.extend([first_generated_type + 2, first_generated_type + 3]);
+    }
+    let first_tag_type = first_generated_type + to_u32(generated_types.len());
+    for values in &tags_values {
+        generated_types.push((
+            vec![],
+            values.iter().map(|ty| ty.to_wasm()).collect::<Vec<_>>(),
+        ));
+    }
+
     let mut rewriter = ProgramRewriter {
         function_indices,
         function_imports: &function_imports,
@@ -1067,12 +1133,10 @@ pub(crate) fn add_scheduler(wasm: &[u8]) -> Result<Vec<u8>, Error> {
         added_functions: scheduler_functions
             .iter()
             .map(|ty| num_types + *ty)
-            .chain({
-                // The four generated functions.
-                let first = num_types + num_scheduler_types;
-                [first, first + 1, first + 1, first]
-            })
+            .chain(generated_functions.iter().copied())
             .collect::<Vec<_>>(),
+        generated_types,
+        num_generated_functions: generated_functions.len(),
         scheduler: SchedulerRewriter {
             function_indices: scheduler_function_indices.clone(),
             first_type: num_types,
@@ -1140,13 +1204,17 @@ pub(crate) fn add_scheduler(wasm: &[u8]) -> Result<Vec<u8>, Error> {
     let mut restore_globals = wasm_encoder::Function::new([]);
     let mut reset_globals = wasm_encoder::Function::new([]);
     for (offset, (global, ty, init_expr)) in (0u64..).step_by(8).zip(mutable_globals) {
-        let ty = SavedType::from_wasm(ty)?;
+        let ty = match SavedType::from_wasm(ty)? {
+            // TODO: a reference to an exception takes more space than what is reserved for a global
+            SavedType::ExnRef => return Err(Error::UnsupportedThreadedFunction),
+            ty => ty,
+        };
         let mut instructions = save_globals.instructions();
         instructions.local_get(0).global_get(global);
-        ty.store(&mut instructions, offset);
+        ty.store(None, &mut instructions, offset);
         let mut instructions = restore_globals.instructions();
         instructions.local_get(0);
-        ty.load(&mut instructions, offset);
+        ty.load(None, &mut instructions, offset);
         instructions.global_set(global);
 
         let mut encoded = Vec::new();
@@ -1165,6 +1233,105 @@ pub(crate) fn add_scheduler(wasm: &[u8]) -> Result<Vec<u8>, Error> {
     rewriter
         .code
         .extend([init, save_globals, restore_globals, reset_globals]);
+
+    // A saved reference to an exception starts with the index of its tag plus one, or with 0 if it is
+    // null, and is followed with the values of the exception.
+    if !tags.is_empty() {
+        // `store_exception`, whose parameters are an address, the reference, and an offset.
+        // Each type of value has a local variable.
+        let mut value_types = tags_values.iter().flatten().copied().collect::<Vec<_>>();
+        value_types.sort_unstable();
+        value_types.dedup();
+        let mut function = wasm_encoder::Function::new_with_locals_types(
+            value_types.iter().map(|ty| ty.to_wasm()),
+        );
+        let mut instructions = function.instructions();
+        instructions
+            .local_get(0)
+            .local_get(2)
+            .i32_add()
+            .local_tee(0)
+            .i32_const(0)
+            .i32_store(mem_arg(0))
+            .local_get(1)
+            .ref_is_null()
+            .if_(wasm_encoder::BlockType::Empty)
+            .return_()
+            .end();
+        // Throw the exception. Each tag jumps to the end of a different block.
+        for ty in (first_tag_type..first_tag_type + to_u32(tags.len())).rev() {
+            instructions.block(wasm_encoder::BlockType::FunctionType(ty));
+        }
+        instructions
+            .try_table(
+                wasm_encoder::BlockType::Empty,
+                (0..to_u32(tags.len()))
+                    .map(|tag| wasm_encoder::Catch::One { tag, label: tag })
+                    .collect::<Vec<_>>(),
+            )
+            .local_get(1)
+            .throw_ref()
+            .end()
+            .unreachable();
+        for (tag, values) in (0i32..).zip(&tags_values) {
+            instructions.end();
+            let mut offset = 4 + values
+                .iter()
+                .map(|ty| u64::from(ty.size(None)))
+                .sum::<u64>();
+            for ty in values.iter().rev() {
+                offset -= u64::from(ty.size(None));
+                let local = 3 + value_types
+                    .binary_search(ty)
+                    .map(to_u32)
+                    .unwrap_or_else(|_| unreachable!());
+                instructions.local_set(local).local_get(0).local_get(local);
+                ty.store(None, &mut instructions, offset);
+            }
+            instructions
+                .local_get(0)
+                .i32_const(tag + 1)
+                .i32_store(mem_arg(0))
+                .return_();
+        }
+        instructions.end();
+        rewriter.code.push(function);
+
+        // `load_exception`, whose parameters are an address and an offset.
+        let mut function = wasm_encoder::Function::new([]);
+        let mut instructions = function.instructions();
+        instructions
+            .local_get(0)
+            .local_get(1)
+            .i32_add()
+            .local_set(0)
+            .block(wasm_encoder::BlockType::Result(exnref))
+            .try_table(
+                wasm_encoder::BlockType::Empty,
+                [wasm_encoder::Catch::AllRef { label: 0 }],
+            );
+        for (tag, values) in (0..).zip(&tags_values) {
+            instructions
+                .local_get(0)
+                .i32_load(mem_arg(0))
+                .i32_const(tag + 1)
+                .i32_eq()
+                .if_(wasm_encoder::BlockType::Empty);
+            let mut offset = 4;
+            for ty in values {
+                instructions.local_get(0);
+                ty.load(None, &mut instructions, offset);
+                offset += u64::from(ty.size(None));
+            }
+            instructions.throw(tag.cast_unsigned()).end();
+        }
+        instructions
+            .end()
+            .ref_null(wasm_encoder::RefType::EXNREF.heap_type)
+            .end()
+            .end();
+        rewriter.code.push(function);
+    }
 
     let mut module = wasm_encoder::Module::new();
     rewriter
@@ -1222,6 +1389,21 @@ struct Context<'a> {
     wait32_function: u32,
     /// Replacement for `memory.atomic.wait64`. The offset is an additional parameter.
     wait64_function: u32,
+    /// How to save references to exceptions. `None` if the module doesn't have any tag, in which case
+    /// these references are always null.
+    exceptions: Option<ExceptionsContext>,
+}
+
+/// See [`Context::exceptions`].
+struct ExceptionsContext {
+    /// Number of bytes that a reference to an exception takes in memory.
+    size: u32,
+    /// Generated function that saves a reference to an exception. Its parameters are an address, the
+    /// reference, and an offset to add to the address.
+    store_function: u32,
+    /// Generated function that returns a reference to a saved exception. Its parameters are an address,
+    /// and an offset to add to the address.
+    load_function: u32,
 }
 
 /// Type of a value that can be saved in memory.
@@ -1232,11 +1414,15 @@ enum SavedType {
     F32,
     F64,
     V128,
+    /// Nullable reference to an exception.
+    ExnRef,
 }
 
+// The `exceptions` parameter of the functions below is the value of [`Context::exceptions`], and is only
+// used by `ExnRef`.
 impl SavedType {
     /// Returns an error if values of this type can't be saved in memory, which is the case of
-    /// references.
+    /// references other than `exnref`.
     fn from_wasm(ty: wasmparser::ValType) -> Result<Self, Error> {
         Ok(match ty {
             wasmparser::ValType::I32 => SavedType::I32,
@@ -1244,6 +1430,7 @@ impl SavedType {
             wasmparser::ValType::F32 => SavedType::F32,
             wasmparser::ValType::F64 => SavedType::F64,
             wasmparser::ValType::V128 => SavedType::V128,
+            wasmparser::ValType::Ref(wasmparser::RefType::EXNREF) => SavedType::ExnRef,
             wasmparser::ValType::Ref(_) => return Err(Error::UnsupportedThreadedFunction),
         })
     }
@@ -1256,37 +1443,63 @@ impl SavedType {
             SavedType::F32 => wasm_encoder::ValType::F32,
             SavedType::F64 => wasm_encoder::ValType::F64,
             SavedType::V128 => wasm_encoder::ValType::V128,
+            SavedType::ExnRef => wasm_encoder::ValType::Ref(wasm_encoder::RefType::EXNREF),
         }
     }
 
     /// Returns the number of bytes that the value takes in memory.
-    fn size(self) -> u32 {
+    fn size(self, exceptions: Option<&ExceptionsContext>) -> u32 {
         match self {
             SavedType::I32 | SavedType::F32 => 4,
             SavedType::I64 | SavedType::F64 => 8,
             SavedType::V128 => 16,
+            SavedType::ExnRef => exceptions.map_or(0, |exceptions| exceptions.size),
         }
     }
 
     /// Appends the instruction that loads a value of this type.
-    fn load(self, instructions: &mut wasm_encoder::InstructionSink<'_>, offset: u64) {
+    fn load(
+        self,
+        exceptions: Option<&ExceptionsContext>,
+        instructions: &mut wasm_encoder::InstructionSink<'_>,
+        offset: u64,
+    ) {
         match self {
             SavedType::I32 => instructions.i32_load(mem_arg(offset)),
             SavedType::I64 => instructions.i64_load(mem_arg(offset)),
             SavedType::F32 => instructions.f32_load(mem_arg(offset)),
             SavedType::F64 => instructions.f64_load(mem_arg(offset)),
             SavedType::V128 => instructions.v128_load(mem_arg(offset)),
+            SavedType::ExnRef => match exceptions {
+                Some(exceptions) => instructions
+                    .i32_const(offset_to_i32(offset))
+                    .call(exceptions.load_function),
+                None => instructions
+                    .drop()
+                    .ref_null(wasm_encoder::RefType::EXNREF.heap_type),
+            },
         };
     }
 
     /// Appends the instruction that stores a value of this type.
-    fn store(self, instructions: &mut wasm_encoder::InstructionSink<'_>, offset: u64) {
+    fn store(
+        self,
+        exceptions: Option<&ExceptionsContext>,
+        instructions: &mut wasm_encoder::InstructionSink<'_>,
+        offset: u64,
+    ) {
         match self {
             SavedType::I32 => instructions.i32_store(mem_arg(offset)),
             SavedType::I64 => instructions.i64_store(mem_arg(offset)),
             SavedType::F32 => instructions.f32_store(mem_arg(offset)),
             SavedType::F64 => instructions.f64_store(mem_arg(offset)),
             SavedType::V128 => instructions.v128_store(mem_arg(offset)),
+            SavedType::ExnRef => match exceptions {
+                Some(exceptions) => instructions
+                    .i32_const(offset_to_i32(offset))
+                    .call(exceptions.store_function),
+                None => instructions.drop().drop(),
+            },
         };
     }
 
@@ -1298,6 +1511,7 @@ impl SavedType {
             SavedType::F32 => instructions.f32_const(0.0.into()),
             SavedType::F64 => instructions.f64_const(0.0.into()),
             SavedType::V128 => instructions.v128_const(0),
+            SavedType::ExnRef => instructions.ref_null(wasm_encoder::RefType::EXNREF.heap_type),
         };
     }
 }
@@ -1366,6 +1580,7 @@ fn make_suspendable(
                 wasmparser::Operator::Block { .. }
                     | wasmparser::Operator::Loop { .. }
                     | wasmparser::Operator::If { .. }
+                    | wasmparser::Operator::TryTable { .. }
             );
             if let Some(depth) = &mut unreachable_depth {
                 match operator {
@@ -1377,8 +1592,8 @@ fn make_suspendable(
                         is_reachable[index] = false;
                         continue;
                     }
-                    // These blocks aren't counted in `depth`.
-                    wasmparser::Operator::TryTable { .. } | wasmparser::Operator::Try { .. } => {
+                    // This block isn't counted in `depth`.
+                    wasmparser::Operator::Try { .. } => {
                         return Err(Error::UnsupportedThreadedFunction);
                     }
                     _ => {
@@ -1401,6 +1616,8 @@ fn make_suspendable(
                 wasmparser::Operator::Br { .. }
                 | wasmparser::Operator::BrTable { .. }
                 | wasmparser::Operator::Return
+                | wasmparser::Operator::Throw { .. }
+                | wasmparser::Operator::ThrowRef
                 | wasmparser::Operator::Unreachable => {
                     unreachable_depth = Some(0);
                     false
@@ -1429,10 +1646,7 @@ fn make_suspendable(
                 }
                 // Instructions that contain labels or that call functions, and that the code below
                 // doesn't support.
-                wasmparser::Operator::TryTable { .. }
-                | wasmparser::Operator::Try { .. }
-                | wasmparser::Operator::Throw { .. }
-                | wasmparser::Operator::ThrowRef
+                wasmparser::Operator::Try { .. }
                 | wasmparser::Operator::Rethrow { .. }
                 | wasmparser::Operator::ReturnCall { .. }
                 | wasmparser::Operator::ReturnCallIndirect { .. }
@@ -1556,6 +1770,7 @@ fn make_suspendable(
             wasmparser::Operator::Block { blockty }
             | wasmparser::Operator::Loop { blockty }
             | wasmparser::Operator::If { blockty } => Some(blockty),
+            wasmparser::Operator::TryTable { ref try_table } => Some(try_table.ty),
             _ => None,
         };
         if let Some(block_type) = block_type {
@@ -1591,10 +1806,18 @@ fn make_suspendable(
             validator
                 .op(offset, &operator)
                 .map_err(Error::InvalidWasm)?;
-            rewriter
-                .instruction(operator)
-                .map_err(Error::Reencode)?
-                .encode(&mut output.code);
+            let mut instruction = rewriter.instruction(operator).map_err(Error::Reencode)?;
+            if let wasm_encoder::Instruction::TryTable(_, catches) = &mut instruction {
+                // The labels are relative to the parent of the `try_table`.
+                for catch in catches.to_mut() {
+                    let (wasm_encoder::Catch::One { label, .. }
+                    | wasm_encoder::Catch::OneRef { label, .. }
+                    | wasm_encoder::Catch::All { label }
+                    | wasm_encoder::Catch::AllRef { label }) = catch;
+                    *label = output_label(&blocks, output.num_labels, *label);
+                }
+            }
+            instruction.encode(&mut output.code);
             let label = output.num_labels;
             output.num_labels += 1;
             let height = to_usize(validator.operand_stack_height()) - params.len();
@@ -1769,7 +1992,12 @@ fn make_suspendable(
     // Now that all the local variables are known, generate the code around the body.
     // TODO: only save the local variables that are still needed, as this makes the functions larger and
     // the programs longer to compile
-    let frame_size = output.locals.iter().map(|ty| ty.size()).sum::<u32>();
+    let exceptions = context.exceptions.as_ref();
+    let frame_size = output
+        .locals
+        .iter()
+        .map(|ty| ty.size(exceptions))
+        .sum::<u32>();
     let mut function = wasm_encoder::Function::new_with_locals_types(
         output
             .locals
@@ -1789,9 +2017,9 @@ fn make_suspendable(
     let mut offset = 0;
     for (local, ty) in (0..).zip(&output.locals) {
         instructions.global_get(context.save_global);
-        ty.load(&mut instructions, offset);
+        ty.load(exceptions, &mut instructions, offset);
         instructions.local_set(local);
-        offset += u64::from(ty.size());
+        offset += u64::from(ty.size(exceptions));
     }
     instructions.end();
     function.raw(output.code);
@@ -1812,8 +2040,8 @@ fn make_suspendable(
         instructions
             .global_get(context.save_global)
             .local_get(local);
-        ty.store(&mut instructions, offset);
-        offset += u64::from(ty.size());
+        ty.store(exceptions, &mut instructions, offset);
+        offset += u64::from(ty.size(exceptions));
     }
     instructions
         .global_get(context.save_global)
@@ -2005,6 +2233,10 @@ struct ProgramRewriter<'a> {
     added_imports: Vec<(alloc::string::String, &'a str, u32)>,
     /// Types of the functions to add after the ones of the module.
     added_functions: Vec<u32>,
+    /// Parameters and results of the types to add after the ones of the scheduler.
+    generated_types: Vec<(Vec<wasm_encoder::ValType>, Vec<wasm_encoder::ValType>)>,
+    /// Number of generated functions.
+    num_generated_functions: usize,
     /// See [`SchedulerRewriter`].
     scheduler: SchedulerRewriter,
     /// Types of the scheduler, to add after the ones of the module.
@@ -2015,7 +2247,7 @@ struct ProgramRewriter<'a> {
     scheduler_code: wasmparser::CodeSectionReader<'a>,
     /// Index in the output of the function to export under the name `main`.
     main_function: u32,
-    /// Bodies of the functions of the module, followed with the four generated functions. The functions
+    /// Bodies of the functions of the module, followed with the generated functions. The functions
     /// of the scheduler must be inserted in between.
     code: Vec<wasm_encoder::Function>,
     /// `true` if the global section of the output has been written.
@@ -2048,8 +2280,11 @@ impl Reencode for ProgramRewriter<'_> {
         reencode::utils::parse_type_section(self, types, section)?;
         self.scheduler
             .parse_type_section(types, self.scheduler_types.clone())?;
-        types.ty().function([], []);
-        types.ty().function([wasm_encoder::ValType::I32], []);
+        for (params, results) in &self.generated_types {
+            types
+                .ty()
+                .function(params.iter().copied(), results.iter().copied());
+        }
         Ok(())
     }
 
@@ -2119,7 +2354,9 @@ impl Reencode for ProgramRewriter<'_> {
         code: &mut wasm_encoder::CodeSection,
         _section: wasmparser::CodeSectionReader<'_>,
     ) -> Result<(), reencode::Error> {
-        let (program, generated) = self.code.split_at(self.code.len() - 4);
+        let (program, generated) = self
+            .code
+            .split_at(self.code.len() - self.num_generated_functions);
         for function in program {
             code.function(function);
         }
